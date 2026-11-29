@@ -20,12 +20,32 @@ pub struct StPoly {
     pub flags: u8,
 }
 
+#[derive(Debug, Clone, Copy)]
+pub struct StTransform {
+    pub translation: [f32; 3],
+    pub angle_rad: f32,
+    pub axis: [f32; 3],
+    pub scale: [f32; 3],
+}
+
+impl Default for StTransform {
+    fn default() -> Self {
+        Self {
+            translation: [0.0; 3],
+            angle_rad: 0.0,
+            axis: [0.0, 1.0, 0.0],
+            scale: [1.0, 1.0, 1.0],
+        }
+    }
+}
+
 #[derive(Debug, Clone)]
 pub struct StMesh {
     pub version: i32,
     pub flags: u8,
     pub fps: f32,
     pub quant_scale: f32,
+    pub transform: StTransform,
     /// Animation keyframes of vertex positions in Wizardry 8 world units (`frames.len() >= 1`).
     pub frames: Vec<Vec<[f32; 3]>>,
     pub polys: Vec<StPoly>,
@@ -182,9 +202,42 @@ pub fn parse_st_mesh_at(data: &[u8], start: usize, fps: f32) -> Option<(StMesh, 
     }
 
     // 40-byte local transform (pos[3], axis-angle[4], scale[3]) for version > 1 (`FUN_004896c0`)
+    let mut transform = StTransform::default();
     if version > 1 {
         if o + 40 > data.len() {
             return None;
+        }
+        let tx = read_f32(data, o) * WIZ8_WORLD_SCALE;
+        let ty = read_f32(data, o + 4) * WIZ8_WORLD_SCALE;
+        let tz = read_f32(data, o + 8) * WIZ8_WORLD_SCALE;
+        let angle_rad = read_f32(data, o + 12);
+        let ax = read_f32(data, o + 16);
+        let ay = read_f32(data, o + 20);
+        let az = read_f32(data, o + 24);
+        let sx = read_f32(data, o + 28);
+        let sy = read_f32(data, o + 32);
+        let sz = read_f32(data, o + 36);
+        if tx.is_finite()
+            && ty.is_finite()
+            && tz.is_finite()
+            && angle_rad.is_finite()
+            && ax.is_finite()
+            && ay.is_finite()
+            && az.is_finite()
+            && sx.is_finite()
+            && sy.is_finite()
+            && sz.is_finite()
+        {
+            transform = StTransform {
+                translation: [tx, ty, tz],
+                angle_rad,
+                axis: [ax, ay, az],
+                scale: [
+                    if sx.abs() > 1e-4 { sx } else { 1.0 },
+                    if sy.abs() > 1e-4 { sy } else { 1.0 },
+                    if sz.abs() > 1e-4 { sz } else { 1.0 },
+                ],
+            };
         }
         o += 40;
     }
@@ -361,6 +414,7 @@ pub fn parse_st_mesh_at(data: &[u8], start: usize, fps: f32) -> Option<(StMesh, 
             flags,
             fps,
             quant_scale,
+            transform,
             frames,
             polys,
             materials,

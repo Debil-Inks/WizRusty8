@@ -1,3 +1,4 @@
+use crate::mon::{parse_st_mesh_at, StMesh};
 use thiserror::Error;
 
 #[derive(Debug, Error)]
@@ -83,6 +84,8 @@ pub struct PvlProp {
     pub name: String,
     pub kind: PvlPropKind,
     pub position: [f32; 3],
+    /// Original embedded 3D `STMesh` door/safe/coffin model parsed straight from the `.PVL` prop record!
+    pub embedded_mesh: Option<StMesh>,
 }
 
 #[derive(Debug, Clone)]
@@ -580,10 +583,34 @@ fn scan_placed_props(data: &[u8], start: usize) -> Vec<PvlProp> {
                                 && (x.abs() > 250.0 || z.abs() > 250.0)
                                 && seen_names.insert(clean.to_string())
                             {
+                                // Scan immediately after the 64-byte prop name for its embedded STMesh 3D model!
+                                let mut embedded_mesh = None;
+                                let search_lo = (name_start + 64).min(data.len());
+                                let search_hi = (name_start + 1200).min(data.len().saturating_sub(64));
+                                for cand in search_lo..search_hi {
+                                    // Fast filter: ver in 1..=4, flags <= 7
+                                    let ver = i32::from_le_bytes(data[cand..cand + 4].try_into().unwrap());
+                                    if !(1..=4).contains(&ver) {
+                                        continue;
+                                    }
+                                    let nv = i32::from_le_bytes(data[cand + 4..cand + 8].try_into().unwrap());
+                                    let np = i32::from_le_bytes(data[cand + 8..cand + 12].try_into().unwrap());
+                                    if !(3..=2000).contains(&nv) || !(1..=4000).contains(&np) {
+                                        continue;
+                                    }
+                                    if let Some((mesh, _)) = parse_st_mesh_at(data, cand, 15.0) {
+                                        if !mesh.frames.is_empty() && !mesh.polys.is_empty() {
+                                            embedded_mesh = Some(mesh);
+                                            break;
+                                        }
+                                    }
+                                }
+
                                 out.push(PvlProp {
                                     name: clean.to_string(),
                                     kind,
                                     position: [x, y, z],
+                                    embedded_mesh,
                                 });
                             }
                             i = name_end + 1;

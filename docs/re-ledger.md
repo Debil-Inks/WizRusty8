@@ -170,6 +170,17 @@ All binary observations below were collected from the shipped GOG Windows instal
 ### 22. Clean-Room Milestone 8 Additions
 - Added `crates/wiz8-rules/src/skills.rs` (8 skills + practice-by-doing), Power Level `1–7` scaling & status effects (`Asleep`, `Paralyzed`, `Poisoned`, `Blinded`) in `combat.rs`, `W8RS` v3 backward-compatible save persistence, `.WPT` corridor monster patrol AI, and 3D spell projectile orbs in `world3d.rs`.
 
+## Verified Embedded 3D Door & Prop Format (Milestone 9)
+
+### 23. `.PVL` Embedded `STMesh` Props & 40-Byte `ReadTransform` (`FUN_004896c0`)
+- Verified inside `MONASTERY1.PVL` (and across all 34 levels): each placed prop (`wroughtdoor`, `prison door01`, `prison door02`, `safe_door_1`, `coffinlida01..06`, `M-gate-00`) embeds a complete static `STMesh` (`ver=4, flags=0`) at `name_offset + 64..1200` with its local origin directly at the door hinge.
+- Verified exact 40-byte `ReadTransform` layout (`10 × f32`):
+  - `floats[0..3]`: `translation * 500.0`
+  - `floats[3]`: `angle_rad` (e.g. `1.571` = $\pi/2$ on `wroughtdoor`, `4.189` = $4\pi/3$ on `prison door01`, `3.142` = $\pi$ on `safe_door_1`)
+  - `floats[4..7]`: rotation `axis` (`[0, 1, 0]`, `[0.577, 0.577, 0.577]`, `[0, 0.707, 0.707]`)
+  - `floats[7..10]`: `scale` (`[sx, sy, sz]`)
+- Native wooden chests (`TREASURECHEST_1..4.TGA`, e.g. Starter Beach Chest at `[67970, 550, 52360]` in `MONASTERY1.PVL`) are already modeled in static level meshes and bound directly as interactive containers without placeholder boxes.
+
 ## Open Unknowns for Future Milestones
 - `.PVL` placed triggers/switches/zone-portal geometry & automatic level transitions.
 - `.OCT` octree spatial partitioning & frustum/portal visibility culling.

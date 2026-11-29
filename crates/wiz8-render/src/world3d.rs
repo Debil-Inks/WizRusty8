@@ -1,6 +1,6 @@
 use crate::collision::{LevelCollider, EYE_HEIGHT};
 use bytemuck::{Pod, Zeroable};
-use glam::{Mat4, Vec3};
+use glam::{Mat4, Quat, Vec3};
 use std::collections::HashMap;
 use wgpu::util::DeviceExt;
 use wiz8_formats::ifl::parse_ifl;
@@ -187,7 +187,15 @@ pub enum InteractableKind {
     ZonePortal { target_level: String },
 }
 
-/// Interactive prop (native `.PVL` chest/coffin, textured 3D door, switch, or zone portal).
+/// Embedded `.PVL` 3D door/safe/coffin model with pre-resolved level texture slots.
+#[derive(Debug, Clone)]
+pub struct EmbeddedPropModel {
+    pub mesh: StMesh,
+    /// Maps `mesh.materials[i]` -> index into `GpuLevelScene::textures`.
+    pub mat_to_tex: Vec<usize>,
+}
+
+/// Interactive prop (native `.PVL` chest/coffin, embedded 3D swinging door, switch, or zone exit).
 #[derive(Debug, Clone)]
 pub struct WorldInteractable {
     pub id: String,
@@ -195,9 +203,15 @@ pub struct WorldInteractable {
     pub kind: InteractableKind,
     pub position: Vec3,
     pub opened: bool,
-    /// True when the `.PVL` level geometry already contains the real 3D chest/coffin mesh.
+    /// Smooth 0.0 (closed) -> 1.0 (fully swung open) animation factor for 3D doors & coffin lids.
+    pub open_progress: f32,
+    /// World-space AABB when closed, used for solid locked-door blocking collision.
+    pub closed_aabb: (Vec3, Vec3),
+    /// True when the `.PVL` level geometry already contains the real 3D chest mesh.
     pub has_native_mesh: bool,
-    /// Index into `GpuLevelScene::textures` for textured 3D doors/chests (0 = white fallback).
+    /// Real embedded 3D `STMesh` door/safe/coffin geometry parsed directly from the `.PVL` file!
+    pub embedded_model: Option<EmbeddedPropModel>,
+    /// Fallback index into `GpuLevelScene::textures` when `embedded_model` is `None`.
     pub tex_idx: usize,
 }
 
@@ -318,6 +332,19 @@ impl GpuLevelScene {
         }
         self.projectiles.retain(|p| p.progress < 1.0);
 
+        // 1b. Smoothly swing opened 3D doors & slide opened coffin lids!
+        for prop in &mut self.interactables {
+            let target = if prop.opened { 1.0 } else { 0.0 };
+            if (prop.open_progress - target).abs() > 0.001 {
+                let step = dt * 1.8;
+                if prop.open_progress < target {
+                    prop.open_progress = (prop.open_progress + step).min(target);
+                } else {
+                    prop.open_progress = (prop.open_progress - step).max(target);
+                }
+            }
+        }
+
         // 2. Hostile patrol along .WPT edges (NPCs hold post and turn to face player nearby)
         let patrol_speed = 420.0 * dt; // ~0.85 m/s natural stalking speed
         for (mi, mon) in self.monsters.iter_mut().enumerate() {
@@ -396,6 +423,49 @@ impl GpuLevelScene {
                     }
                 }
             }
+        }
+    }
+
+    /// Blocks player movement against closed/locked 3D doors until they are unlocked and swung open!
+    pub fn slide_against_closed_doors(&self, feet_pos: Vec3, desired_feet: Vec3, radius: f32) -> Vec3 {
+        let mut pos = desired_feet;
+        let p_min_y = pos.y + 80.0;
+        let p_max_y = pos.y + EYE_HEIGHT;
+        for prop in &self.interactables {
+            if !matches!(prop.kind, InteractableKind::Door { .. }) || prop.open_progress >= 0.65 {
+                continue;
+            }
+            let (bmin, bmax) = prop.closed_aabb;
+            if p_max_y < bmin.y || p_min_y > bmax.y {
+                continue;
+            }
+            let min_x = bmin.x - radius;
+            let max_x = bmax.x + radius;
+            let min_z = bmin.z - radius;
+            let max_z = bmax.z + radius;
+            if pos.x > min_x && pos.x < max_x && pos.z > min_z && pos.z < max_z {
+                // Push out along the shallowest XZ penetration axis
+                let dx_lo = (pos.x - min_x).abs();
+                let dx_hi = (max_x - pos.x).abs();
+                let dz_lo = (pos.z - min_z).abs();
+                let dz_hi = (max_z - pos.z).abs();
+                let m = dx_lo.min(dx_hi).min(dz_lo).min(dz_hi);
+                if (m - dx_lo).abs() < 1e-3 {
+                    pos.x = min_x;
+                } else if (m - dx_hi).abs() < 1e-3 {
+                    pos.x = max_x;
+                } else if (m - dz_lo).abs() < 1e-3 {
+                    pos.z = min_z;
+                } else {
+                    pos.z = max_z;
+                }
+            }
+        }
+        let delta = Vec3::new(pos.x - feet_pos.x, 0.0, pos.z - feet_pos.z);
+        if delta.length() > (desired_feet - feet_pos).length() + radius * 2.0 {
+            feet_pos
+        } else {
+            pos
         }
     }
 }
@@ -1092,22 +1162,81 @@ impl World3dRenderer {
                 },
                 position: pos,
                 opened: false,
+                open_progress: 0.0,
+                closed_aabb: (pos - Vec3::splat(160.0), pos + Vec3::splat(160.0)),
                 has_native_mesh: true,
+                embedded_model: None,
                 tex_idx: default_chest_tex,
             });
         }
 
-        // 2. Spawn authentic placed .PVL doors, safes, coffins & switches (up to 16 per level)!
-        for (pi, prop) in level.props.iter().take(16).enumerate() {
-            let gy = collider
-                .ground_height_at(prop.position[0], prop.position[2], prop.position[1] + 600.0)
-                .unwrap_or(prop.position[1]);
+        // 2. Spawn authentic placed .PVL doors, safes, coffins & switches with their REAL embedded 3D STMeshes!
+        for (pi, prop) in level.props.iter().take(24).enumerate() {
             let low = prop.name.to_ascii_lowercase();
+            // Skip tiny bolt sub-parts (e.g. M-gate-00 bolt) if a parent door sits right beside it
+            if low.contains("m-gate") {
+                continue;
+            }
             let locked = low.contains("safe")
                 || low.contains("vault")
                 || low.contains("prison")
                 || low.contains("coffin")
+                || low.contains("wrought")
                 || pi % 2 == 0;
+
+            // Resolve embedded STMesh textures straight into `textures` cache!
+            let embedded_model = prop.embedded_mesh.as_ref().map(|sm| {
+                let mut m2t = Vec::with_capacity(sm.materials.len());
+                for mat in &sm.materials {
+                    let Some(tex_name) = mat.primary_texture() else {
+                        m2t.push(0);
+                        continue;
+                    };
+                    let Some(vfs_key) = vfs.resolve_level_texture(level_dir, tex_name) else {
+                        m2t.push(0);
+                        continue;
+                    };
+                    if let Some(&existing) = tex_cache.get(&vfs_key) {
+                        m2t.push(existing);
+                        continue;
+                    }
+                    let slot = match self.load_tga_bind_group(device, queue, vfs, &vfs_key) {
+                        Some(bg) => {
+                            let idx = textures.len();
+                            textures.push(TextureSlot { frames: vec![bg] });
+                            idx
+                        }
+                        None => 0,
+                    };
+                    tex_cache.insert(vfs_key, slot);
+                    m2t.push(slot);
+                }
+                EmbeddedPropModel {
+                    mesh: sm.clone(),
+                    mat_to_tex: m2t,
+                }
+            });
+
+            // Use the EXACT .PVL world position when we have an embedded STMesh (its local origin is the true hinge!),
+            // otherwise snap to collision floor.
+            let prop_pos = if embedded_model.is_some() {
+                Vec3::from_array(prop.position)
+            } else {
+                let gy = collider
+                    .ground_height_at(prop.position[0], prop.position[2], prop.position[1] + 600.0)
+                    .unwrap_or(prop.position[1]);
+                Vec3::new(prop.position[0], gy, prop.position[2])
+            };
+
+            let closed_aabb = if let Some(em) = &embedded_model {
+                compute_embedded_prop_aabb(&em.mesh, prop_pos)
+            } else {
+                (
+                    prop_pos + Vec3::new(-340.0, 0.0, -40.0),
+                    prop_pos + Vec3::new(340.0, 960.0, 40.0),
+                )
+            };
+
             let (kind, has_native_mesh, tex_idx) = match prop.kind {
                 PvlPropKind::Door => {
                     let t = if low.contains("wrought") || low.contains("gate") || low.contains("prison") {
@@ -1120,10 +1249,11 @@ impl World3dRenderer {
                     (InteractableKind::Door { locked }, false, t)
                 }
                 PvlPropKind::Container => {
-                    let is_coffin_or_safe = low.contains("coffin") || low.contains("safe");
+                    let has_native = embedded_model.is_none()
+                        && (low.contains("coffin") || low.contains("safe"));
                     (
                         InteractableKind::Chest { locked },
-                        is_coffin_or_safe,
+                        has_native,
                         if low.contains("safe") { default_safe_tex } else { default_chest_tex },
                     )
                 }
@@ -1133,9 +1263,12 @@ impl World3dRenderer {
                 id: format!("{pvl_vfs_key}:pvl_prop:{pi}:{}", prop.name),
                 name: prop.name.clone(),
                 kind,
-                position: Vec3::new(prop.position[0], gy, prop.position[2]),
+                position: prop_pos,
                 opened: false,
+                open_progress: 0.0,
+                closed_aabb,
                 has_native_mesh,
+                embedded_model,
                 tex_idx,
             });
         }
@@ -1153,41 +1286,53 @@ impl World3dRenderer {
                                 node.position[1] + 600.0,
                             )
                             .unwrap_or(node.position[1]);
+                        let p = Vec3::new(node.position[0], gy, node.position[2]);
                         interactables.push(WorldInteractable {
                             id: format!("{pvl_vfs_key}:chest{ci}"),
                             name: chest_names[ci % chest_names.len()].to_string(),
                             kind: InteractableKind::Chest { locked: ci == 1 },
-                            position: Vec3::new(node.position[0], gy, node.position[2]),
+                            position: p,
                             opened: false,
+                            open_progress: 0.0,
+                            closed_aabb: (p - Vec3::splat(160.0), p + Vec3::splat(160.0)),
                             has_native_mesh: false,
+                            embedded_model: None,
                             tex_idx: default_chest_tex,
                         });
                     }
                 }
             }
-            // Place a Zone Exit Portal near a mid/far waypoint
+            // Place a sleek Zone Exit Threshold Rune near the far exit waypoint
             if graph.nodes.len() > 3 {
                 let portal_idx = (graph.nodes.len() / 2).clamp(3, graph.nodes.len() - 1);
                 let node = &graph.nodes[portal_idx];
                 let gy = collider
                     .ground_height_at(node.position[0], node.position[2], node.position[1] + 600.0)
                     .unwrap_or(node.position[1]);
+                let p = Vec3::new(node.position[0], gy, node.position[2]);
                 let (dest_label, dest_query) = next_connected_zone(pvl_vfs_key);
                 interactables.push(WorldInteractable {
                     id: format!("{pvl_vfs_key}:portal0"),
-                    name: format!("Zone Portal -> {dest_label}"),
+                    name: format!("Zone Exit -> {dest_label}"),
                     kind: InteractableKind::ZonePortal {
                         target_level: dest_query.to_string(),
                     },
-                    position: Vec3::new(node.position[0], gy, node.position[2]),
+                    position: p,
                     opened: false,
+                    open_progress: 0.0,
+                    closed_aabb: (p, p),
                     has_native_mesh: false,
+                    embedded_model: None,
                     tex_idx: 0,
                 });
             }
         }
 
-        let prop_cap = (interactables.len() * 72 + 8 * 72).max(144);
+        let embedded_tris: usize = interactables
+            .iter()
+            .filter_map(|p| p.embedded_model.as_ref().map(|m| m.mesh.polys.len()))
+            .sum();
+        let prop_cap = (embedded_tris * 3 + interactables.len() * 72 + 8 * 72).max(256);
         let prop_init = vec![
             WorldVertex {
                 pos: [0.0; 3],
@@ -1488,6 +1633,45 @@ fn push_colored_box(
     }
 }
 
+fn transform_prop_vertex(mesh: &StMesh, local: [f32; 3], world_pos: Vec3, hinge_yaw: f32, slide: Vec3) -> Vec3 {
+    let tf = mesh.transform;
+    let scaled = Vec3::new(
+        local[0] * tf.scale[0],
+        local[1] * tf.scale[1],
+        local[2] * tf.scale[2],
+    );
+    let axis = Vec3::from_array(tf.axis);
+    let base_rot = if axis.length_squared() > 1e-5 && tf.angle_rad.abs() > 1e-5 {
+        Quat::from_axis_angle(axis.normalize(), tf.angle_rad)
+    } else {
+        Quat::IDENTITY
+    };
+    let oriented = base_rot * scaled + Vec3::from_array(tf.translation);
+    let swung = if hinge_yaw.abs() > 1e-4 {
+        Quat::from_rotation_y(hinge_yaw) * oriented
+    } else {
+        oriented
+    };
+    world_pos + swung + slide
+}
+
+fn compute_embedded_prop_aabb(mesh: &StMesh, world_pos: Vec3) -> (Vec3, Vec3) {
+    let mut bmin = Vec3::splat(f32::INFINITY);
+    let mut bmax = Vec3::splat(f32::NEG_INFINITY);
+    if let Some(f0) = mesh.frames.first() {
+        for &v in f0 {
+            let p = transform_prop_vertex(mesh, v, world_pos, 0.0, Vec3::ZERO);
+            bmin = bmin.min(p);
+            bmax = bmax.max(p);
+        }
+    }
+    if !bmin.x.is_finite() {
+        (world_pos - Vec3::splat(200.0), world_pos + Vec3::splat(200.0))
+    } else {
+        (bmin, bmax)
+    }
+}
+
 fn rebuild_interactable_props(queue: &wgpu::Queue, scene: &mut GpuLevelScene, anim_time: f32) {
     scene.prop_scratch.clear();
     scene.prop_batches.clear();
@@ -1495,6 +1679,73 @@ fn rebuild_interactable_props(queue: &wgpu::Queue, scene: &mut GpuLevelScene, an
     let bob = (anim_time * 2.6).sin() * 32.0;
 
     for prop in &scene.interactables {
+        // 1. REAL EMBEDDED .PVL 3D DOOR / SAFE / COFFIN LID STMesh!
+        if let Some(em) = &prop.embedded_model {
+            if let Some(verts) = em.mesh.frames.first() {
+                let (hinge_yaw, slide) = match prop.kind {
+                    InteractableKind::Door { .. } => (prop.open_progress * 1.48, Vec3::ZERO),
+                    InteractableKind::Chest { .. } => {
+                        (0.0, Vec3::new(prop.open_progress * 420.0, 0.0, 0.0))
+                    }
+                    _ => (0.0, Vec3::ZERO),
+                };
+                // Group polygons by texture slot so each material binds its exact TGA (wrought_gate.tga, metal1.tga, door_01.tga...)
+                let mut by_tex: HashMap<usize, Vec<WorldVertex>> = HashMap::new();
+                for poly in &em.mesh.polys {
+                    let t_slot = em
+                        .mat_to_tex
+                        .get(poly.material_idx as usize)
+                        .copied()
+                        .unwrap_or(0);
+                    let t_slot = if t_slot < scene.textures.len() { t_slot } else { 0 };
+                    let mut wp = [Vec3::ZERO; 3];
+                    let mut valid = true;
+                    for k in 0..3 {
+                        let vi = poly.verts[k] as usize;
+                        if vi >= verts.len() {
+                            valid = false;
+                            break;
+                        }
+                        wp[k] = transform_prop_vertex(&em.mesh, verts[vi], prop.position, hinge_yaw, slide);
+                    }
+                    if !valid {
+                        continue;
+                    }
+                    let normal = (wp[1] - wp[0]).cross(wp[2] - wp[0]).normalize_or_zero();
+                    let n = if normal.length_squared() < 0.01 { Vec3::Y } else { normal };
+                    let bucket = by_tex.entry(t_slot).or_default();
+                    for k in 0..3 {
+                        let uv = poly.uvs[k];
+                        bucket.push(WorldVertex {
+                            pos: wp[k].to_array(),
+                            normal: n.to_array(),
+                            uv: [uv[0], uv[1]],
+                            color: [0.92, 0.90, 0.86, 1.0],
+                        });
+                    }
+                }
+                let mut keys: Vec<usize> = by_tex.keys().copied().collect();
+                keys.sort();
+                for t_slot in keys {
+                    if let Some(vs) = by_tex.remove(&t_slot) {
+                        if vs.is_empty() {
+                            continue;
+                        }
+                        let start = scene.prop_scratch.len() as u32;
+                        scene.prop_scratch.extend(vs);
+                        let end = scene.prop_scratch.len() as u32;
+                        scene.prop_batches.push(DrawBatch {
+                            tex_idx: t_slot,
+                            vertex_start: start,
+                            vertex_count: end - start,
+                        });
+                    }
+                }
+                continue;
+            }
+        }
+
+        // 2. Native .PVL chests (tiny sparkle only), fallback textured doors, switches & exit runes
         let start = scene.prop_scratch.len() as u32;
         let tex_idx = if prop.tex_idx < scene.textures.len() {
             prop.tex_idx
@@ -1506,8 +1757,6 @@ fn rebuild_interactable_props(queue: &wgpu::Queue, scene: &mut GpuLevelScene, an
         match prop.kind {
             InteractableKind::Chest { locked } => {
                 if prop.has_native_mesh {
-                    // Native .PVL chest/coffin is ALREADY modeled & textured in the level!
-                    // Show only a subtle floating golden gem sparkle until looted.
                     if !prop.opened {
                         used_tex = 0;
                         let gem_col = if locked {
@@ -1523,7 +1772,6 @@ fn rebuild_interactable_props(queue: &wgpu::Queue, scene: &mut GpuLevelScene, an
                         );
                     }
                 } else {
-                    // Fallback chest uses authentic level TREASURECHEST / wood TGA texture!
                     let h = if prop.opened { 120.0 } else { 190.0 };
                     let tint = if prop.opened {
                         [0.55, 0.52, 0.48, 1.0]
@@ -1538,20 +1786,14 @@ fn rebuild_interactable_props(queue: &wgpu::Queue, scene: &mut GpuLevelScene, an
                     );
                 }
             }
-            InteractableKind::Door { locked } => {
-                // Closed doors render with authentic Wizardry 8 gate/door/safe TGA texture;
-                // once unlocked/opened, the doorway clears cleanly!
-                if !prop.opened {
-                    let tint = if locked {
-                        [0.88, 0.84, 0.80, 1.0]
-                    } else {
-                        [0.94, 0.92, 0.88, 1.0]
-                    };
+            InteractableKind::Door { .. } => {
+                if prop.open_progress < 0.95 {
+                    let slide_x = prop.open_progress * 680.0;
                     push_colored_box(
                         &mut scene.prop_scratch,
-                        prop.position + Vec3::new(0.0, 480.0, 0.0),
+                        prop.position + Vec3::new(slide_x, 480.0, 0.0),
                         Vec3::new(340.0, 480.0, 28.0),
-                        tint,
+                        [0.90, 0.88, 0.84, 1.0],
                     );
                 }
             }
@@ -1569,18 +1811,19 @@ fn rebuild_interactable_props(queue: &wgpu::Queue, scene: &mut GpuLevelScene, an
                 );
             }
             InteractableKind::ZonePortal { .. } => {
+                // Sleek glowing threshold rune flush on the floor (replaces boxy cyan pillar!)
                 used_tex = 0;
                 push_colored_box(
                     &mut scene.prop_scratch,
-                    prop.position + Vec3::new(0.0, 480.0, 0.0),
-                    Vec3::new(95.0, 480.0, 95.0),
-                    [0.22, 0.72 * pulse, 0.96 * pulse, 1.0],
+                    prop.position + Vec3::new(0.0, 14.0, 0.0),
+                    Vec3::new(280.0, 14.0, 280.0),
+                    [0.24, 0.78 * pulse, 0.96 * pulse, 1.0],
                 );
                 push_colored_box(
                     &mut scene.prop_scratch,
-                    prop.position + Vec3::new(0.0, 1120.0 + bob, 0.0),
-                    Vec3::new(130.0, 130.0, 130.0),
-                    [0.65, 0.95 * pulse, 1.0, 1.0],
+                    prop.position + Vec3::new(0.0, 460.0 + bob, 0.0),
+                    Vec3::splat(38.0),
+                    [0.72, 0.96 * pulse, 1.0, 1.0],
                 );
             }
         }

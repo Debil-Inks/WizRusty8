@@ -57,16 +57,22 @@ mod tests {
         let mut total_tris = 0usize;
         let mut total_named_pos = 0usize;
         let mut total_props = 0usize;
+        let mut total_prop_meshes = 0usize;
         for key in &pvls {
             let bytes = vfs.read(key).unwrap();
             let lvl = pvl::PvlLevel::parse(&bytes).unwrap_or_else(|e| panic!("{key}: {e}"));
             total_tris += lvl.total_triangles();
             total_named_pos += lvl.named_positions.len();
             total_props += lvl.props.len();
+            total_prop_meshes += lvl.props.iter().filter(|p| p.embedded_mesh.is_some()).count();
         }
         assert_eq!(total_tris, 1_032_554);
         assert!(total_named_pos >= 180);
         assert!(total_props >= 80, "expected >=80 placed PVL props/doors, got {total_props}");
+        assert!(
+            total_prop_meshes >= 40,
+            "expected >=40 embedded PVL 3D door/prop STMeshes, got {total_prop_meshes}"
+        );
 
         // 5. All 35 WPT waypoint graphs (nodes + 14-byte corridor edges)
         let wpts = vfs.list("Levels/", Some(".WPT"));

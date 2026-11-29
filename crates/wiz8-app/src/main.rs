@@ -298,6 +298,7 @@ impl Wiz8App {
                     for ch in &mut scene.interactables {
                         if self.opened_chests.contains(&ch.id) {
                             ch.opened = true;
+                            ch.open_progress = 1.0;
                         }
                     }
                     self.camera = FlyCamera::new(scene.spawn_pos);
@@ -1053,6 +1054,7 @@ impl Wiz8App {
                 let mut resolved = scene
                     .collider
                     .slide_horizontal(feet, desired_feet, PLAYER_RADIUS);
+                resolved = scene.slide_against_closed_doors(feet, resolved, PLAYER_RADIUS);
 
                 self.camera.velocity_y -= GRAVITY * dt;
                 resolved.y += self.camera.velocity_y * dt;
@@ -1186,11 +1188,11 @@ impl Wiz8App {
                 Ui2dRenderer::push_text_shadow(
                     &mut draws,
                     &gpu.rpg_ui.font_small,
-                    72.0,
+                    68.0,
                     456.0,
                     1.0,
                     rpg_ui::COL_GOLD,
-                    "WizRusty8 M8 | Spells PL1-7, Skills, Patrols, 3D VFX, Quests & Locks",
+                    "WizRusty8 M9 | Real 3D PVL Swinging Doors, Door Collision, Spells & Quests",
                 );
                 gpu.ui.render(
                     &gpu.device,
@@ -2693,21 +2695,24 @@ fn run_headless_check(vfs: &Wiz8Vfs) {
     let mut total_meshes = 0usize;
     let mut total_np = 0usize;
     let mut total_props = 0usize;
+    let mut total_prop_meshes = 0usize;
     for key in &pvls {
         let lvl = PvlLevel::parse(&vfs.read(key).unwrap()).unwrap();
         total_tris += lvl.total_triangles();
         total_meshes += lvl.meshes.len();
         total_np += lvl.named_positions.len();
         total_props += lvl.props.len();
+        total_prop_meshes += lvl.props.iter().filter(|p| p.embedded_mesh.is_some()).count();
     }
     println!(
-        "PVL Levels verified: {}/{} ({} meshes, {} triangles, {} named positions, {} placed doors/props)",
+        "PVL Levels verified: {}/{} ({} meshes, {} triangles, {} named positions, {} props / {} embedded 3D STMeshes)",
         pvls.len(),
         pvls.len(),
         total_meshes,
         total_tris,
         total_np,
-        total_props
+        total_props,
+        total_prop_meshes
     );
     let wpts = vfs.list("Levels/", Some(".WPT"));
     let mut total_wpt_nodes = 0usize;
