@@ -4,8 +4,8 @@ mod rpg_ui;
 
 use clap::Parser;
 use gameplay_ui::{
-    build_combat_modal, build_dialogue_modal, build_inventory_modal, push_world_prompts,
-    DialogueSession,
+    build_combat_modal, build_dialogue_modal, build_inventory_modal, build_lockpick_modal,
+    build_quest_journal_modal, push_world_prompts, DialogueSession,
 };
 use glam::Vec3;
 use map_shop_ui::{
@@ -44,8 +44,9 @@ use wiz8_render::collision::{EYE_HEIGHT, GRAVITY, JUMP_VELOCITY, MAX_STEP_UP, PL
 use wiz8_render::ui2d::{GpuSprite, Ui2dRenderer, UiDrawCall, VIRTUAL_HEIGHT, VIRTUAL_WIDTH};
 use wiz8_render::world3d::{FlyCamera, GpuLevelScene, InteractableKind, World3dRenderer};
 use wiz8_rules::{
-    AttributeKind, CombatEnemy, CombatOutcome, CombatSpell, CombatState, InventoryItem, Party,
-    PlannedAction, SaveSnapshot,
+    find_rpc_for_nsf, AttributeKind, CombatEnemy, CombatOutcome, CombatSpell, CombatState,
+    InventoryItem, LockpickOutcome, LockpickState, Party, PlannedAction, QuestJournal,
+    SaveSnapshot,
 };
 use wiz8_vfs::Wiz8Vfs;
 
@@ -86,7 +87,9 @@ enum AppScreen {
 
 #[derive(Debug, Clone)]
 enum NearbyTarget {
-    Chest { idx: usize, name: String },
+    Chest { idx: usize, name: String, locked: bool },
+    Door { idx: usize, name: String, locked: bool },
+    Switch { idx: usize, name: String },
     ZonePortal { name: String, target_level: String },
     Npc { label: String },
     Enemy { idx: usize, label: String, mon_key: String },
@@ -130,6 +133,8 @@ struct Wiz8App {
     show_minimap: bool,
     automap_zoom: f32,
     shop_state: ShopUiState,
+    journal: QuestJournal,
+    lockpick: Option<(usize, LockpickState)>,
     combat: Option<CombatState>,
     dialogue: Option<DialogueSession>,
     selected_bp_idx: usize,
@@ -177,6 +182,8 @@ impl Wiz8App {
             show_minimap: true,
             automap_zoom: 1.0,
             shop_state: ShopUiState::default(),
+            journal: QuestJournal::new(),
+            lockpick: None,
             combat: None,
             dialogue: None,
             selected_bp_idx: 0,
@@ -300,6 +307,10 @@ impl Wiz8App {
                 self.ui_state.overlay = WorldOverlay::None;
                 self.combat = None;
                 self.dialogue = None;
+                self.lockpick = None;
+                if key.to_ascii_uppercase().contains("ASCENSION") {
+                    self.journal.set_fact(34, "FACT_ASTRAL_POSSESS");
+                }
                 self.update_window_title();
                 self.audio.play_music_from_vfs(&self.vfs, music_for_level(&key));
             }
@@ -421,13 +432,23 @@ impl Wiz8App {
         let mut best: Option<(NearbyTarget, f32)> = None;
 
         for (i, ch) in scene.interactables.iter().enumerate() {
-            if ch.opened && matches!(ch.kind, InteractableKind::Chest) {
+            if ch.opened && !matches!(ch.kind, InteractableKind::ZonePortal { .. }) {
                 continue;
             }
             let d = cam.distance(ch.position);
             if d < max_dist && best.as_ref().map(|(_, bd)| d < *bd).unwrap_or(true) {
                 let tgt = match &ch.kind {
-                    InteractableKind::Chest => NearbyTarget::Chest {
+                    InteractableKind::Chest { locked } => NearbyTarget::Chest {
+                        idx: i,
+                        name: ch.name.clone(),
+                        locked: *locked,
+                    },
+                    InteractableKind::Door { locked } => NearbyTarget::Door {
+                        idx: i,
+                        name: ch.name.clone(),
+                        locked: *locked,
+                    },
+                    InteractableKind::Switch => NearbyTarget::Switch {
                         idx: i,
                         name: ch.name.clone(),
                     },
@@ -469,8 +490,22 @@ impl Wiz8App {
         let (target, dist) = self.find_nearby_target()?;
         let meters = dist / 500.0;
         Some(match target {
-            NearbyTarget::Chest { name, .. } => {
-                format!("[F] Open {name} ({meters:.1}m)")
+            NearbyTarget::Chest { name, locked, .. } => {
+                if locked {
+                    format!("[F] Pick Lock on {name} ({meters:.1}m)")
+                } else {
+                    format!("[F] Open {name} ({meters:.1}m)")
+                }
+            }
+            NearbyTarget::Door { name, locked, .. } => {
+                if locked {
+                    format!("[F] Pick Locked Door: {name} ({meters:.1}m)")
+                } else {
+                    format!("[F] Open Door: {name} ({meters:.1}m)")
+                }
+            }
+            NearbyTarget::Switch { name, .. } => {
+                format!("[F] Pull Switch: {name} ({meters:.1}m)")
             }
             NearbyTarget::ZonePortal { name, .. } => {
                 format!("[F] Enter {name} ({meters:.1}m)")
@@ -490,22 +525,31 @@ impl Wiz8App {
             return;
         };
         match target {
-            NearbyTarget::Chest { idx, name } => {
-                let loot = self.pick_real_loot_item();
-                let gold_bonus = 35 + ((self.rng_counter as u32 * 19) % 90);
+            NearbyTarget::Chest { idx, name, locked } => {
+                if locked {
+                    self.start_lockpick_for(idx, &name, false);
+                } else {
+                    self.loot_chest_by_idx(idx, &name, false);
+                }
+            }
+            NearbyTarget::Door { idx, name, locked } => {
+                if locked {
+                    self.start_lockpick_for(idx, &name, true);
+                } else {
+                    self.open_door_by_idx(idx, &name);
+                }
+            }
+            NearbyTarget::Switch { idx, name } => {
                 if let Some(scene) = self.gpu.as_mut().and_then(|g| g.scene.as_mut()) {
-                    if let Some(ch) = scene.interactables.get_mut(idx) {
-                        ch.opened = true;
-                        self.opened_chests.insert(ch.id.clone());
+                    if let Some(sw) = scene.interactables.get_mut(idx) {
+                        sw.opened = true;
+                        self.opened_chests.insert(sw.id.clone());
                     }
                 }
-                self.party.gold += gold_bonus;
-                let loot_name = loot.name.clone();
-                self.party.backpack.push(loot);
-                self.audio.play_sfx(&self.vfs, SfxKind::ChestOpen);
-                self.show_toast(format!(
-                    "Opened {name}! Found {loot_name} & +{gold_bonus} Gold!"
-                ));
+                self.audio.play_sfx(&self.vfs, SfxKind::LeverPull);
+                self.journal
+                    .set_fact(9002, "WIZ8_MONASTERY_LOCK_OPENED");
+                self.show_toast(format!("Pulled {name}! A distant mechanism clicks open."));
             }
             NearbyTarget::ZonePortal { name, target_level } => {
                 self.audio.play_sfx(&self.vfs, SfxKind::DoorOpen);
@@ -525,6 +569,109 @@ impl Wiz8App {
         }
     }
 
+    fn start_lockpick_for(&mut self, prop_idx: usize, name: &str, is_door: bool) {
+        self.rng_counter = self.rng_counter.wrapping_add(43);
+        let id = self
+            .gpu
+            .as_ref()
+            .and_then(|g| g.scene.as_ref())
+            .and_then(|s| s.interactables.get(prop_idx))
+            .map(|p| p.id.clone())
+            .unwrap_or_else(|| name.to_string());
+        let seed = self.rng_counter ^ (self.start_time.elapsed().as_nanos() as u64);
+        let state = LockpickState::start(id, name, is_door, &self.party, seed);
+        self.lockpick = Some((prop_idx, state));
+        self.ui_state.overlay = WorldOverlay::Lockpick;
+        self.audio.play_sfx(&self.vfs, SfxKind::UiClick);
+    }
+
+    fn loot_chest_by_idx(&mut self, idx: usize, name: &str, bonus_locked: bool) {
+        let loot = self.pick_real_loot_item();
+        let gold_bonus = (if bonus_locked { 85 } else { 35 }) + ((self.rng_counter as u32 * 19) % 90);
+        if let Some(scene) = self.gpu.as_mut().and_then(|g| g.scene.as_mut()) {
+            if let Some(ch) = scene.interactables.get_mut(idx) {
+                ch.opened = true;
+                self.opened_chests.insert(ch.id.clone());
+            }
+        }
+        self.party.gold += gold_bonus;
+        let loot_name = loot.name.clone();
+        self.party.backpack.push(loot);
+        if name.to_ascii_lowercase().contains("starter") {
+            self.journal
+                .set_fact(9001, "WIZ8_MONASTERY_STARTER_LOOTED");
+        }
+        if bonus_locked {
+            self.journal.set_fact(9002, "WIZ8_MONASTERY_LOCK_OPENED");
+            if name.to_ascii_lowercase().contains("safe")
+                || name.to_ascii_lowercase().contains("vault")
+            {
+                self.journal
+                    .set_fact(36, "FACT_ARNIKA_BANK_VAULT_OPEN");
+            }
+        }
+        self.audio.play_sfx(&self.vfs, SfxKind::ChestOpen);
+        self.show_toast(format!(
+            "Opened {name}! Found {loot_name} & +{gold_bonus} Gold!"
+        ));
+    }
+
+    fn open_door_by_idx(&mut self, idx: usize, name: &str) {
+        if let Some(scene) = self.gpu.as_mut().and_then(|g| g.scene.as_mut()) {
+            if let Some(prop) = scene.interactables.get_mut(idx) {
+                prop.opened = true;
+                self.opened_chests.insert(prop.id.clone());
+            }
+        }
+        self.journal.set_fact(9002, "WIZ8_MONASTERY_LOCK_OPENED");
+        if name.to_ascii_lowercase().contains("safe")
+            || name.to_ascii_lowercase().contains("vault")
+        {
+            self.journal
+                .set_fact(36, "FACT_ARNIKA_BANK_VAULT_OPEN");
+        }
+        self.audio.play_sfx(&self.vfs, SfxKind::DoorOpen);
+        self.show_toast(format!("Unlocked & opened {name}!"));
+    }
+
+    fn finish_lockpick_overlay(&mut self) {
+        if let Some((prop_idx, state)) = self.lockpick.take() {
+            if state.outcome == LockpickOutcome::Unlocked {
+                if state.is_door {
+                    self.open_door_by_idx(prop_idx, &state.target_name);
+                } else {
+                    self.loot_chest_by_idx(prop_idx, &state.target_name, true);
+                }
+            }
+        }
+        self.ui_state.overlay = WorldOverlay::None;
+    }
+
+    fn recruit_active_dialogue_rpc(&mut self) {
+        let Some(dlg) = &self.dialogue else {
+            return;
+        };
+        let Some(rpc) = find_rpc_for_nsf(&dlg.script.npc_key) else {
+            return;
+        };
+        if self.party.members.iter().any(|m| m.name == rpc.name) {
+            self.show_toast(format!("{} is already in your party!", rpc.name));
+            return;
+        }
+        let hero = rpc.instantiate();
+        if self.party.members.len() >= 6 {
+            self.party.members[5] = hero;
+        } else {
+            self.party.members.push(hero);
+        }
+        self.journal.set_fact(rpc.fact_id, rpc.fact_name);
+        if rpc.fact_id == 195 {
+            self.journal.set_fact(193, "FACT_VI_RESCUED");
+        }
+        self.audio.play_sfx(&self.vfs, SfxKind::LevelUp);
+        self.show_toast(rpc.join_quote);
+    }
+
     fn open_dialogue_by_index(&mut self, idx: usize) {
         if self.nsf_keys.is_empty() {
             return;
@@ -533,6 +680,9 @@ impl Wiz8App {
         let key = self.nsf_keys[idx].clone();
         if let Ok(bytes) = self.vfs.read(&key) {
             if let Ok(script) = NsfScript::parse(&key, &bytes) {
+                if key.to_ascii_uppercase().contains("NPC_MYLES") {
+                    self.journal.set_fact(28, "FACT_ARNIKA_MYLES_MEET_ONCE");
+                }
                 self.dialogue = Some(DialogueSession::from_script(script, idx));
                 self.ui_state.overlay = WorldOverlay::Dialogue;
                 self.audio.play_sfx(&self.vfs, SfxKind::UiClick);
@@ -644,17 +794,17 @@ impl Wiz8App {
             .map(|s| s.to_ascii_uppercase())
             .unwrap_or_default();
         let preferred = if lvl.contains("MONASTERY") {
-            "NPC_ALETHEIDES.NSF"
+            "NPC_VI.NSF"
         } else if lvl.contains("ARNIKA") {
-            "NPC_HELI.NSF"
+            "NPC_MYLES.NSF"
         } else if lvl.contains("TRYNNIE") {
             "NPC_BURZ.NSF"
         } else if lvl.contains("RAPAX") {
             "NPC_ANTONE.NSF"
         } else if lvl.contains("CAMP") {
-            "NPC_BALBRAK.NSF"
+            "NPC_SAXX.NSF"
         } else {
-            "NPC_MYLES.NSF"
+            "NPC_SPARKLE.NSF"
         };
         let idx = self
             .nsf_keys
@@ -798,6 +948,7 @@ impl Wiz8App {
             party: self.party.clone(),
             defeated_actors: self.defeated_actors.clone(),
             opened_chests: self.opened_chests.clone(),
+            active_facts: self.journal.active_facts.clone(),
         };
         match snap.write_to_file(&PathBuf::from(QUICKSAVE_PATH)) {
             Ok(()) => {
@@ -816,6 +967,7 @@ impl Wiz8App {
                 self.party = snap.party;
                 self.defeated_actors = snap.defeated_actors;
                 self.opened_chests = snap.opened_chests;
+                self.journal.active_facts = snap.active_facts;
                 self.walk_mode = snap.walk_mode;
                 self.load_level_matching(&snap.level_key);
                 self.camera.position = Vec3::from_array(snap.camera_pos);
@@ -1030,11 +1182,11 @@ impl Wiz8App {
                 Ui2dRenderer::push_text_shadow(
                     &mut draws,
                     &gpu.rpg_ui.font_small,
-                    92.0,
+                    78.0,
                     456.0,
                     1.0,
                     rpg_ui::COL_GOLD,
-                    "WizRusty8 M6 | Dynamic Lights, Footsteps, Automap, Mouse UI & Beach Start",
+                    "WizRusty8 M7 | PVL Doors, Lockpicking, Quest Journal, RPCs & Dynamic Lights",
                 );
                 gpu.ui.render(
                     &gpu.device,
@@ -1120,6 +1272,25 @@ impl Wiz8App {
                                 scene,
                                 &self.camera,
                                 self.automap_zoom,
+                            );
+                        }
+                    }
+                    WorldOverlay::Quests => {
+                        build_quest_journal_modal(
+                            &mut overlay_draws,
+                            &gpu.ui,
+                            &gpu.rpg_ui,
+                            &self.journal,
+                        );
+                    }
+                    WorldOverlay::Lockpick => {
+                        if let Some((_, lock)) = &self.lockpick {
+                            build_lockpick_modal(
+                                &mut overlay_draws,
+                                &gpu.ui,
+                                &gpu.rpg_ui,
+                                &self.party,
+                                lock,
                             );
                         }
                     }
@@ -1561,6 +1732,9 @@ impl ApplicationHandler for Wiz8App {
                                             KeyCode::KeyS if fresh => {
                                                 self.open_zone_shop();
                                             }
+                                            KeyCode::KeyR if fresh => {
+                                                self.recruit_active_dialogue_rpc();
+                                            }
                                             KeyCode::ArrowUp => {
                                                 if let Some(d) = &mut self.dialogue {
                                                     d.move_topic(-1);
@@ -1666,6 +1840,67 @@ impl ApplicationHandler for Wiz8App {
                                             KeyCode::Minus | KeyCode::PageDown => {
                                                 self.automap_zoom =
                                                     (self.automap_zoom - 0.25).clamp(1.0, 4.0);
+                                            }
+                                            _ => {}
+                                        }
+                                        return;
+                                    }
+
+                                    // 2d. Active Locks & Traps Tumbler Mini-Game
+                                    if self.ui_state.overlay == WorldOverlay::Lockpick {
+                                        if let Some(pin) = slot_from_digit_key(code) {
+                                            if let Some((_, lock)) = &mut self.lockpick {
+                                                let ok = lock.pick_pin(pin, &mut self.party);
+                                                if lock.outcome == LockpickOutcome::Unlocked {
+                                                    self.audio.play_sfx(&self.vfs, SfxKind::LockSuccess);
+                                                } else if ok {
+                                                    self.audio.play_sfx(&self.vfs, SfxKind::LockPin);
+                                                } else {
+                                                    self.audio.play_sfx(&self.vfs, SfxKind::LockFail);
+                                                }
+                                            }
+                                            return;
+                                        }
+                                        match code {
+                                            KeyCode::Escape if fresh => {
+                                                self.lockpick = None;
+                                                self.ui_state.overlay = WorldOverlay::None;
+                                            }
+                                            KeyCode::KeyD if fresh => {
+                                                if let Some((_, lock)) = &mut self.lockpick {
+                                                    let ok = lock.disarm_trap(&mut self.party);
+                                                    self.audio.play_sfx(
+                                                        &self.vfs,
+                                                        if ok {
+                                                            SfxKind::LockPin
+                                                        } else {
+                                                            SfxKind::WeaponHit
+                                                        },
+                                                    );
+                                                }
+                                            }
+                                            KeyCode::KeyX if fresh => {
+                                                if let Some((_, lock)) = &mut self.lockpick {
+                                                    let ok = lock.force_lock(&mut self.party);
+                                                    self.audio.play_sfx(
+                                                        &self.vfs,
+                                                        if ok {
+                                                            SfxKind::ForceSuccess
+                                                        } else {
+                                                            SfxKind::ForceFail
+                                                        },
+                                                    );
+                                                }
+                                            }
+                                            KeyCode::Enter | KeyCode::Space if fresh => {
+                                                let unlocked = self
+                                                    .lockpick
+                                                    .as_ref()
+                                                    .map(|(_, l)| l.outcome == LockpickOutcome::Unlocked)
+                                                    .unwrap_or(false);
+                                                if unlocked {
+                                                    self.finish_lockpick_overlay();
+                                                }
                                             }
                                             _ => {}
                                         }
@@ -1784,6 +2019,10 @@ impl ApplicationHandler for Wiz8App {
                                         }
                                         KeyCode::KeyV if fresh => {
                                             self.ui_state.toggle_overlay(WorldOverlay::Automap);
+                                            self.audio.play_sfx(&self.vfs, SfxKind::UiClick);
+                                        }
+                                        KeyCode::KeyL if fresh => {
+                                            self.ui_state.toggle_overlay(WorldOverlay::Quests);
                                             self.audio.play_sfx(&self.vfs, SfxKind::UiClick);
                                         }
                                         KeyCode::KeyJ if fresh => self.open_zone_shop(),
@@ -2082,6 +2321,33 @@ impl ApplicationHandler for Wiz8App {
                                             handled_ui = true;
                                         }
                                     }
+                                    WorldOverlay::Lockpick => {
+                                        // Clicking directly on a brass tumbler pin picks it!
+                                        if (80.0..=464.0).contains(&vx)
+                                            && (164.0..=288.0).contains(&vy)
+                                        {
+                                            if let Some((_, lock)) = &mut self.lockpick {
+                                                let n = lock.pins_set.len().max(1);
+                                                let spacing = 360.0 / (n as f32);
+                                                let pin = ((vx - 92.0) / spacing)
+                                                    .floor()
+                                                    .clamp(0.0, (n - 1) as f32)
+                                                    as usize;
+                                                let ok = lock.pick_pin(pin, &mut self.party);
+                                                if lock.outcome == LockpickOutcome::Unlocked {
+                                                    self.audio
+                                                        .play_sfx(&self.vfs, SfxKind::LockSuccess);
+                                                } else if ok {
+                                                    self.audio
+                                                        .play_sfx(&self.vfs, SfxKind::LockPin);
+                                                } else {
+                                                    self.audio
+                                                        .play_sfx(&self.vfs, SfxKind::LockFail);
+                                                }
+                                            }
+                                            handled_ui = true;
+                                        }
+                                    }
                                     WorldOverlay::Combat => {
                                         if (30.0..=514.0).contains(&vx)
                                             && (84.0..=144.0).contains(&vy)
@@ -2262,19 +2528,22 @@ fn run_headless_check(vfs: &Wiz8Vfs) {
     let mut total_tris = 0usize;
     let mut total_meshes = 0usize;
     let mut total_np = 0usize;
+    let mut total_props = 0usize;
     for key in &pvls {
         let lvl = PvlLevel::parse(&vfs.read(key).unwrap()).unwrap();
         total_tris += lvl.total_triangles();
         total_meshes += lvl.meshes.len();
         total_np += lvl.named_positions.len();
+        total_props += lvl.props.len();
     }
     println!(
-        "PVL Levels verified: {}/{} ({} meshes, {} triangles, {} named positions)",
+        "PVL Levels verified: {}/{} ({} meshes, {} triangles, {} named positions, {} placed doors/props)",
         pvls.len(),
         pvls.len(),
         total_meshes,
         total_tris,
-        total_np
+        total_np,
+        total_props
     );
     let wpts = vfs.list("Levels/", Some(".WPT"));
     let mut total_wpt_nodes = 0usize;

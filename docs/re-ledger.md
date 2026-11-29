@@ -151,6 +151,16 @@ All binary observations below were collected from the shipped GOG Windows instal
 - Verified `beachsand2.tga` / `beach_grass.tga` beach bounds in `MONASTERY1.PVL` (`X: 52,310..128,093`, `Z: 20,356..67,964`) alongside `WPT #163` (`68306, 151, 55690`), `NP_ViMon` (`71069, 1377, 54214`), and `AStarter Chest`; New Game spawns on the beach shoreline (`[68500, ground + EYE_HEIGHT, 55800]`, facing `-Z`) looking straight toward the Starter Beach Chest and Monastery front gate.
 - Verified 1,186 footstep `.WAV` files in `SOUND.SLF` across 17 surface folders (`SAND`, `STONE`, `GRASS`, `CARPET`, `MARBLE`, `MUD`, etc.), wired into stride-synced walking playback.
 
+## Verified File Formats & Systems (Milestone 7)
+
+### 19. `.PVL` Placed Doors, Safes, Tomb Coffins & Switches
+- Trailing `.PVL` prop records store `[pos: [f32; 3] * 500.0, marker: u32 == 1, ascii_name\0]` (verified across all 34 levels, e.g. `MONASTERY1.PVL`: `big_door_1`, `trapdoor`, `M-gate-00`, `wroughtdoor`, `safe_door_1`, `safe_door_2`, `prison door01`, `prison door02`, and `coffinlida01..06`).
+
+### 20. `FACT.DBS` Quest State, Lockpicking SFX & Iconic RPC `.NSF` Scripts
+- Verified key `FACT.DBS` story flags (`FACT_VI_IN_PARTY = 195`, `FACT_VI_RESCUED = 193`, `FACT_MYLES_IN_PARTY = 209`, `FACT_ARNIKA_MYLES_MEET_ONCE = 28`, `FACT_ARNIKA_BANK_VAULT_OPEN = 36`, `FACT_SPARKLE_IN_PARTY = 170`, `FACT_RFS81_HAS_BEEN_FIXED = 68`, `FACT_ASTRAL_POSSESS = 34`).
+- Verified `SOUND.SLF` lockpicking & lever WAVs (`MISC/LOCK_PIN_FALLING.WAV`, `MISC/LOCK_PICKING_SUCCESS.WAV`, `MISC/LOCK_OPEN_FAIL.WAV`, `MISC/LOCK_FORCING_SUCCESSFUL.WAV`, `MISC/LOCK_FORCING_FAIL.WAV`, `AMBIENTS/SWITCH LEVER 01.WAV`).
+- Verified all 8 RPC dialogue scripts (`NPC_VI.NSF`, `NPC_MYLES.NSF`, `NPC_MADRAS.NSF`, `NPC_SPARKLE.NSF`, `NPC_SAXX.NSF`, `NPC_RFS81A.NSF`, `NPC_URQ.NSF`, `NPC_GLUMPH.NSF`).
+
 ## Open Unknowns for Future Milestones
 - `.PVL` placed triggers/switches/zone-portal geometry & automatic level transitions.
 - `.OCT` octree spatial partitioning & frustum/portal visibility culling.

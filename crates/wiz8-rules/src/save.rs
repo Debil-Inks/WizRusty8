@@ -13,7 +13,7 @@ use std::fs;
 use std::path::Path;
 
 pub const SAVE_MAGIC: &[u8; 4] = b"W8RS";
-pub const SAVE_VERSION: u32 = 1;
+pub const SAVE_VERSION: u32 = 2;
 
 #[derive(Debug, Clone)]
 pub struct SaveSnapshot {
@@ -25,6 +25,7 @@ pub struct SaveSnapshot {
     pub party: Party,
     pub defeated_actors: HashSet<String>,
     pub opened_chests: HashSet<String>,
+    pub active_facts: HashSet<u32>,
 }
 
 impl SaveSnapshot {
@@ -88,6 +89,10 @@ impl SaveSnapshot {
         for k in &self.opened_chests {
             put_str(&mut out, k);
         }
+        put_u32(&mut out, self.active_facts.len() as u32);
+        for &fid in &self.active_facts {
+            put_u32(&mut out, fid);
+        }
 
         out
     }
@@ -99,7 +104,7 @@ impl SaveSnapshot {
             return Err("Invalid save magic (expected W8RS)".to_string());
         }
         let ver = r.u32()?;
-        if ver != SAVE_VERSION {
+        if ver != 1 && ver != SAVE_VERSION {
             return Err(format!("Unsupported save version {ver}"));
         }
 
@@ -181,6 +186,14 @@ impl SaveSnapshot {
             opened_chests.insert(r.str()?);
         }
 
+        let mut active_facts = HashSet::new();
+        if ver >= 2 && r.off + 4 <= r.data.len() {
+            let f_count = r.u32()? as usize;
+            for _ in 0..f_count {
+                active_facts.insert(r.u32()?);
+            }
+        }
+
         Ok(Self {
             level_key,
             camera_pos,
@@ -194,6 +207,7 @@ impl SaveSnapshot {
             },
             defeated_actors,
             opened_chests,
+            active_facts,
         })
     }
 

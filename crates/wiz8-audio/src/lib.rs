@@ -152,6 +152,12 @@ pub enum SfxKind {
     ChestOpen,
     DoorOpen,
     LevelUp,
+    LockPin,
+    LockSuccess,
+    LockFail,
+    ForceSuccess,
+    ForceFail,
+    LeverPull,
 }
 
 impl SfxKind {
@@ -164,6 +170,12 @@ impl SfxKind {
             Self::ChestOpen => "Data/Sound/AMBIENTS/CHEST OPEN 01.WAV",
             Self::DoorOpen => "Data/Sound/AMBIENTS/DOOR STONE OPEN.WAV",
             Self::LevelUp => "Data/Sound/MISC/GAINLEVEL.WAV",
+            Self::LockPin => "Data/Sound/MISC/LOCK_PIN_FALLING.WAV",
+            Self::LockSuccess => "Data/Sound/MISC/LOCK_PICKING_SUCCESS.WAV",
+            Self::LockFail => "Data/Sound/MISC/LOCK_OPEN_FAIL.WAV",
+            Self::ForceSuccess => "Data/Sound/MISC/LOCK_FORCING_SUCCESSFUL.WAV",
+            Self::ForceFail => "Data/Sound/MISC/LOCK_FORCING_FAIL.WAV",
+            Self::LeverPull => "Data/Sound/AMBIENTS/SWITCH LEVER 01.WAV",
         }
     }
 }

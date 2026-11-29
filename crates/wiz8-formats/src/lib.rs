@@ -51,19 +51,22 @@ mod tests {
         assert_eq!((btns.frames[0].width, btns.frames[0].height), (346, 44));
         assert!(btns.frames[0].rgba.chunks_exact(4).any(|px| px[3] == 255));
 
-        // 4. All 34 PVL levels + Named Positions
+        // 4. All 34 PVL levels + Named Positions + Placed Props/Doors
         let pvls = vfs.list("Levels/", Some(".PVL"));
         assert_eq!(pvls.len(), 34);
         let mut total_tris = 0usize;
         let mut total_named_pos = 0usize;
+        let mut total_props = 0usize;
         for key in &pvls {
             let bytes = vfs.read(key).unwrap();
             let lvl = pvl::PvlLevel::parse(&bytes).unwrap_or_else(|e| panic!("{key}: {e}"));
             total_tris += lvl.total_triangles();
             total_named_pos += lvl.named_positions.len();
+            total_props += lvl.props.len();
         }
         assert_eq!(total_tris, 1_032_554);
         assert!(total_named_pos >= 180);
+        assert!(total_props >= 80, "expected >=80 placed PVL props/doors, got {total_props}");
 
         // 5. All 35 WPT waypoint graphs (nodes + 14-byte corridor edges)
         let wpts = vfs.list("Levels/", Some(".WPT"));

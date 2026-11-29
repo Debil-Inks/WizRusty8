@@ -10,7 +10,10 @@ use crate::rpg_ui::{
 };
 use wiz8_formats::nsf::NsfScript;
 use wiz8_render::ui2d::{Ui2dRenderer, UiDrawCall};
-use wiz8_rules::{CombatOutcome, CombatSpell, CombatState, EquipmentSlot, Party};
+use wiz8_rules::{
+    find_rpc_for_nsf, CombatOutcome, CombatSpell, CombatState, EquipmentSlot, LockpickOutcome,
+    LockpickState, Party, QuestJournal, QuestStatus,
+};
 
 /// Active `.NSF` NPC dialogue state.
 pub struct DialogueSession {
@@ -257,28 +260,41 @@ pub fn build_dialogue_modal<'a>(
     Ui2dRenderer::push_text_shadow(draws, &assets.font_small, 26.0, 46.0, 1.0, COL_GOLD, &title);
 
     // Speech box (top half)
-    ui.push_panel(draws, 26.0, 68.0, 492.0, 152.0, COL_PANEL_BG, COL_BORDER);
+    ui.push_panel(draws, 26.0, 68.0, 492.0, 134.0, COL_PANEL_BG, COL_BORDER);
     let wrapped = wrap_text(&dlg.current_reply, 62);
-    for (i, line) in wrapped.iter().take(8).enumerate() {
+    for (i, line) in wrapped.iter().take(7).enumerate() {
         Ui2dRenderer::push_text_shadow(
             draws,
             &assets.font_small,
             36.0,
-            78.0 + (i as f32) * 17.0,
+            76.0 + (i as f32) * 16.5,
             1.0,
             COL_CREAM,
             line,
         );
     }
 
+    // RPC Recruitment banner if this NPC is one of Wizardry 8's iconic recruitable NPCs!
+    if let Some(rpc) = find_rpc_for_nsf(&dlg.script.npc_key) {
+        ui.push_panel(draws, 26.0, 204.0, 492.0, 22.0, [0.08, 0.22, 0.12, 0.92], COL_GREEN);
+        let banner = format!(
+            "[R] RECRUIT {} ({} {} Lvl {}) into Party Slot 6!",
+            rpc.name,
+            rpc.race.name(),
+            rpc.profession.name(),
+            rpc.level
+        );
+        Ui2dRenderer::push_text_shadow(draws, &assets.font_small, 36.0, 209.0, 1.0, COL_GREEN, &banner);
+    }
+
     // Topic list (bottom half)
-    ui.push_panel(draws, 26.0, 228.0, 492.0, 224.0, COL_PANEL_BG, COL_BORDER);
+    ui.push_panel(draws, 26.0, 230.0, 492.0, 222.0, COL_PANEL_BG, COL_BORDER);
     let topic_hdr = format!(
-        "ASK ABOUT TOPIC ({} topics in {}.NSF) - Up/Down select, Enter ask:",
+        "ASK ABOUT TOPIC ({} topics in {}.NSF) - Up/Down/Click, Enter ask:",
         dlg.script.topics.len(),
         dlg.script.npc_key
     );
-    Ui2dRenderer::push_text_shadow(draws, &assets.font_small, 36.0, 236.0, 1.0, COL_CYAN, &topic_hdr);
+    Ui2dRenderer::push_text_shadow(draws, &assets.font_small, 36.0, 238.0, 1.0, COL_CYAN, &topic_hdr);
 
     if dlg.script.topics.is_empty() {
         Ui2dRenderer::push_text_shadow(
@@ -473,4 +489,178 @@ pub fn build_combat_modal<'a>(
             &line.chars().take(64).collect::<String>(),
         );
     }
+}
+
+/// Renders the Quest Journal & `FACT.DBS` Story Ledger (`L` key).
+pub fn build_quest_journal_modal<'a>(
+    draws: &mut Vec<UiDrawCall<'a>>,
+    ui: &'a Ui2dRenderer,
+    assets: &'a RpgUiAssets,
+    journal: &QuestJournal,
+) {
+    ui.push_panel(draws, 16.0, 36.0, 512.0, 428.0, COL_PANEL_DARK, COL_GOLD);
+    let quests = journal.quests();
+    let done_cnt = quests.iter().filter(|(_, s)| *s == QuestStatus::Completed).count();
+    let hdr = format!(
+        "QUEST JOURNAL & FACT.DBS LEDGER ({}/{} Complete, {} Facts)  [L/Esc Close]",
+        done_cnt,
+        quests.len(),
+        journal.active_facts.len()
+    );
+    Ui2dRenderer::push_text_shadow(draws, &assets.font_small, 26.0, 46.0, 1.0, COL_GOLD, &hdr);
+
+    // Quest list
+    ui.push_panel(draws, 24.0, 66.0, 496.0, 288.0, COL_PANEL_BG, COL_BORDER);
+    for (i, (q, status)) in quests.iter().enumerate() {
+        let y = 74.0 + (i as f32) * 30.5;
+        let (badge, col) = match status {
+            QuestStatus::Completed => ("[DONE]", COL_GREEN),
+            QuestStatus::Active => ("[OPEN]", COL_GOLD),
+        };
+        let line1 = format!("{badge} {}  ({})", q.title, q.zone);
+        Ui2dRenderer::push_text_shadow(draws, &assets.font_small, 32.0, y, 1.0, col, &line1);
+        let line2 = format!("       {}", q.objective);
+        Ui2dRenderer::push_text_shadow(
+            draws,
+            &assets.font_small,
+            32.0,
+            y + 13.0,
+            1.0,
+            if *status == QuestStatus::Completed {
+                COL_MUTED
+            } else {
+                COL_CREAM
+            },
+            &line2,
+        );
+    }
+
+    // Bottom FACT.DBS live flags box
+    ui.push_panel(draws, 24.0, 360.0, 496.0, 94.0, COL_PANEL_BG, COL_BORDER);
+    Ui2dRenderer::push_text_shadow(
+        draws,
+        &assets.font_small,
+        32.0,
+        368.0,
+        1.0,
+        COL_CYAN,
+        "TRIGGERED FACT.DBS STORY FLAGS:",
+    );
+    if journal.fact_log.is_empty() {
+        Ui2dRenderer::push_text_shadow(
+            draws,
+            &assets.font_small,
+            32.0,
+            390.0,
+            1.0,
+            COL_MUTED,
+            "(No facts triggered yet - loot chests, pick locks, or talk/recruit RPCs!)",
+        );
+    } else {
+        let tail = journal.fact_log.len().saturating_sub(4);
+        for (row, (fid, fname)) in journal.fact_log[tail..].iter().enumerate() {
+            let line = format!("  #{:<4} {}", fid, fname);
+            Ui2dRenderer::push_text_shadow(
+                draws,
+                &assets.font_small,
+                32.0,
+                386.0 + (row as f32) * 16.0,
+                1.0,
+                COL_GREEN,
+                &line,
+            );
+        }
+    }
+}
+
+/// Renders the classic Wizardry 8 Locks & Traps Tumbler Mini-Game (`WorldOverlay::Lockpick`).
+pub fn build_lockpick_modal<'a>(
+    draws: &mut Vec<UiDrawCall<'a>>,
+    ui: &'a Ui2dRenderer,
+    assets: &'a RpgUiAssets,
+    party: &Party,
+    lock: &LockpickState,
+) {
+    ui.push_panel(draws, 56.0, 74.0, 432.0, 336.0, COL_PANEL_DARK, COL_GOLD);
+    let kind = if lock.is_door { "LOCKED DOOR" } else { "LOCKED CONTAINER" };
+    let hdr = format!("{kind}: {}", lock.target_name);
+    Ui2dRenderer::push_text_shadow(draws, &assets.font_large, 72.0, 86.0, 1.0, COL_GOLD, &hdr);
+
+    let picker_name = party
+        .members
+        .get(lock.picker_idx)
+        .map(|h| h.name.as_str())
+        .unwrap_or("Hero");
+    let info = format!(
+        "Picker: {} (Skill {}) | Difficulty: {} | Attempts: {}",
+        picker_name, lock.picker_skill, lock.difficulty, lock.attempts_left
+    );
+    Ui2dRenderer::push_text_shadow(draws, &assets.font_small, 72.0, 114.0, 1.0, COL_CREAM, &info);
+
+    let trap_col = if lock.trap_disarmed { COL_GREEN } else { COL_RED };
+    let trap_txt = format!(
+        "Trap: {} ({})",
+        lock.trap.label(),
+        if lock.trap_disarmed { "SAFE" } else { "ARMED - Press D to Disarm!" }
+    );
+    Ui2dRenderer::push_text_shadow(draws, &assets.font_small, 72.0, 134.0, 1.0, trap_col, &trap_txt);
+
+    // Visual Brass Tumbler Cylinder
+    ui.push_panel(draws, 72.0, 158.0, 400.0, 134.0, [0.06, 0.05, 0.04, 0.94], COL_BORDER);
+    // Shear line across cylinder
+    draws.push(ui.rect(82.0, 212.0, 380.0, 2.0, COL_CYAN));
+
+    let n = lock.pins_set.len().max(1);
+    let spacing = 360.0 / (n as f32);
+    for (i, &is_set) in lock.pins_set.iter().enumerate() {
+        let px = 92.0 + (i as f32) * spacing + spacing * 0.25;
+        let pw = (spacing * 0.48).clamp(28.0, 56.0);
+        // Pin housing slot
+        draws.push(ui.rect(px - 3.0, 170.0, pw + 6.0, 102.0, [0.12, 0.10, 0.09, 0.95]));
+        // Brass tumbler pin shifts up to shear line when set!
+        let pin_y = if is_set { 176.0 } else { 216.0 };
+        let pin_col = if is_set {
+            [0.32, 0.88, 0.44, 1.0]
+        } else {
+            [0.86, 0.68, 0.28, 1.0]
+        };
+        draws.push(ui.rect(px, pin_y, pw, 48.0, pin_col));
+        let lbl = format!("[{}]", i + 1);
+        Ui2dRenderer::push_text_shadow(
+            draws,
+            &assets.font_small,
+            px + pw * 0.5 - 8.0,
+            274.0,
+            1.0,
+            if is_set { COL_GREEN } else { COL_GOLD },
+            &lbl,
+        );
+    }
+
+    // Status feedback line
+    ui.push_panel(draws, 72.0, 300.0, 400.0, 44.0, COL_PANEL_BG, COL_BORDER);
+    let wrapped = wrap_text(&lock.status_msg, 52);
+    for (i, line) in wrapped.iter().take(2).enumerate() {
+        Ui2dRenderer::push_text_shadow(
+            draws,
+            &assets.font_small,
+            82.0,
+            308.0 + (i as f32) * 16.0,
+            1.0,
+            if lock.outcome == LockpickOutcome::Unlocked {
+                COL_GREEN
+            } else {
+                COL_CREAM
+            },
+            line,
+        );
+    }
+
+    // Action footer
+    let footer = if lock.outcome == LockpickOutcome::Unlocked {
+        "UNLOCKED! Press Enter or Space to open!"
+    } else {
+        "Keys 1-5 / Click Pin: Pick | D: Disarm Trap | X: Force Lock | Esc: Leave"
+    };
+    Ui2dRenderer::push_text_shadow(draws, &assets.font_small, 72.0, 358.0, 1.0, COL_CYAN, footer);
 }

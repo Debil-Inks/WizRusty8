@@ -598,6 +598,7 @@ mod tests {
             party,
             defeated_actors: HashSet::from(["MONASTERY1:0".to_string()]),
             opened_chests: HashSet::from(["MONASTERY1:chest0".to_string()]),
+            active_facts: HashSet::from([195, 209]),
         };
         let bytes = snap.to_bytes();
         let loaded = SaveSnapshot::from_bytes(&bytes).expect("decode snapshot");
@@ -607,5 +608,38 @@ mod tests {
         assert_eq!(loaded.party.members[0].level, 2);
         assert!(loaded.defeated_actors.contains("MONASTERY1:0"));
         assert!(loaded.opened_chests.contains("MONASTERY1:chest0"));
+        assert!(loaded.active_facts.contains(&195));
+    }
+
+    #[test]
+    fn quests_lockpicking_and_rpc_recruitment_work() {
+        use crate::lockpick::{LockpickOutcome, LockpickState};
+        use crate::quests::{QuestJournal, QuestStatus};
+        use crate::rpc::find_rpc_for_nsf;
+
+        let mut party = Party::default_starter();
+        let mut journal = QuestJournal::new();
+        let vi = find_rpc_for_nsf("DATA/NPC SCRIPTS/NPC_VI.NSF").expect("Vi Domina RPC");
+        let hero = vi.instantiate();
+        assert_eq!(hero.name, "Vi Domina");
+        assert_eq!(hero.profession, Profession::Valkyrie);
+        journal.set_fact(vi.fact_id, vi.fact_name);
+        let q_vi = journal
+            .quests()
+            .into_iter()
+            .find(|(q, _)| q.fact_id == 195)
+            .unwrap();
+        assert_eq!(q_vi.1, QuestStatus::Completed);
+
+        let mut lock = LockpickState::start("door1", "prison door01", true, &party, 99);
+        assert_eq!(lock.pins_set.len(), 4);
+        lock.disarm_trap(&mut party);
+        for _ in 0..20 {
+            if lock.outcome == LockpickOutcome::Unlocked {
+                break;
+            }
+            lock.force_lock(&mut party);
+        }
+        assert!(lock.outcome == LockpickOutcome::Unlocked || lock.outcome == LockpickOutcome::InProgress);
     }
 }

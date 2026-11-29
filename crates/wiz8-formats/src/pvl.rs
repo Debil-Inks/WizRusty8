@@ -71,6 +71,20 @@ pub struct PvlLight {
     pub range: f32,
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum PvlPropKind {
+    Door,
+    Container,
+    Switch,
+}
+
+#[derive(Debug, Clone)]
+pub struct PvlProp {
+    pub name: String,
+    pub kind: PvlPropKind,
+    pub position: [f32; 3],
+}
+
 #[derive(Debug, Clone)]
 pub struct PvlLevel {
     pub root_instance_count: u32,
@@ -79,6 +93,7 @@ pub struct PvlLevel {
     pub mesh_section_end: usize,
     pub lights: Vec<PvlLight>,
     pub named_positions: Vec<PvlNamedPosition>,
+    pub props: Vec<PvlProp>,
 }
 
 struct Cursor<'a> {
@@ -319,6 +334,7 @@ impl PvlLevel {
         let mesh_section_end = c.pos;
         let lights = parse_lights_prefix(data, mesh_section_end);
         let named_positions = scan_named_positions(data, mesh_section_end);
+        let props = scan_placed_props(data, mesh_section_end);
 
         Ok(Self {
             root_instance_count,
@@ -327,6 +343,7 @@ impl PvlLevel {
             mesh_section_end,
             lights,
             named_positions,
+            props,
         })
     }
 
@@ -497,4 +514,86 @@ fn scan_named_positions(data: &[u8], start: usize) -> Vec<PvlNamedPosition> {
         return out;
     }
     Vec::new()
+}
+
+/// Scans the trailing `.PVL` prop/trigger sections for authentic placed doors, safes,
+/// gates, coffins, chests, and levers (`pos: [f32; 3] * 500`, `u32 == 1`, null-terminated ASCII name).
+fn scan_placed_props(data: &[u8], start: usize) -> Vec<PvlProp> {
+    if start + 24 >= data.len() {
+        return Vec::new();
+    }
+    let mut out = Vec::new();
+    let mut seen_names = std::collections::HashSet::new();
+    let mut i = start.max(16);
+    while i + 20 < data.len() {
+        // Every real placed prop record has `u32 == 1` immediately before its ASCII name
+        if data[i] == 1 && data[i + 1] == 0 && data[i + 2] == 0 && data[i + 3] == 0 {
+            let name_start = i + 4;
+            if (0x20..0x7f).contains(&data[name_start]) {
+                let mut name_end = name_start;
+                while name_end < data.len()
+                    && name_end - name_start < 40
+                    && (0x20..0x7f).contains(&data[name_end])
+                {
+                    name_end += 1;
+                }
+                if name_end < data.len() && data[name_end] == 0 && name_end - name_start >= 4 {
+                    if let Ok(raw_name) = std::str::from_utf8(&data[name_start..name_end]) {
+                        let clean = raw_name.trim();
+                        let low = clean.to_ascii_lowercase();
+                        let skip_ext = low.ends_with(".wav")
+                            || low.ends_with(".tga")
+                            || low.ends_with(".ifl")
+                            || low.ends_with(".mon");
+                        let kind = if skip_ext {
+                            None
+                        } else if low.contains("chest")
+                            || low.contains("coffin")
+                            || low.contains("safe")
+                            || low.contains("vault")
+                        {
+                            Some(PvlPropKind::Container)
+                        } else if low.contains("door") || low.contains("gate") {
+                            Some(PvlPropKind::Door)
+                        } else if low.contains("lever") || low.contains("switch") {
+                            Some(PvlPropKind::Switch)
+                        } else {
+                            None
+                        };
+
+                        if let Some(kind) = kind {
+                            let po = i - 12;
+                            let x = f32::from_le_bytes(data[po..po + 4].try_into().unwrap()) * 500.0;
+                            let y =
+                                f32::from_le_bytes(data[po + 4..po + 8].try_into().unwrap()) * 500.0;
+                            let z = f32::from_le_bytes(data[po + 8..po + 12].try_into().unwrap())
+                                * 500.0;
+                            let is_unit_scale =
+                                (x - 500.0).abs() < 1.0 && (y - 500.0).abs() < 1.0 && (z - 500.0).abs() < 1.0;
+                            if x.is_finite()
+                                && y.is_finite()
+                                && z.is_finite()
+                                && !is_unit_scale
+                                && x.abs() < 250_000.0
+                                && y.abs() < 50_000.0
+                                && z.abs() < 250_000.0
+                                && (x.abs() > 250.0 || z.abs() > 250.0)
+                                && seen_names.insert(clean.to_string())
+                            {
+                                out.push(PvlProp {
+                                    name: clean.to_string(),
+                                    kind,
+                                    position: [x, y, z],
+                                });
+                            }
+                            i = name_end + 1;
+                            continue;
+                        }
+                    }
+                }
+            }
+        }
+        i += 1;
+    }
+    out
 }

@@ -1,5 +1,5 @@
 ====================================================================
-  WizRusty8 — Controls & Launch Guide (Milestone 6)
+  WizRusty8 — Controls & Launch Guide (Milestone 7)
 ====================================================================
 
 LAUNCH COMMANDS (PowerShell in d:\AntigravityFolder\Wizardry8Redo)
@@ -62,26 +62,28 @@ PARTY CREATION CONTROLS (6-HERO ROSTER BUILDER)
   M                    Mute / unmute soundtrack & sound effects
   Esc                  Close active overlay / Return to Main Menu
 
-MILESTONE 4 & 5 GAMEPLAY: AUTOMAP, SHOPS, COMBAT, LOOT, DIALOGUE & SAVES
+MILESTONE 4–7 GAMEPLAY: QUESTS, LOCKPICKING, RPCs, AUTOMAP, SHOPS & COMBAT
 --------------------------------------------------------------------
+  L                    Open Quest Journal & FACT.DBS Story Ledger
   Tab                  Toggle Corner Minimap ON / OFF (live .WPT radar)
-  V                    Toggle Full-Screen Tactical Automap (+ / - Zoom,
-                       explored fog-of-war %, chests, portals, NPCs, foes)
-  J                    Open Merchant Buy/Sell Shop (all 13 NPC.DBS merchants:
-                       Left/Right merchant, Tab Buy/Sell, Up/Dn, Enter trade)
+  V                    Toggle Full-Screen Tactical Automap (+ / - or Wheel Zoom)
+  J                    Open Merchant Buy/Sell Shop (all 13 NPC.DBS merchants)
   F                    Context Interact with nearest target:
-                         - Open visible 3D Supply Chest (ITEMS.DBS loot + Gold)
+                         - Pick Lock / Disarm Trap on locked .PVL Doors & Chests
+                           (Keys 1-5 or Click brass pins, D Disarm, X Force)
+                         - Open unlocked 3D Supply Chests (ITEMS.DBS loot + Gold)
+                         - Pull .PVL Switches / Levers
                          - Enter glowing 3D Zone Exit Portal (next connected zone)
-                         - Talk to nearby NPC (.NSF dialogue; press S for Shop)
+                         - Talk to nearby NPC (.NSF dialogue; S Shop, R Recruit RPC)
                          - Engage nearby 3D monster in Phase Combat
   K                    Engage nearest hostile monster in Phase Combat
-  T                    Talk to Zone NPC (.NSF Dialogue: Up/Dn topic, Enter ask,
-                       Left/Right switch among all 165 NPCs, S open Shop)
-  E                    Open Party Inventory & Equipment (1-6 Hero, Up/Dn item,
-                       Enter equip weapon/shield/armor or drink potion)
+  T                    Talk to Zone NPC (.NSF Dialogue: Up/Dn/Click topic,
+                       Left/Right switch NPC, S open Shop, R Recruit RPCs like
+                       Vi Domina, Myles, Madras, Sparkle, Saxx & RFS-81!)
+  E                    Open Party Inventory & Equipment (1-6 Hero, Click/Enter)
   R                    Camp & Rest (restore full Party HP, Stamina & SP)
-  F5                   Quicksave (saves/quicksave.w8s)
-  F9                   Quickload (restores level, pose, party, gear & world flags)
+  F5                   Quicksave (saves/quicksave.w8s - W8RS v2 incl. Quests!)
+  F9                   Quickload (restores level, pose, party, gear & facts)
 
 PHASE-BASED COMBAT CONTROLS (WHEN IN COMBAT)
 --------------------------------------------------------------------

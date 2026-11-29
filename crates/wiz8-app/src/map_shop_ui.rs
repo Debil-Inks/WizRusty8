@@ -141,13 +141,28 @@ pub fn push_corner_minimap<'a>(
             continue;
         }
         match prop.kind {
-            InteractableKind::Chest => {
+            InteractableKind::Chest { locked } => {
                 let col = if prop.opened {
                     [0.45, 0.42, 0.35, 0.7]
+                } else if locked {
+                    [1.0, 0.52, 0.20, 1.0]
                 } else {
                     COL_GOLD
                 };
                 draws.push(ui.rect(mx - 2.0, my - 2.0, 4.0, 4.0, col));
+            }
+            InteractableKind::Door { locked } => {
+                let col = if prop.opened {
+                    [0.35, 0.65, 0.42, 0.75]
+                } else if locked {
+                    [0.92, 0.36, 0.24, 0.95]
+                } else {
+                    [0.72, 0.56, 0.34, 0.9]
+                };
+                draws.push(ui.rect(mx - 2.0, my - 2.0, 4.0, 4.0, col));
+            }
+            InteractableKind::Switch => {
+                draws.push(ui.rect(mx - 2.0, my - 2.0, 4.0, 4.0, COL_GOLD));
             }
             InteractableKind::ZonePortal { .. } => {
                 draws.push(ui.rect(mx - 3.0, my - 3.0, 6.0, 6.0, COL_CYAN));
@@ -321,9 +336,28 @@ pub fn build_automap_modal<'a>(
             continue;
         }
         match prop.kind {
-            InteractableKind::Chest => {
-                let col = if prop.opened { COL_MUTED } else { COL_GOLD };
+            InteractableKind::Chest { locked } => {
+                let col = if prop.opened {
+                    COL_MUTED
+                } else if locked {
+                    [1.0, 0.52, 0.20, 1.0]
+                } else {
+                    COL_GOLD
+                };
                 draws.push(ui.rect(px - 3.0, py - 3.0, 6.0, 6.0, col));
+            }
+            InteractableKind::Door { locked } => {
+                let col = if prop.opened {
+                    [0.35, 0.65, 0.42, 0.8]
+                } else if locked {
+                    [0.92, 0.36, 0.24, 0.95]
+                } else {
+                    [0.72, 0.56, 0.34, 0.9]
+                };
+                draws.push(ui.rect(px - 2.5, py - 2.5, 5.0, 5.0, col));
+            }
+            InteractableKind::Switch => {
+                draws.push(ui.rect(px - 2.5, py - 2.5, 5.0, 5.0, COL_GOLD));
             }
             InteractableKind::ZonePortal { .. } => {
                 draws.push(ui.rect(px - 4.0, py - 4.0, 8.0, 8.0, COL_CYAN));

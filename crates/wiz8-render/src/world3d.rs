@@ -5,7 +5,7 @@ use std::collections::HashMap;
 use wgpu::util::DeviceExt;
 use wiz8_formats::ifl::parse_ifl;
 use wiz8_formats::mon::{parse_mon, StMesh};
-use wiz8_formats::pvl::{PvlLevel, PvlLight, PvlNamedPosition};
+use wiz8_formats::pvl::{PvlLevel, PvlLight, PvlNamedPosition, PvlPropKind};
 use wiz8_formats::wpt::WptGraph;
 use wiz8_vfs::Wiz8Vfs;
 
@@ -170,7 +170,9 @@ pub struct AnimatedMonster {
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum InteractableKind {
-    Chest,
+    Chest { locked: bool },
+    Door { locked: bool },
+    Switch,
     ZonePortal { target_level: String },
 }
 
@@ -895,7 +897,7 @@ impl World3dRenderer {
             }
         }
 
-        // Place visible 3D chests & a glowing Zone Exit Portal along walkable .WPT nodes
+        // Place authentic .PVL placed Doors, Safes, Coffins & Switches + Starter Beach Chest + Zone Exit Portal
         let mut interactables = Vec::new();
         if is_monastery_start {
             // Iconic Starter Chest right on the New Game beach ahead of the party!
@@ -905,25 +907,69 @@ impl World3dRenderer {
             interactables.push(WorldInteractable {
                 id: format!("{pvl_vfs_key}:starter_chest"),
                 name: "Starter Beach Chest".to_string(),
-                kind: InteractableKind::Chest,
+                kind: InteractableKind::Chest { locked: false },
                 position: Vec3::new(69_200.0, gy, 51_500.0),
                 opened: false,
             });
+            // Locked Monastery Outer Gate / Relic Lockbox on the beach-to-courtyard path for immediate lockpicking!
+            let gy2 = collider
+                .ground_height_at(69_100.0, 44_200.0, 1500.0)
+                .unwrap_or(520.0);
+            interactables.push(WorldInteractable {
+                id: format!("{pvl_vfs_key}:monastery_gate_lock"),
+                name: "Monastery Gate Lockbox".to_string(),
+                kind: InteractableKind::Chest { locked: true },
+                position: Vec3::new(69_100.0, gy2, 44_200.0),
+                opened: false,
+            });
         }
+
+        // Spawn authentic placed .PVL doors, safes, coffins & switches (up to 16 per level)!
+        for (pi, prop) in level.props.iter().take(16).enumerate() {
+            let gy = collider
+                .ground_height_at(prop.position[0], prop.position[2], prop.position[1] + 600.0)
+                .unwrap_or(prop.position[1]);
+            let low = prop.name.to_ascii_lowercase();
+            let locked = low.contains("safe")
+                || low.contains("vault")
+                || low.contains("prison")
+                || low.contains("coffin")
+                || pi % 2 == 0;
+            let kind = match prop.kind {
+                PvlPropKind::Door => InteractableKind::Door { locked },
+                PvlPropKind::Container => InteractableKind::Chest { locked },
+                PvlPropKind::Switch => InteractableKind::Switch,
+            };
+            interactables.push(WorldInteractable {
+                id: format!("{pvl_vfs_key}:pvl_prop:{pi}:{}", prop.name),
+                name: prop.name.clone(),
+                kind,
+                position: Vec3::new(prop.position[0], gy, prop.position[2]),
+                opened: false,
+            });
+        }
+
         if let Some(graph) = &wpt {
-            let chest_names = ["Ironbound Supply Chest", "Ancient Relic Coffer", "Traveler's Cache"];
-            for (ci, &widx) in [2usize, 5usize, 9usize].iter().enumerate() {
-                if let Some(node) = graph.nodes.get(widx) {
-                    let gy = collider
-                        .ground_height_at(node.position[0], node.position[2], node.position[1] + 600.0)
-                        .unwrap_or(node.position[1]);
-                    interactables.push(WorldInteractable {
-                        id: format!("{pvl_vfs_key}:chest{ci}"),
-                        name: chest_names[ci % chest_names.len()].to_string(),
-                        kind: InteractableKind::Chest,
-                        position: Vec3::new(node.position[0], gy, node.position[2]),
-                        opened: false,
-                    });
+            // Also keep 2 waypoint chests if the level had few parsed PVL containers
+            if level.props.len() < 4 {
+                let chest_names = ["Ironbound Supply Chest", "Ancient Relic Coffer"];
+                for (ci, &widx) in [2usize, 5usize].iter().enumerate() {
+                    if let Some(node) = graph.nodes.get(widx) {
+                        let gy = collider
+                            .ground_height_at(
+                                node.position[0],
+                                node.position[2],
+                                node.position[1] + 600.0,
+                            )
+                            .unwrap_or(node.position[1]);
+                        interactables.push(WorldInteractable {
+                            id: format!("{pvl_vfs_key}:chest{ci}"),
+                            name: chest_names[ci % chest_names.len()].to_string(),
+                            kind: InteractableKind::Chest { locked: ci == 1 },
+                            position: Vec3::new(node.position[0], gy, node.position[2]),
+                            opened: false,
+                        });
+                    }
                 }
             }
             // Place a Zone Exit Portal near a mid/far waypoint
@@ -1247,8 +1293,8 @@ fn rebuild_interactable_props(queue: &wgpu::Queue, scene: &mut GpuLevelScene, an
     let pulse = 0.78 + 0.22 * (anim_time * 3.0).sin();
     for prop in &scene.interactables {
         match prop.kind {
-            InteractableKind::Chest => {
-                // Wooden base + golden lid trim (opened chests flatten slightly and dim)
+            InteractableKind::Chest { locked } => {
+                // Wooden base + golden/amber lid trim (locked chests carry a crimson lock plate)
                 let h = if prop.opened { 120.0 } else { 190.0 };
                 let body_col = if prop.opened {
                     [0.28, 0.22, 0.16, 1.0]
@@ -1257,6 +1303,8 @@ fn rebuild_interactable_props(queue: &wgpu::Queue, scene: &mut GpuLevelScene, an
                 };
                 let lid_col = if prop.opened {
                     [0.36, 0.30, 0.22, 1.0]
+                } else if locked {
+                    [0.95 * pulse, 0.42 * pulse, 0.22, 1.0]
                 } else {
                     [0.95 * pulse, 0.76 * pulse, 0.24, 1.0]
                 };
@@ -1271,6 +1319,36 @@ fn rebuild_interactable_props(queue: &wgpu::Queue, scene: &mut GpuLevelScene, an
                     prop.position + Vec3::new(0.0, h + 30.0, 0.0),
                     Vec3::new(230.0, 30.0, 155.0),
                     lid_col,
+                );
+            }
+            InteractableKind::Door { locked } => {
+                // Tall interactive door/safe marker (shifts open & turns green once unlocked!)
+                let offset = if prop.opened { 240.0 } else { 0.0 };
+                let door_col = if prop.opened {
+                    [0.24, 0.56, 0.32, 1.0]
+                } else if locked {
+                    [0.72 * pulse, 0.26, 0.22, 1.0]
+                } else {
+                    [0.58, 0.44, 0.26, 1.0]
+                };
+                push_colored_box(
+                    &mut scene.prop_scratch,
+                    prop.position + Vec3::new(offset, 420.0, 0.0),
+                    Vec3::new(160.0, 420.0, 45.0),
+                    door_col,
+                );
+            }
+            InteractableKind::Switch => {
+                let sw_col = if prop.opened {
+                    [0.30, 0.88, 0.42, 1.0]
+                } else {
+                    [0.92 * pulse, 0.68 * pulse, 0.22, 1.0]
+                };
+                push_colored_box(
+                    &mut scene.prop_scratch,
+                    prop.position + Vec3::new(0.0, 260.0, 0.0),
+                    Vec3::new(70.0, 260.0, 70.0),
+                    sw_col,
                 );
             }
             InteractableKind::ZonePortal { .. } => {
