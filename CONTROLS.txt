@@ -1,5 +1,5 @@
 ====================================================================
-  WizRusty8 — Controls & Launch Guide (Milestone 12)
+  WizRusty8 — Controls & Launch Guide (Milestone 13)
 ====================================================================
 
 LAUNCH COMMANDS (PowerShell in d:\AntigravityFolder\Wizardry8Redo)

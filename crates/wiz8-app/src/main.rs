@@ -1105,7 +1105,25 @@ impl Wiz8App {
             return;
         }
         if let Some(c) = &mut self.combat {
+            let prev_hp: Vec<i32> = c.enemies.iter().map(|e| e.hp).collect();
             let fx = c.execute_round(&mut self.party);
+            // Drive live multi-clip .MLS 3D monster animations (Die / Hit + Crimson Flash / Attack)!
+            if let Some(scene) = self.gpu.as_mut().and_then(|g| g.scene.as_mut()) {
+                for (i, e) in c.enemies.iter().enumerate() {
+                    if let Some(ai) = e.scene_actor_idx {
+                        if let Some(mon) = scene.monsters.get_mut(ai) {
+                            let before = prev_hp.get(i).copied().unwrap_or(e.hp);
+                            if e.hp == 0 && before > 0 {
+                                mon.trigger_die();
+                            } else if e.hp < before {
+                                mon.trigger_hit();
+                            } else if e.is_alive() {
+                                mon.trigger_attack();
+                            }
+                        }
+                    }
+                }
+            }
             // Launch glowing 3D spell projectile orb in the live 3D arena!
             if let Some(vfx_col) = fx.spell_vfx_color {
                 let start = self.camera.position
@@ -1522,11 +1540,11 @@ impl Wiz8App {
                 Ui2dRenderer::push_text_shadow(
                     &mut draws,
                     &gpu.rpg_ui.font_small,
-                    38.0,
+                    30.0,
                     456.0,
                     1.0,
                     rpg_ui::COL_GOLD,
-                    "WizRusty8 M12 | Classic HUD, STI Icons, 150-Spell Book, 8-Slot Saves & 3D World",
+                    "WizRusty8 M13 | Multi-Clip .MLS Animations, Frustum Culling, Embers & STI HUD",
                 );
                 gpu.ui.render(
                     &gpu.device,

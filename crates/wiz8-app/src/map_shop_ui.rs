@@ -516,15 +516,18 @@ pub fn build_shop_modal<'a>(
                         } else {
                             COL_CREAM
                         };
+                        if let Some(icon) = assets.item_icon_for(&item.name, item.category) {
+                            draws.push(UiDrawCall::sprite(icon, 30.0, y - 1.0, 16.0, 16.0));
+                        }
                         let line = format!(
-                            "{prefix} {:<26} {:<11} {:<9} {:>4} {:>6}g",
-                            item.name.chars().take(25).collect::<String>(),
+                            "{prefix} {:<23} {:<10} {:<8} {:>4} {:>6}g",
+                            item.name.chars().take(22).collect::<String>(),
                             item.category_label(),
                             stat,
                             qty,
                             price
                         );
-                        Ui2dRenderer::push_text_shadow(draws, &assets.font_small, 32.0, y, 1.0, col, &line);
+                        Ui2dRenderer::push_text_shadow(draws, &assets.font_small, 50.0, y, 1.0, col, &line);
                     }
                 }
             }
@@ -561,16 +564,19 @@ pub fn build_shop_modal<'a>(
                     }
                     let prefix = if sel { ">" } else { " " };
                     let sell_price = (it.price / 2).max(2);
+                    if let Some(icon) = assets.item_icon_for(&it.name, it.category) {
+                        draws.push(UiDrawCall::sprite(icon, 30.0, y - 1.0, 16.0, 16.0));
+                    }
                     let line = format!(
-                        "{prefix} {:<26} {:<15} {:>6}g",
-                        it.name.chars().take(25).collect::<String>(),
+                        "{prefix} {:<23} {:<15} {:>6}g",
+                        it.name.chars().take(22).collect::<String>(),
                         it.stat_summary(),
                         sell_price
                     );
                     Ui2dRenderer::push_text_shadow(
                         draws,
                         &assets.font_small,
-                        32.0,
+                        50.0,
                         y,
                         1.0,
                         if sel { COL_GREEN } else { COL_CREAM },

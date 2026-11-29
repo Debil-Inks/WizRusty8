@@ -88,6 +88,8 @@ pub struct MlsManifest {
     pub idle_mon: Option<String>,
     pub walk_mon: Option<String>,
     pub attack_mon: Option<String>,
+    pub hit_mon: Option<String>,
+    pub die_mon: Option<String>,
 }
 
 impl MlsManifest {
@@ -134,7 +136,21 @@ impl MlsManifest {
                 }
                 "IDLE" => out.idle_mon = Some(val.to_string()),
                 "WALK" => out.walk_mon = Some(val.to_string()),
-                "ATTACK_CLOSE" => out.attack_mon = Some(val.to_string()),
+                "ATTACK_CLOSE" | "ATTACK_SWING" | "ATTACK_MELEE" | "ATTACK_THRUST" => {
+                    if out.attack_mon.is_none() {
+                        out.attack_mon = Some(val.to_string());
+                    }
+                }
+                "GET_HIT" | "PAIN" => {
+                    if out.hit_mon.is_none() {
+                        out.hit_mon = Some(val.to_string());
+                    }
+                }
+                "DIE" | "DEATH" => {
+                    if out.die_mon.is_none() {
+                        out.die_mon = Some(val.to_string());
+                    }
+                }
                 _ => {}
             }
         }

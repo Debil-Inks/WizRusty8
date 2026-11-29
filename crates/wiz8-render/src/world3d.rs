@@ -4,7 +4,7 @@ use glam::{Mat4, Quat, Vec3};
 use std::collections::HashMap;
 use wgpu::util::DeviceExt;
 use wiz8_formats::ifl::parse_ifl;
-use wiz8_formats::mon::{parse_mon, StMesh};
+use wiz8_formats::mon::{parse_mon, MlsManifest, StMesh};
 use wiz8_formats::pvl::{PvlLevel, PvlLight, PvlNamedPosition, PvlPropKind};
 use wiz8_formats::wpt::WptGraph;
 use wiz8_vfs::Wiz8Vfs;
@@ -131,6 +131,53 @@ struct DrawBatch {
     tex_idx: usize,
     vertex_start: u32,
     vertex_count: u32,
+    /// Optional world-space AABB for O(1) 3D Frustum Culling on static level geometry.
+    bounds: Option<(Vec3, Vec3)>,
+}
+
+/// 6-plane Gribb-Hartmann view frustum extracted from `view_proj` for fast AABB culling.
+#[derive(Debug, Clone, Copy)]
+pub struct Frustum {
+    planes: [[f32; 4]; 6],
+}
+
+impl Frustum {
+    pub fn from_view_proj(vp: Mat4) -> Self {
+        let m = vp.to_cols_array_2d();
+        let row = |r: usize| [m[0][r], m[1][r], m[2][r], m[3][r]];
+        let r0 = row(0);
+        let r1 = row(1);
+        let r2 = row(2);
+        let r3 = row(3);
+        let add = |a: [f32; 4], b: [f32; 4]| [a[0] + b[0], a[1] + b[1], a[2] + b[2], a[3] + b[3]];
+        let sub = |a: [f32; 4], b: [f32; 4]| [a[0] - b[0], a[1] - b[1], a[2] - b[2], a[3] - b[3]];
+        let norm = |p: [f32; 4]| {
+            let l = (p[0] * p[0] + p[1] * p[1] + p[2] * p[2]).sqrt().max(1e-6);
+            [p[0] / l, p[1] / l, p[2] / l, p[3] / l]
+        };
+        Self {
+            planes: [
+                norm(add(r3, r0)), // Left
+                norm(sub(r3, r0)), // Right
+                norm(add(r3, r1)), // Bottom
+                norm(sub(r3, r1)), // Top
+                norm(r2),          // Near (wgpu 0..1 Z clip)
+                norm(sub(r3, r2)), // Far
+            ],
+        }
+    }
+
+    pub fn intersects_aabb(&self, bmin: Vec3, bmax: Vec3) -> bool {
+        for p in &self.planes {
+            let px = if p[0] >= 0.0 { bmax.x } else { bmin.x };
+            let py = if p[1] >= 0.0 { bmax.y } else { bmin.y };
+            let pz = if p[2] >= 0.0 { bmax.z } else { bmin.z };
+            if p[0] * px + p[1] * py + p[2] * pz + p[3] < 0.0 {
+                return false;
+            }
+        }
+        true
+    }
 }
 
 /// Texture entry supporting both static `.TGA` textures (1 frame) and animated `.IFL` sequences.
@@ -149,25 +196,184 @@ impl TextureSlot {
     }
 }
 
-/// Live morph-target animated `.MON` creature or NPC placed in the 3D level.
+/// Live animation clip state for multi-clip `.MLS` creatures.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum MonsterAnimState {
+    Idle,
+    Walk,
+    Attack,
+    Hit,
+    Die,
+}
+
+/// Single morph-target `.MON` animation clip with its own properly-sized GPU vertex buffer & textures.
+struct AnimClip {
+    mesh: StMesh,
+    vertex_buffer: wgpu::Buffer,
+    batches: Vec<DrawBatch>,
+    textures: Vec<wgpu::BindGroup>,
+    poly_order: Vec<usize>,
+    scratch: Vec<WorldVertex>,
+}
+
+impl AnimClip {
+    fn duration_secs(&self) -> f32 {
+        let fps = self.mesh.fps.clamp(6.0, 36.0);
+        (self.mesh.frames.len().max(1) as f32) / fps
+    }
+
+    fn update_gpu(
+        &mut self,
+        queue: &wgpu::Queue,
+        pos: Vec3,
+        yaw: f32,
+        scale: f32,
+        clip_time: f32,
+        looping: bool,
+        tint: [f32; 4],
+    ) {
+        let n_frames = self.mesh.frames.len();
+        if n_frames == 0 {
+            return;
+        }
+        let fps = self.mesh.fps.clamp(6.0, 36.0);
+        let raw_t = (clip_time * fps).max(0.0);
+        let (f0, f1, frac) = if looping {
+            let f0 = (raw_t.floor() as usize) % n_frames;
+            let f1 = (f0 + 1) % n_frames;
+            (f0, f1, raw_t - raw_t.floor())
+        } else {
+            let clamped = raw_t.min((n_frames - 1) as f32);
+            let f0 = (clamped.floor() as usize).min(n_frames - 1);
+            let f1 = (f0 + 1).min(n_frames - 1);
+            (f0, f1, clamped - clamped.floor())
+        };
+
+        let verts0 = &self.mesh.frames[f0];
+        let verts1 = &self.mesh.frames[f1];
+        let (sy, cy) = yaw.sin_cos();
+
+        self.scratch.clear();
+        for &pi in &self.poly_order {
+            let poly = self.mesh.polys[pi];
+            let mut wp = [Vec3::ZERO; 3];
+            for k in 0..3 {
+                let vi = poly.verts[k] as usize;
+                let a = Vec3::from_array(verts0[vi]);
+                let b = Vec3::from_array(verts1[vi]);
+                let p = a.lerp(b, frac) * scale;
+                let rx = p.x * cy - p.z * sy;
+                let rz = p.x * sy + p.z * cy;
+                wp[k] = Vec3::new(rx + pos.x, p.y + pos.y, rz + pos.z);
+            }
+            let normal = (wp[1] - wp[0])
+                .cross(wp[2] - wp[0])
+                .normalize_or_zero();
+            let n = if normal.length_squared() < 0.01 {
+                Vec3::Y
+            } else {
+                normal
+            };
+            for k in 0..3 {
+                let uv = poly.uvs[k];
+                self.scratch.push(WorldVertex {
+                    pos: wp[k].to_array(),
+                    normal: n.to_array(),
+                    uv: [uv[0], 1.0 - uv[1]],
+                    color: tint,
+                });
+            }
+        }
+        if !self.scratch.is_empty() {
+            queue.write_buffer(&self.vertex_buffer, 0, bytemuck::cast_slice(&self.scratch));
+        }
+    }
+}
+
+/// Live multi-clip morph-target animated `.MON`/`.MLS` creature or NPC placed in the 3D level.
 pub struct AnimatedMonster {
     pub label: String,
     pub mon_key: String,
     pub is_npc: bool,
     pub alive: bool,
-    pub mesh: StMesh,
     pub position: Vec3,
     pub home_pos: Vec3,
     pub patrol_target: Option<Vec3>,
     pub yaw: f32,
     pub scale: f32,
     pub phase_offset: f32,
-    vertex_buffer: wgpu::Buffer,
-    batches: Vec<DrawBatch>,
-    textures: Vec<wgpu::BindGroup>,
-    /// Order of polygon indices grouped by GPU texture index so dynamic updates match `batches`.
-    poly_order: Vec<usize>,
-    scratch: Vec<WorldVertex>,
+    pub anim_state: MonsterAnimState,
+    pub clip_time: f32,
+    pub hit_flash: f32,
+    idle_clip: AnimClip,
+    walk_clip: Option<AnimClip>,
+    attack_clip: Option<AnimClip>,
+    hit_clip: Option<AnimClip>,
+    die_clip: Option<AnimClip>,
+}
+
+impl AnimatedMonster {
+    pub fn trigger_attack(&mut self) {
+        if self.anim_state != MonsterAnimState::Die {
+            self.anim_state = MonsterAnimState::Attack;
+            self.clip_time = 0.0;
+        }
+    }
+
+    pub fn trigger_hit(&mut self) {
+        self.hit_flash = 1.0;
+        if self.anim_state != MonsterAnimState::Die {
+            self.anim_state = MonsterAnimState::Hit;
+            self.clip_time = 0.0;
+        }
+    }
+
+    pub fn trigger_die(&mut self) {
+        self.hit_flash = 1.0;
+        self.anim_state = MonsterAnimState::Die;
+        self.clip_time = 0.0;
+    }
+
+    fn active_clip(&self) -> &AnimClip {
+        match self.anim_state {
+            MonsterAnimState::Idle => &self.idle_clip,
+            MonsterAnimState::Walk => self.walk_clip.as_ref().unwrap_or(&self.idle_clip),
+            MonsterAnimState::Attack => self.attack_clip.as_ref().unwrap_or(&self.idle_clip),
+            MonsterAnimState::Hit => self.hit_clip.as_ref().unwrap_or(&self.idle_clip),
+            MonsterAnimState::Die => self.die_clip.as_ref().unwrap_or(&self.idle_clip),
+        }
+    }
+
+    fn active_clip_mut(&mut self) -> &mut AnimClip {
+        match self.anim_state {
+            MonsterAnimState::Idle => &mut self.idle_clip,
+            MonsterAnimState::Walk => self.walk_clip.as_mut().unwrap_or(&mut self.idle_clip),
+            MonsterAnimState::Attack => self.attack_clip.as_mut().unwrap_or(&mut self.idle_clip),
+            MonsterAnimState::Hit => self.hit_clip.as_mut().unwrap_or(&mut self.idle_clip),
+            MonsterAnimState::Die => self.die_clip.as_mut().unwrap_or(&mut self.idle_clip),
+        }
+    }
+
+    fn update_animation(&mut self, queue: &wgpu::Queue, anim_time: f32) {
+        let looping = matches!(self.anim_state, MonsterAnimState::Idle | MonsterAnimState::Walk);
+        let t = if looping {
+            anim_time + self.phase_offset
+        } else {
+            self.clip_time
+        };
+        let f = self.hit_flash.clamp(0.0, 1.0);
+        let tint = [
+            0.95 + 0.05 * f,
+            0.93 * (1.0 - 0.65 * f),
+            0.90 * (1.0 - 0.70 * f),
+            1.0,
+        ];
+        let pos = self.position;
+        let yaw = self.yaw;
+        let scale = self.scale;
+        self.active_clip_mut()
+            .update_gpu(queue, pos, yaw, scale, t, looping, tint);
+    }
 }
 
 /// Live 3D spell projectile orb flying from the party toward a target in combat.
@@ -215,59 +421,6 @@ pub struct WorldInteractable {
     pub required_key: Option<String>,
     /// Fallback index into `GpuLevelScene::textures` when `embedded_model` is `None`.
     pub tex_idx: usize,
-}
-
-impl AnimatedMonster {
-    fn update_animation(&mut self, queue: &wgpu::Queue, anim_time: f32) {
-        let n_frames = self.mesh.frames.len();
-        if n_frames == 0 {
-            return;
-        }
-        let t = (anim_time + self.phase_offset) * self.mesh.fps.clamp(6.0, 36.0);
-        let f0 = (t.floor() as usize) % n_frames;
-        let f1 = (f0 + 1) % n_frames;
-        let frac = t - t.floor();
-
-        let verts0 = &self.mesh.frames[f0];
-        let verts1 = &self.mesh.frames[f1];
-        let (sy, cy) = self.yaw.sin_cos();
-
-        self.scratch.clear();
-        for &pi in &self.poly_order {
-            let poly = self.mesh.polys[pi];
-            let mut wp = [Vec3::ZERO; 3];
-            for k in 0..3 {
-                let vi = poly.verts[k] as usize;
-                let a = Vec3::from_array(verts0[vi]);
-                let b = Vec3::from_array(verts1[vi]);
-                let p = a.lerp(b, frac) * self.scale;
-                // Rotate around Y and translate to world floor position
-                let rx = p.x * cy - p.z * sy;
-                let rz = p.x * sy + p.z * cy;
-                wp[k] = Vec3::new(rx + self.position.x, p.y + self.position.y, rz + self.position.z);
-            }
-            let normal = (wp[1] - wp[0])
-                .cross(wp[2] - wp[0])
-                .normalize_or_zero();
-            let n = if normal.length_squared() < 0.01 {
-                Vec3::Y
-            } else {
-                normal
-            };
-            for k in 0..3 {
-                let uv = poly.uvs[k];
-                self.scratch.push(WorldVertex {
-                    pos: wp[k].to_array(),
-                    normal: n.to_array(),
-                    uv: [uv[0], 1.0 - uv[1]],
-                    color: [0.95, 0.93, 0.90, 1.0],
-                });
-            }
-        }
-        if !self.scratch.is_empty() {
-            queue.write_buffer(&self.vertex_buffer, 0, bytemuck::cast_slice(&self.scratch));
-        }
-    }
 }
 
 pub struct GpuLevelScene {
@@ -393,9 +546,28 @@ impl GpuLevelScene {
         // 2. Hostile patrol along .WPT edges (NPCs hold post and turn to face player nearby)
         let patrol_speed = 420.0 * dt; // ~0.85 m/s natural stalking speed
         for (mi, mon) in self.monsters.iter_mut().enumerate() {
+            if mon.hit_flash > 0.0 {
+                mon.hit_flash = (mon.hit_flash - dt * 2.4).max(0.0);
+            }
             if !mon.alive {
                 continue;
             }
+            // Advance one-shot combat clips (Attack / Hit / Die)
+            if matches!(
+                mon.anim_state,
+                MonsterAnimState::Attack | MonsterAnimState::Hit | MonsterAnimState::Die
+            ) {
+                mon.clip_time += dt;
+                if mon.anim_state != MonsterAnimState::Die {
+                    let dur = mon.active_clip().duration_secs().clamp(0.45, 1.4);
+                    if mon.clip_time >= dur {
+                        mon.anim_state = MonsterAnimState::Idle;
+                        mon.clip_time = 0.0;
+                    }
+                }
+                continue;
+            }
+
             let to_player = Vec3::new(
                 camera_pos.x - mon.position.x,
                 0.0,
@@ -404,11 +576,13 @@ impl GpuLevelScene {
             let dist_player = to_player.length();
 
             if dist_player < 3000.0 && dist_player > 10.0 {
-                // Turn to face the approaching party!
+                // Turn to face the approaching party and hold Idle stance!
                 mon.yaw = to_player.x.atan2(to_player.z);
+                mon.anim_state = MonsterAnimState::Idle;
                 continue;
             }
             if mon.is_npc {
+                mon.anim_state = MonsterAnimState::Idle;
                 continue;
             }
 
@@ -447,13 +621,14 @@ impl GpuLevelScene {
                 let delta = Vec3::new(target.x - mon.position.x, 0.0, target.z - mon.position.z);
                 let dist = delta.length();
                 if dist < 240.0 {
-                    // Swap between home post and corridor neighbor
+                    mon.anim_state = MonsterAnimState::Idle;
                     mon.patrol_target = if target.distance(mon.home_pos) > 400.0 {
                         Some(mon.home_pos)
                     } else {
                         None
                     };
                 } else {
+                    mon.anim_state = MonsterAnimState::Walk;
                     let dir = delta / dist;
                     mon.position.x += dir.x * patrol_speed;
                     mon.position.z += dir.z * patrol_speed;
@@ -463,10 +638,12 @@ impl GpuLevelScene {
                         mon.position.z,
                         mon.position.y + 600.0,
                     ) {
-                        let (bmin, _) = mon.mesh.bounds_frame0();
+                        let (bmin, _) = mon.idle_clip.mesh.bounds_frame0();
                         mon.position.y = gy - bmin[1] * mon.scale;
                     }
                 }
+            } else {
+                mon.anim_state = MonsterAnimState::Idle;
             }
         }
     }
@@ -774,25 +951,19 @@ impl World3dRenderer {
         Some(self.upload_rgba_texture(device, queue, vfs_key, w, h, raw))
     }
 
-    fn build_animated_monster(
+    fn load_anim_clip(
         &self,
         device: &wgpu::Device,
         queue: &wgpu::Queue,
         vfs: &Wiz8Vfs,
         mon_vfs_key: &str,
-        label: String,
-        world_feet_pos: Vec3,
-        yaw: f32,
-        scale: f32,
-        phase_offset: f32,
-    ) -> Option<AnimatedMonster> {
+    ) -> Option<AnimClip> {
         let bytes = vfs.read(mon_vfs_key).ok()?;
         let mesh = parse_mon(&bytes).ok()?;
         if mesh.polys.is_empty() || mesh.frames.is_empty() {
             return None;
         }
 
-        // Upload monster textures from Data/Monsters/BITMAPS/
         let mut textures = Vec::new();
         let fallback_rgba = [205u8, 198, 188, 255];
         textures.push(self.upload_rgba_texture(device, queue, "mon_fallback", 1, 1, &fallback_rgba));
@@ -825,7 +996,6 @@ impl World3dRenderer {
             mat_to_tex.push(idx);
         }
 
-        // Group polygon indices by texture index
         let mut buckets: HashMap<usize, Vec<usize>> = HashMap::new();
         for (pi, poly) in mesh.polys.iter().enumerate() {
             let ti = mat_to_tex
@@ -847,17 +1017,10 @@ impl World3dRenderer {
                     tex_idx,
                     vertex_start: start,
                     vertex_count: count,
+                    bounds: None,
                 });
             }
         }
-
-        // Shift Y so the monster's lowest vertex sits cleanly on the ground floor
-        let (bmin, _bmax) = mesh.bounds_frame0();
-        let grounded_pos = Vec3::new(
-            world_feet_pos.x,
-            world_feet_pos.y - bmin[1] * scale,
-            world_feet_pos.z,
-        );
 
         let vert_cap = (poly_order.len() * 3).max(1);
         let init_verts = vec![
@@ -875,6 +1038,69 @@ impl World3dRenderer {
             usage: wgpu::BufferUsages::VERTEX | wgpu::BufferUsages::COPY_DST,
         });
 
+        Some(AnimClip {
+            mesh,
+            vertex_buffer,
+            batches,
+            textures,
+            poly_order,
+            scratch: Vec::with_capacity(vert_cap),
+        })
+    }
+
+    fn build_animated_monster(
+        &self,
+        device: &wgpu::Device,
+        queue: &wgpu::Queue,
+        vfs: &Wiz8Vfs,
+        mon_vfs_key: &str,
+        label: String,
+        world_feet_pos: Vec3,
+        yaw: f32,
+        scale: f32,
+        phase_offset: f32,
+    ) -> Option<AnimatedMonster> {
+        let idle_clip = self.load_anim_clip(device, queue, vfs, mon_vfs_key)?;
+
+        // Derive matching `.MLS` animation manifest (e.g. `SPIDER_IDLE.MON` -> `SPIDER.MLS`)
+        let base_stem = mon_vfs_key
+            .rsplit('/')
+            .next()
+            .unwrap_or(mon_vfs_key)
+            .trim_end_matches(".MON")
+            .trim_end_matches(".mon")
+            .trim_end_matches("_IDLE")
+            .trim_end_matches("_idle");
+        let mls_key = format!("Data/Monsters/{base_stem}.MLS");
+        let mls = vfs.read(&mls_key).ok().map(|b| MlsManifest::parse(&b));
+
+        let load_named = |opt_name: Option<&str>, fallback_suffix: &str| -> Option<AnimClip> {
+            if let Some(stem) = opt_name {
+                let k = format!("Data/Monsters/{}.MON", stem.trim_end_matches(".MON").trim_end_matches(".mon"));
+                if let Some(clip) = self.load_anim_clip(device, queue, vfs, &k) {
+                    return Some(clip);
+                }
+            }
+            let fb = format!("Data/Monsters/{base_stem}{fallback_suffix}.MON");
+            self.load_anim_clip(device, queue, vfs, &fb)
+        };
+
+        let walk_clip = load_named(mls.as_ref().and_then(|m| m.walk_mon.as_deref()), "_WALK");
+        let attack_clip = load_named(
+            mls.as_ref().and_then(|m| m.attack_mon.as_deref()),
+            "_ATTACK01",
+        );
+        let hit_clip = load_named(mls.as_ref().and_then(|m| m.hit_mon.as_deref()), "_PAIN");
+        let die_clip = load_named(mls.as_ref().and_then(|m| m.die_mon.as_deref()), "_DIE");
+
+        // Shift Y so the monster's lowest vertex sits cleanly on the ground floor
+        let (bmin, _bmax) = idle_clip.mesh.bounds_frame0();
+        let grounded_pos = Vec3::new(
+            world_feet_pos.x,
+            world_feet_pos.y - bmin[1] * scale,
+            world_feet_pos.z,
+        );
+
         let u_mon = mon_vfs_key.to_ascii_uppercase();
         let u_lbl = label.to_ascii_uppercase();
         let is_npc = u_mon.contains("HIGARDI")
@@ -888,18 +1114,20 @@ impl World3dRenderer {
             mon_key: mon_vfs_key.to_string(),
             is_npc,
             alive: true,
-            mesh,
             position: grounded_pos,
             home_pos: grounded_pos,
             patrol_target: None,
             yaw,
             scale,
             phase_offset,
-            vertex_buffer,
-            batches,
-            textures,
-            poly_order,
-            scratch: Vec::with_capacity(vert_cap),
+            anim_state: MonsterAnimState::Idle,
+            clip_time: 0.0,
+            hit_flash: 0.0,
+            idle_clip,
+            walk_clip,
+            attack_clip,
+            hit_clip,
+            die_clip,
         };
         actor.update_animation(queue, 0.0);
         Some(actor)
@@ -986,13 +1214,15 @@ impl World3dRenderer {
             mat_to_tex.push(slot_idx);
         }
 
-        // Group triangles by resolved GPU texture index for minimal draw calls.
-        let mut buckets: HashMap<usize, Vec<WorldVertex>> = HashMap::new();
+        // Group triangles per (mesh, texture) with exact world-space AABB for O(1) 3D Frustum Culling!
+        let mut all_verts = Vec::new();
+        let mut batches = Vec::new();
         let mut triangle_count = 0usize;
 
         for mesh in &level.meshes {
             let n_verts = mesh.positions.len();
             let n_uvs = mesh.uvs.len();
+            let mut mesh_buckets: HashMap<usize, (Vec<WorldVertex>, Vec3, Vec3)> = HashMap::new();
             for (pi, v_idx) in mesh.poly_vert_indices.iter().enumerate() {
                 let uv_idx = mesh.poly_uv_indices.get(pi).copied().unwrap_or([0, 0, 0]);
                 let raw_tex = mesh.poly_tex_indices.get(pi).copied().unwrap_or(0);
@@ -1010,11 +1240,16 @@ impl World3dRenderer {
                 if v_idx.iter().any(|&vi| vi < 0 || (vi as usize) >= n_verts) {
                     continue;
                 }
-                let bucket = buckets.entry(gpu_tex).or_default();
+                let entry = mesh_buckets
+                    .entry(gpu_tex)
+                    .or_insert_with(|| (Vec::new(), Vec3::splat(f32::INFINITY), Vec3::splat(f32::NEG_INFINITY)));
                 for corner in 0..3 {
                     let vi = v_idx[corner] as usize;
                     let ui = uv_idx[corner];
                     let pos = mesh.positions[vi];
+                    let p_vec = Vec3::from_array(pos);
+                    entry.1 = entry.1.min(p_vec);
+                    entry.2 = entry.2.max(p_vec);
                     let normal = mesh.vert_normals.get(vi).copied().unwrap_or([0.0, 1.0, 0.0]);
                     let uv = if ui >= 0 && (ui as usize) < n_uvs {
                         mesh.uvs[ui as usize]
@@ -1022,39 +1257,33 @@ impl World3dRenderer {
                         [0.0, 0.0]
                     };
                     let rgb = mesh.vert_colors.get(vi).copied().unwrap_or([1.0, 1.0, 1.0]);
-                    // NOTE: `.PVL` `vert_alphas` is NOT opacity (91% of solid wall vertices
-                    // carry 0.0, and lit sand/cliff vertices carry >1.0). Keep vertex alpha 1.0
-                    // so solid geometry is never erroneously discarded.
-                    bucket.push(WorldVertex {
+                    entry.0.push(WorldVertex {
                         pos,
                         normal,
-                        // Wizardry 8 .PVL UVs use Direct3D/wgpu top-down V (0=top, 1=bottom),
-                        // matching `image`'s top-down decoded TGA rows (verified on Droopy_a.tga).
                         uv: [uv[0], uv[1]],
                         color: [rgb[0], rgb[1], rgb[2], 1.0],
                     });
                 }
                 triangle_count += 1;
             }
-        }
 
-        let mut all_verts = Vec::with_capacity(triangle_count * 3);
-        let mut batches = Vec::with_capacity(buckets.len());
-        let mut sorted_keys: Vec<usize> = buckets.keys().copied().collect();
-        sorted_keys.sort();
-        for tex_idx in sorted_keys {
-            if let Some(verts) = buckets.remove(&tex_idx) {
-                if verts.is_empty() {
-                    continue;
+            let mut sorted_keys: Vec<usize> = mesh_buckets.keys().copied().collect();
+            sorted_keys.sort();
+            for tex_idx in sorted_keys {
+                if let Some((verts, bmin, bmax)) = mesh_buckets.remove(&tex_idx) {
+                    if verts.is_empty() {
+                        continue;
+                    }
+                    let start = all_verts.len() as u32;
+                    let count = verts.len() as u32;
+                    all_verts.extend(verts);
+                    batches.push(DrawBatch {
+                        tex_idx,
+                        vertex_start: start,
+                        vertex_count: count,
+                        bounds: if bmin.x.is_finite() { Some((bmin, bmax)) } else { None },
+                    });
                 }
-                let start = all_verts.len() as u32;
-                let count = verts.len() as u32;
-                all_verts.extend(verts);
-                batches.push(DrawBatch {
-                    tex_idx,
-                    vertex_start: start,
-                    vertex_count: count,
-                });
             }
         }
         if all_verts.is_empty() {
@@ -1495,11 +1724,13 @@ impl World3dRenderer {
                 mon.update_animation(queue, anim_time);
             }
         }
-        // Update Automap explored fog-of-war around player & rebuild visible 3D chests/portals
+        // Update Automap explored fog-of-war around player & rebuild visible 3D props + torch embers
         scene.mark_explored_near(camera.position, 4200.0);
-        rebuild_interactable_props(queue, scene, anim_time);
+        rebuild_interactable_props(queue, scene, camera.position, anim_time);
 
         let aspect = (self.depth_size.0 as f32) / (self.depth_size.1.max(1) as f32);
+        let view_proj = camera.view_proj(aspect);
+        let frustum = Frustum::from_view_proj(view_proj);
         let mut atmo = scene.atmosphere;
         let sky_vert_count = if scene.is_outdoor {
             let (horizon, zenith, sun_dir) = sky_palette_for_hour(scene.sky_time_hours);
@@ -1609,22 +1840,33 @@ impl World3dRenderer {
             pass.draw(0..sky_vert_count, 0..1);
         }
 
-        // 1. Static & animated-texture level geometry
+        // 1. Static & animated-texture level geometry (3D Frustum Culled per mesh AABB!)
         pass.set_vertex_buffer(0, scene.vertex_buffer.slice(..));
         for batch in &scene.batches {
+            if let Some((bmin, bmax)) = batch.bounds {
+                if !frustum.intersects_aabb(bmin, bmax) {
+                    continue;
+                }
+            }
             let bg = scene.textures[batch.tex_idx].current_frame(anim_time);
             pass.set_bind_group(1, bg, &[]);
             pass.draw(batch.vertex_start..batch.vertex_start + batch.vertex_count, 0..1);
         }
 
-        // 2. Live morph-animated 3D .MON creatures
+        // 2. Live multi-clip morph-animated 3D .MON/.MLS creatures (frustum culled!)
         for mon in &scene.monsters {
             if !mon.alive {
                 continue;
             }
-            pass.set_vertex_buffer(0, mon.vertex_buffer.slice(..));
-            for batch in &mon.batches {
-                pass.set_bind_group(1, &mon.textures[batch.tex_idx], &[]);
+            let mbmin = mon.position - Vec3::new(900.0, 200.0, 900.0);
+            let mbmax = mon.position + Vec3::new(900.0, 1600.0, 900.0);
+            if !frustum.intersects_aabb(mbmin, mbmax) {
+                continue;
+            }
+            let clip = mon.active_clip();
+            pass.set_vertex_buffer(0, clip.vertex_buffer.slice(..));
+            for batch in &clip.batches {
+                pass.set_bind_group(1, &clip.textures[batch.tex_idx], &[]);
                 pass.draw(batch.vertex_start..batch.vertex_start + batch.vertex_count, 0..1);
             }
         }
@@ -1855,7 +2097,12 @@ fn compute_embedded_prop_aabb(mesh: &StMesh, world_pos: Vec3) -> (Vec3, Vec3) {
     }
 }
 
-fn rebuild_interactable_props(queue: &wgpu::Queue, scene: &mut GpuLevelScene, anim_time: f32) {
+fn rebuild_interactable_props(
+    queue: &wgpu::Queue,
+    scene: &mut GpuLevelScene,
+    camera_pos: Vec3,
+    anim_time: f32,
+) {
     scene.prop_scratch.clear();
     scene.prop_batches.clear();
     let pulse = 0.80 + 0.20 * (anim_time * 3.0).sin();
@@ -1921,6 +2168,7 @@ fn rebuild_interactable_props(queue: &wgpu::Queue, scene: &mut GpuLevelScene, an
                             tex_idx: t_slot,
                             vertex_start: start,
                             vertex_count: end - start,
+                            bounds: None,
                         });
                     }
                 }
@@ -2017,11 +2265,12 @@ fn rebuild_interactable_props(queue: &wgpu::Queue, scene: &mut GpuLevelScene, an
                 tex_idx: used_tex,
                 vertex_start: start,
                 vertex_count: end - start,
+                bounds: None,
             });
         }
     }
 
-    // Active 3D spell projectile orbs + trailing spark (untextured glowing energy)
+    // Active 3D spell projectile orbs + trailing spark + rising torch embers around warm .PVL lights!
     let proj_start = scene.prop_scratch.len() as u32;
     for proj in &scene.projectiles {
         let p = proj.start.lerp(proj.end, proj.progress);
@@ -2041,12 +2290,41 @@ fn rebuild_interactable_props(queue: &wgpu::Queue, scene: &mut GpuLevelScene, an
             [c[0] * 0.85, c[1] * 0.85, c[2] * 0.85, 1.0],
         );
     }
+
+    // Animated rising torch ember sparks around up to 6 nearest warm .PVL lights
+    let mut warm_lights: Vec<(f32, usize)> = scene
+        .lights
+        .iter()
+        .enumerate()
+        .filter(|(_, l)| l.range > 100.0 && l.color[0] > 0.35)
+        .map(|(i, l)| (Vec3::from_array(l.position).distance_squared(camera_pos), i))
+        .filter(|(d2, _)| *d2 < 12_000.0 * 12_000.0)
+        .collect();
+    warm_lights.sort_by(|a, b| a.0.total_cmp(&b.0));
+    for (_, li) in warm_lights.into_iter().take(6) {
+        let base = Vec3::from_array(scene.lights[li].position);
+        for e in 0..3 {
+            let phase = (anim_time * 0.75 + li as f32 * 0.37 + e as f32 * 0.33).fract();
+            let sway_x = (anim_time * 3.1 + e as f32 * 2.1 + li as f32).sin() * 48.0;
+            let sway_z = (anim_time * 2.7 + e as f32 * 1.9 + li as f32).cos() * 48.0;
+            let ep = base + Vec3::new(sway_x, phase * 380.0 - 40.0, sway_z);
+            let fade = (1.0 - phase).clamp(0.15, 1.0);
+            push_colored_box(
+                &mut scene.prop_scratch,
+                ep,
+                Vec3::splat(14.0 * fade),
+                [1.0 * fade, 0.58 * fade, 0.16 * fade, 1.0],
+            );
+        }
+    }
+
     let proj_end = scene.prop_scratch.len() as u32;
     if proj_end > proj_start {
         scene.prop_batches.push(DrawBatch {
             tex_idx: 0,
             vertex_start: proj_start,
             vertex_count: proj_end - proj_start,
+            bounds: None,
         });
     }
 
@@ -2181,4 +2459,27 @@ fn create_depth_view(device: &wgpu::Device, width: u32, height: u32) -> wgpu::Te
         view_formats: &[],
     });
     tex.create_view(&wgpu::TextureViewDescriptor::default())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn frustum_culls_boxes_behind_camera() {
+        let mut cam = FlyCamera::new([0.0, 500.0, 0.0]);
+        cam.yaw = 0.0; // forward is +X
+        cam.pitch = 0.0;
+        let frustum = Frustum::from_view_proj(cam.view_proj(4.0 / 3.0));
+        // Box directly ahead at +X = 2000 should be visible
+        assert!(frustum.intersects_aabb(
+            Vec3::new(1800.0, 300.0, -200.0),
+            Vec3::new(2200.0, 700.0, 200.0)
+        ));
+        // Box directly behind camera at -X = -2000 should be culled
+        assert!(!frustum.intersects_aabb(
+            Vec3::new(-2200.0, 300.0, -200.0),
+            Vec3::new(-1800.0, 700.0, 200.0)
+        ));
+    }
 }

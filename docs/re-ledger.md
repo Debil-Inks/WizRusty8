@@ -217,6 +217,12 @@ All binary observations below were collected from the shipped GOG Windows instal
 - Verified **396** individual Sir-Tech item icon `.STI` files under `Data/ITEMS/` in `DATA.SLF` (`DAGGER.STI`, `GREATSWORD.STI`, `ALDERSTAFF.STI`, `GREATBOW.STI`, `CROSSBOW.STI`, `KITESHIELD.STI`, `CUIRASS.STI`, `BOXHELM.STI`, `GLOVES.STI`, `BOOTS.STI`, `CLOAK.STI`, `DIAMONDRING.STI`, `AMULET.STI`, `BLUEPOTION.STI`, `GREENPOTION.STI`, `KEY.STI`, `ARMORYKEY.STI`, etc.).
 - Verified active traveling spell icon `.STI` files under `Data/ICONS/TRAVELINGSPELLS/` (`LIGHT.STI`, `ARMOR_PLATE.STI`, `ENCHANTED_BLADE.STI`, `MAGIC_SCREEN.STI`, `DETECT_SECRET.STI`, `MISSILE_SHIELD.STI`, `CHAMELEON.STI`, `SHADOW_HOUND.STI`, `X_RAY.STI`).
 
+## Verified Multi-Clip `.MLS` Animation Manifests (Milestone 13)
+
+### 28. `.MLS` Multi-Clip Action Keywords (`MONSTERS.SLF`)
+- Verified across `ACID_VINE.MLS`, `CRAB.MLS`, `HIGARDI_MALE.MLS`, `SAVANT_TROOPER.MLS`, and `SPIDER.MLS`:
+  - `IDLE`, `WALK`, `ATTACK_CLOSE` / `ATTACK_SWING` / `ATTACK_MELEE` / `ATTACK_THRUST`, `GET_HIT` (`crab_pain`), and `DIE` (`gib_03`) each reference independent `.MON` morph-target mesh files under `Data/Monsters/` with independent vertex/polygon topologies and frame counts.
+
 ## Open Unknowns for Future Milestones
 - `.PVL` placed triggers/switches/zone-portal geometry & automatic level transitions.
 - `.OCT` octree spatial partitioning & frustum/portal visibility culling.

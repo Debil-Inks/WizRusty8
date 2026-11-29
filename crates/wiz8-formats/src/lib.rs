@@ -89,9 +89,17 @@ mod tests {
             "expected >10,000 parsed WPT edges, got {total_wpt_edges}"
         );
 
-        // 6. Monster .MON & .MLS models
+        // 6. Monster .MON & .MLS multi-clip models
         let mls = mon::MlsManifest::parse(&vfs.read("Data/Monsters/ACID_VINE.MLS").unwrap());
         assert_eq!(mls.idle_mon.as_deref(), Some("acid_vine_idle"));
+        assert_eq!(mls.walk_mon.as_deref(), Some("acid_vine_walk"));
+        assert_eq!(mls.attack_mon.as_deref(), Some("acid_vine_attack1"));
+        let crab_mls = mon::MlsManifest::parse(&vfs.read("Data/Monsters/CRAB.MLS").unwrap());
+        assert_eq!(crab_mls.idle_mon.as_deref(), Some("crab_idle"));
+        assert_eq!(crab_mls.walk_mon.as_deref(), Some("crab_walk"));
+        assert_eq!(crab_mls.attack_mon.as_deref(), Some("crab_attack01"));
+        assert_eq!(crab_mls.hit_mon.as_deref(), Some("crab_pain"));
+        assert_eq!(crab_mls.die_mon.as_deref(), Some("gib_03"));
         let acid = mon::parse_mon(&vfs.read("Data/Monsters/ACID_VINE_IDLE.MON").unwrap()).unwrap();
         assert_eq!(acid.vertex_count(), 125);
         assert_eq!(acid.polys.len(), 241);
