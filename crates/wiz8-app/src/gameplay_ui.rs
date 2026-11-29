@@ -12,7 +12,8 @@ use wiz8_formats::nsf::NsfScript;
 use wiz8_render::ui2d::{Ui2dRenderer, UiDrawCall};
 use wiz8_rules::{
     find_rpc_for_nsf, AttributeKind, CombatOutcome, CombatState, EquipmentSlot, FormationZone,
-    LockpickOutcome, LockpickState, Party, PlannedAction, QuestJournal, QuestStatus, SkillKind,
+    LockpickOutcome, LockpickState, Party, PlannedAction, QuestJournal, QuestStatus, SaveSlotMeta,
+    SkillKind,
 };
 
 /// Active `.NSF` NPC dialogue state.
@@ -291,17 +292,20 @@ pub fn build_inventory_modal<'a>(
             } else {
                 "ITM"
             };
+            if let Some(icon) = assets.item_icon_for(&it.name, it.category) {
+                draws.push(UiDrawCall::sprite(icon, 34.0, y - 1.0, 16.0, 16.0));
+            }
             let line = format!(
-                "{prefix} {:<24} {:<16} {:>5}g [{}]",
-                it.name.chars().take(23).collect::<String>(),
-                it.stat_summary().chars().take(15).collect::<String>(),
+                "{prefix} {:<22} {:<15} {:>5}g [{}]",
+                it.name.chars().take(21).collect::<String>(),
+                it.stat_summary().chars().take(14).collect::<String>(),
                 it.price,
                 action_hint
             );
             Ui2dRenderer::push_text_shadow(
                 draws,
                 &assets.font_small,
-                36.0,
+                54.0,
                 y,
                 1.0,
                 if sel { COL_GOLD } else { COL_CREAM },
@@ -540,14 +544,17 @@ pub fn build_combat_modal<'a>(
             for (idx, it) in combat.loot_pool.iter().take(4).enumerate() {
                 let y = 142.0 + (idx as f32) * 20.0;
                 draws.push(ui.rect(56.0, y - 2.0, 420.0, 18.0, [0.10, 0.14, 0.10, 0.72]));
+                if let Some(icon) = assets.item_icon_for(&it.name, it.category) {
+                    draws.push(UiDrawCall::sprite(icon, 58.0, y - 1.0, 16.0, 16.0));
+                }
                 let row = format!(
-                    "  {}. {:<24} {:<16} {:>4}g  [Click Take]",
+                    "{}. {:<22} {:<15} {:>4}g [Click Take]",
                     idx + 1,
-                    it.name.chars().take(23).collect::<String>(),
-                    it.stat_summary().chars().take(15).collect::<String>(),
+                    it.name.chars().take(21).collect::<String>(),
+                    it.stat_summary().chars().take(14).collect::<String>(),
                     it.price
                 );
-                Ui2dRenderer::push_text_shadow(draws, &assets.font_small, 60.0, y, 1.0, COL_CREAM, &row);
+                Ui2dRenderer::push_text_shadow(draws, &assets.font_small, 78.0, y, 1.0, COL_CREAM, &row);
             }
         }
         // Take All & Continue button (`x=140..392, y=226..248`)
@@ -900,6 +907,83 @@ pub fn build_formation_modal<'a>(
             t,
         );
     }
+}
+
+/// Renders the 8-Slot Save/Load Manager (`F8` key).
+pub fn build_save_manager_modal<'a>(
+    draws: &mut Vec<UiDrawCall<'a>>,
+    ui: &'a Ui2dRenderer,
+    assets: &'a RpgUiAssets,
+    slots: &[SaveSlotMeta],
+    selected_slot: usize,
+) {
+    ui.push_panel(draws, 16.0, 36.0, 512.0, 428.0, COL_PANEL_DARK, COL_GOLD);
+    Ui2dRenderer::push_text_shadow(
+        draws,
+        &assets.font_large,
+        28.0,
+        46.0,
+        1.0,
+        COL_GOLD,
+        "SAVE / LOAD MANAGER (8 SLOTS)",
+    );
+    Ui2dRenderer::push_text_shadow(
+        draws,
+        &assets.font_small,
+        28.0,
+        68.0,
+        1.0,
+        COL_CYAN,
+        "Up/Dn Select | S (or Click SAVE) Save Slot | L/Enter (or Click LOAD) Load | F8/Esc Close",
+    );
+
+    for (i, meta) in slots.iter().enumerate() {
+        let y = 92.0 + (i as f32) * 42.0;
+        let sel = i == selected_slot;
+        let bg = if sel {
+            COL_HIGHLIGHT
+        } else {
+            [0.07, 0.07, 0.10, 0.85]
+        };
+        let border = if sel { COL_GOLD } else { COL_BORDER };
+        ui.push_panel(draws, 26.0, y, 492.0, 36.0, bg, border);
+
+        let desc = if meta.exists {
+            format!(
+                "Slot {}: {} | {} Lvl {} | {}g | {} Facts",
+                meta.slot, meta.level_label, meta.leader_name, meta.avg_level, meta.gold, meta.facts_count
+            )
+        } else {
+            format!("Slot {}: [Empty Slot]", meta.slot)
+        };
+        Ui2dRenderer::push_text_shadow(
+            draws,
+            &assets.font_small,
+            34.0,
+            y + 11.0,
+            1.0,
+            if meta.exists { COL_CREAM } else { COL_MUTED },
+            &desc.chars().take(46).collect::<String>(),
+        );
+
+        // Clickable [SAVE] (`x=396..450`) and [LOAD] (`x=456..512`) buttons
+        ui.push_panel(draws, 396.0, y + 6.0, 54.0, 24.0, [0.10, 0.24, 0.14, 0.94], COL_GREEN);
+        Ui2dRenderer::push_text_shadow(draws, &assets.font_small, 405.0, y + 12.0, 1.0, COL_GREEN, "SAVE");
+
+        let load_col = if meta.exists { COL_GOLD } else { COL_MUTED };
+        ui.push_panel(draws, 456.0, y + 6.0, 54.0, 24.0, [0.14, 0.12, 0.08, 0.94], load_col);
+        Ui2dRenderer::push_text_shadow(draws, &assets.font_small, 465.0, y + 12.0, 1.0, load_col, "LOAD");
+    }
+
+    Ui2dRenderer::push_text_shadow(
+        draws,
+        &assets.font_small,
+        28.0,
+        438.0,
+        1.0,
+        COL_MUTED,
+        "Saves are stored in saves/slot1.w8s .. saves/slot8.w8s (W8RS v4 format).",
+    );
 }
 
 /// Renders the Quest Journal & `FACT.DBS` Story Ledger (`L` key).

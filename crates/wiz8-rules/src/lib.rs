@@ -12,6 +12,7 @@ pub mod races;
 pub mod rpc;
 pub mod save;
 pub mod skills;
+pub mod spells_cast;
 
 pub use combat::{
     CombatEnemy, CombatOutcome, CombatSpell, CombatState, EnemyAbility, PlannedAction,
@@ -25,5 +26,6 @@ pub use professions::{Profession, SpellSchool};
 pub use quests::{find_nsf_quest_reward, NsfQuestReward, QuestEntry, QuestJournal, QuestStatus};
 pub use races::{Gender, Race, Resistances};
 pub use rpc::{find_rpc_for_nsf, RpcTemplate, ICONIC_RPCS};
-pub use save::SaveSnapshot;
+pub use save::{SaveSlotMeta, SaveSnapshot, NUM_SAVE_SLOTS};
 pub use skills::{SkillKind, Skills};
+pub use spells_cast::{cast_utility_spell, ActiveBuffs, UtilityCastResult, UtilitySpell};

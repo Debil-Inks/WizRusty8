@@ -1,5 +1,5 @@
 ====================================================================
-  WizRusty8 — Controls & Launch Guide (Milestone 11)
+  WizRusty8 — Controls & Launch Guide (Milestone 12)
 ====================================================================
 
 LAUNCH COMMANDS (PowerShell in d:\AntigravityFolder\Wizardry8Redo)
@@ -89,6 +89,7 @@ MILESTONE 4–10 GAMEPLAY: FORMATION, 3D COMBAT, SKILLS, QUESTS, LOCKS & SHOPS
   R                    Camp & Rest (restore full Party HP, Stamina & SP)
   F5                   Quicksave (saves/quicksave.w8s - W8RS v4 incl. Formation!)
   F6                   Cycle Time of Day (Dawn / Day / Dusk / Night 3D Sky Dome!)
+  F8                   Open 8-Slot Save/Load Manager (saves/slot1..8.w8s)
   F9                   Quickload (restores level, pose, party, 7-slot gear & facts)
 
 LIVE 3D PHASE-BASED COMBAT CONTROLS (WHEN IN COMBAT)
@@ -114,7 +115,10 @@ PARTY & DATABASE BROWSER OVERLAYS
   C                    Open Party Creation screen to edit party
   P                    Toggle Party Sheet modal (stats, resistances, starter kit)
   I                    Toggle ITEMS.DBS browser (all 819 items)
-  B                    Toggle SPELLTABLES.DBS browser (all 150 spells)
+  B                    Open Spellbook & Utility Casting (1-9 or Click to cast
+                       Heal Wounds, Light, Armorplate, Enchanted Blade, Magic
+                       Screen, Detect Secrets, Knock Knock, Rest All + browse all
+                       150 SPELLTABLES.DBS spells!)
   O                    Toggle MONSTERS.DBS bestiary (all 595 foes)
   H                    Toggle on-screen Controls Help overlay
   U                    Toggle on-screen HUD & right-edge party portrait sidebar

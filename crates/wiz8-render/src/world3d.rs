@@ -283,6 +283,8 @@ pub struct GpuLevelScene {
     pub is_outdoor: bool,
     /// Dynamic in-world time of day in hours (`0.0..24.0`, starts at 10.5 = Morning).
     pub sky_time_hours: f32,
+    /// Boosted lantern intensity & range when party has the `Light` traveling spell active.
+    pub party_light_spell: bool,
     pub lights: Vec<PvlLight>,
     pub collider: LevelCollider,
     pub wpt: Option<WptGraph>,
@@ -1457,6 +1459,7 @@ impl World3dRenderer {
             atmosphere,
             is_outdoor,
             sky_time_hours: 10.5,
+            party_light_spell: false,
             lights,
             collider,
             wpt,
@@ -1539,12 +1542,22 @@ impl World3dRenderer {
                 active_lights += 1;
             }
         }
-        // Always include a subtle warm party lantern light in the last slot for dark interiors
+        // Always include a subtle warm party lantern light in the last slot (boosted by Light spell!)
         if active_lights < MAX_DYNAMIC_LIGHTS {
             let p = camera.position;
             let flicker = 0.94 + 0.06 * (anim_time * 4.1).sin();
-            light_pos_range[active_lights] = [p.x, p.y + 120.0, p.z, 6500.0];
-            light_color[active_lights] = [0.42 * flicker, 0.36 * flicker, 0.26 * flicker, 1.0];
+            let (range, mult) = if scene.party_light_spell {
+                (14_500.0, 2.2)
+            } else {
+                (6500.0, 1.0)
+            };
+            light_pos_range[active_lights] = [p.x, p.y + 120.0, p.z, range];
+            light_color[active_lights] = [
+                0.42 * mult * flicker,
+                0.36 * mult * flicker,
+                0.26 * mult * flicker,
+                1.0,
+            ];
             active_lights += 1;
         }
 

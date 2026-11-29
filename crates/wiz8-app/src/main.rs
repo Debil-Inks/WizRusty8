@@ -5,8 +5,8 @@ mod rpg_ui;
 use clap::Parser;
 use gameplay_ui::{
     build_combat_modal, build_dialogue_modal, build_formation_modal, build_inventory_modal,
-    build_lockpick_modal, build_quest_journal_modal, build_skills_levelup_modal,
-    push_world_prompts, DialogueSession,
+    build_lockpick_modal, build_quest_journal_modal, build_save_manager_modal,
+    build_skills_levelup_modal, push_world_prompts, DialogueSession,
 };
 use glam::Vec3;
 use map_shop_ui::{
@@ -14,8 +14,8 @@ use map_shop_ui::{
     SHOP_PAGE_ROWS,
 };
 use rpg_ui::{
-    build_party_creation_draws, build_world_overlay_draws, RpgDatabases, RpgUiAssets, RpgUiState,
-    WorldOverlay, BROWSER_PAGE_ROWS,
+    build_party_creation_draws, build_world_overlay_draws, push_classic_hud_widgets, RpgDatabases,
+    RpgUiAssets, RpgUiState, WorldOverlay, BROWSER_PAGE_ROWS,
 };
 use std::collections::HashSet;
 use std::path::PathBuf;
@@ -45,9 +45,10 @@ use wiz8_render::collision::{EYE_HEIGHT, GRAVITY, JUMP_VELOCITY, MAX_STEP_UP, PL
 use wiz8_render::ui2d::{GpuSprite, Ui2dRenderer, UiDrawCall, VIRTUAL_HEIGHT, VIRTUAL_WIDTH};
 use wiz8_render::world3d::{FlyCamera, GpuLevelScene, InteractableKind, World3dRenderer};
 use wiz8_rules::{
-    find_nsf_quest_reward, find_rpc_for_nsf, AttributeKind, CombatEnemy, CombatOutcome,
-    CombatSpell, CombatState, EnemyAbility, EnemyRange, FormationZone, InventoryItem,
-    LockpickOutcome, LockpickState, Party, PlannedAction, QuestJournal, SaveSnapshot, SkillKind,
+    cast_utility_spell, find_nsf_quest_reward, find_rpc_for_nsf, ActiveBuffs, AttributeKind,
+    CombatEnemy, CombatOutcome, CombatSpell, CombatState, EnemyAbility, EnemyRange, FormationZone,
+    InventoryItem, LockpickOutcome, LockpickState, Party, PlannedAction, QuestJournal,
+    SaveSlotMeta, SaveSnapshot, SkillKind, UtilitySpell,
 };
 use wiz8_vfs::Wiz8Vfs;
 
@@ -135,6 +136,9 @@ struct Wiz8App {
     automap_zoom: f32,
     shop_state: ShopUiState,
     journal: QuestJournal,
+    active_buffs: ActiveBuffs,
+    save_slots: Vec<SaveSlotMeta>,
+    selected_save_slot: usize,
     lockpick: Option<(usize, LockpickState)>,
     skills_row: usize,
     combat: Option<CombatState>,
@@ -187,6 +191,9 @@ impl Wiz8App {
             automap_zoom: 1.0,
             shop_state: ShopUiState::default(),
             journal: QuestJournal::new(),
+            active_buffs: ActiveBuffs::default(),
+            save_slots: SaveSnapshot::list_slots(),
+            selected_save_slot: 0,
             lockpick: None,
             skills_row: 0,
             combat: None,
@@ -465,7 +472,11 @@ impl Wiz8App {
     fn find_nearby_target(&self) -> Option<(NearbyTarget, f32)> {
         let scene = self.gpu.as_ref()?.scene.as_ref()?;
         let cam = self.camera.position;
-        let max_dist = 2400.0f32; // ~4.8 meters
+        let max_dist = if self.active_buffs.is_detect_secrets_active() {
+            4200.0f32
+        } else {
+            2400.0f32
+        }; // ~4.8m (8.4m with Detect Secrets!)
         let mut best: Option<(NearbyTarget, f32)> = None;
 
         for (i, ch) in scene.interactables.iter().enumerate() {
@@ -1167,7 +1178,7 @@ impl Wiz8App {
         self.ui_state.overlay = WorldOverlay::None;
     }
 
-    fn quicksave(&mut self) {
+    fn save_to_path(&mut self, path: &PathBuf, label: &str) {
         let level_key = self
             .level_keys
             .get(self.current_level_idx)
@@ -1184,10 +1195,11 @@ impl Wiz8App {
             opened_chests: self.opened_chests.clone(),
             active_facts: self.journal.active_facts.clone(),
         };
-        match snap.write_to_file(&PathBuf::from(QUICKSAVE_PATH)) {
+        match snap.write_to_file(path) {
             Ok(()) => {
+                self.save_slots = SaveSnapshot::list_slots();
                 self.audio.play_sfx(&self.vfs, SfxKind::UiClick);
-                self.show_toast(format!("Quicksaved to {QUICKSAVE_PATH}"));
+                self.show_toast(format!("Saved to {label}!"));
             }
             Err(e) => {
                 self.show_toast(format!("Save failed: {e}"));
@@ -1195,8 +1207,8 @@ impl Wiz8App {
         }
     }
 
-    fn quickload(&mut self) {
-        match SaveSnapshot::read_from_file(&PathBuf::from(QUICKSAVE_PATH)) {
+    fn load_from_path(&mut self, path: &PathBuf, label: &str) {
+        match SaveSnapshot::read_from_file(path) {
             Ok(snap) => {
                 self.party = snap.party;
                 self.defeated_actors = snap.defeated_actors;
@@ -1209,11 +1221,59 @@ impl Wiz8App {
                 self.camera.pitch = snap.camera_pitch;
                 self.camera.velocity_y = 0.0;
                 self.audio.play_sfx(&self.vfs, SfxKind::UiClick);
-                self.show_toast(format!("Loaded quicksave from {QUICKSAVE_PATH}"));
+                self.show_toast(format!("Loaded {label}!"));
             }
             Err(e) => {
-                self.show_toast(format!("Quickload failed ({QUICKSAVE_PATH}): {e}"));
+                self.show_toast(format!("Load failed ({label}): {e}"));
             }
+        }
+    }
+
+    fn quicksave(&mut self) {
+        let p = PathBuf::from(QUICKSAVE_PATH);
+        self.save_to_path(&p, QUICKSAVE_PATH);
+    }
+
+    fn quickload(&mut self) {
+        let p = PathBuf::from(QUICKSAVE_PATH);
+        self.load_from_path(&p, QUICKSAVE_PATH);
+    }
+
+    fn cast_spell_from_book(&mut self, spell: UtilitySpell) {
+        let res = cast_utility_spell(
+            &mut self.party,
+            &mut self.active_buffs,
+            self.ui_state.selected_slot,
+            spell,
+        );
+        if !res.ok {
+            self.audio.play_sfx(&self.vfs, SfxKind::LockFail);
+            self.show_toast(res.message);
+            return;
+        }
+        self.audio.play_sfx(&self.vfs, SfxKind::MagicCast);
+        if res.trigger_knock_knock {
+            let unlocked = self
+                .gpu
+                .as_mut()
+                .and_then(|g| g.scene.as_mut())
+                .and_then(|s| s.open_nearest_locked_door(self.camera.position));
+            if let Some((door_id, door_name)) = unlocked {
+                self.opened_chests.insert(door_id);
+                self.journal.set_fact(9002, "WIZ8_MONASTERY_LOCK_OPENED");
+                self.audio.play_sfx(&self.vfs, SfxKind::DoorOpen);
+                self.show_toast(format!(
+                    "{} Magically unlocked '{door_name}'!",
+                    res.message
+                ));
+            } else {
+                self.show_toast(format!(
+                    "{} (No locked door nearby in this zone.)",
+                    res.message
+                ));
+            }
+        } else {
+            self.show_toast(res.message);
         }
     }
 
@@ -1462,11 +1522,11 @@ impl Wiz8App {
                 Ui2dRenderer::push_text_shadow(
                     &mut draws,
                     &gpu.rpg_ui.font_small,
-                    44.0,
+                    38.0,
                     456.0,
                     1.0,
                     rpg_ui::COL_GOLD,
-                    "WizRusty8 M11 | Living World: Keys, Switches, Sky Domes, Ambients & 3D Combat",
+                    "WizRusty8 M12 | Classic HUD, STI Icons, 150-Spell Book, 8-Slot Saves & 3D World",
                 );
                 gpu.ui.render(
                     &gpu.device,
@@ -1490,9 +1550,11 @@ impl Wiz8App {
                 );
             }
             AppScreen::World3d => {
+                self.active_buffs.tick(dt);
                 let mut level_name = String::from("World");
                 if let Some(scene) = &mut gpu.scene {
                     level_name = scene.name.clone();
+                    scene.party_light_spell = self.active_buffs.is_light_active();
                     if scene.is_outdoor {
                         scene.sky_time_hours = (scene.sky_time_hours + dt * 0.04).rem_euclid(24.0);
                     }
@@ -1612,16 +1674,42 @@ impl Wiz8App {
                             );
                         }
                     }
+                    WorldOverlay::SaveManager => {
+                        build_save_manager_modal(
+                            &mut overlay_draws,
+                            &gpu.ui,
+                            &gpu.rpg_ui,
+                            &self.save_slots,
+                            self.selected_save_slot,
+                        );
+                    }
                     WorldOverlay::None => {
-                        if self.show_minimap && self.ui_state.show_hud {
+                        if self.ui_state.show_hud {
                             if let Some(scene) = &gpu.scene {
-                                push_corner_minimap(
+                                let nearest_enemy_dist = scene
+                                    .monsters
+                                    .iter()
+                                    .filter(|m| m.alive && !m.is_npc)
+                                    .map(|m| self.camera.position.distance(m.position))
+                                    .min_by(|a, b| a.total_cmp(b));
+                                push_classic_hud_widgets(
                                     &mut overlay_draws,
                                     &gpu.ui,
                                     &gpu.rpg_ui,
-                                    scene,
-                                    &self.camera,
+                                    self.camera.yaw,
+                                    nearest_enemy_dist,
+                                    scene.time_of_day_label(),
+                                    &self.active_buffs,
                                 );
+                                if self.show_minimap {
+                                    push_corner_minimap(
+                                        &mut overlay_draws,
+                                        &gpu.ui,
+                                        &gpu.rpg_ui,
+                                        scene,
+                                        &self.camera,
+                                    );
+                                }
                             }
                         }
                     }
@@ -2382,6 +2470,67 @@ impl ApplicationHandler for Wiz8App {
                                         return;
                                     }
 
+                                    // 3b. Active 8-Slot Save/Load Manager (`F8`)
+                                    if self.ui_state.overlay == WorldOverlay::SaveManager {
+                                        let total = self.save_slots.len().max(1);
+                                        match code {
+                                            KeyCode::Escape | KeyCode::F8 if fresh => {
+                                                self.ui_state.overlay = WorldOverlay::None;
+                                            }
+                                            KeyCode::ArrowDown => {
+                                                self.selected_save_slot =
+                                                    (self.selected_save_slot + 1) % total;
+                                            }
+                                            KeyCode::ArrowUp => {
+                                                self.selected_save_slot =
+                                                    (self.selected_save_slot + total - 1) % total;
+                                            }
+                                            KeyCode::KeyS if fresh => {
+                                                let slot_num = self.selected_save_slot + 1;
+                                                let path = SaveSnapshot::slot_path(slot_num);
+                                                self.save_to_path(&path, &format!("Slot {slot_num}"));
+                                            }
+                                            KeyCode::KeyL | KeyCode::Enter if fresh => {
+                                                let slot_num = self.selected_save_slot + 1;
+                                                let exists = self
+                                                    .save_slots
+                                                    .get(self.selected_save_slot)
+                                                    .map(|m| m.exists)
+                                                    .unwrap_or(false);
+                                                if exists {
+                                                    let path = SaveSnapshot::slot_path(slot_num);
+                                                    self.load_from_path(&path, &format!("Slot {slot_num}"));
+                                                } else {
+                                                    self.show_toast(format!("Slot {slot_num} is empty!"));
+                                                }
+                                            }
+                                            _ => {}
+                                        }
+                                        return;
+                                    }
+
+                                    // 3c. Active Spellbook (`B`) — Keys 1-9 cast out-of-combat Utility Spells!
+                                    if self.ui_state.overlay == WorldOverlay::Spells {
+                                        let cast_idx = match code {
+                                            KeyCode::Digit1 => Some(0),
+                                            KeyCode::Digit2 => Some(1),
+                                            KeyCode::Digit3 => Some(2),
+                                            KeyCode::Digit4 => Some(3),
+                                            KeyCode::Digit5 => Some(4),
+                                            KeyCode::Digit6 => Some(5),
+                                            KeyCode::Digit7 => Some(6),
+                                            KeyCode::Digit8 => Some(7),
+                                            KeyCode::Digit9 => Some(8),
+                                            _ => None,
+                                        };
+                                        if let Some(si) = cast_idx.filter(|_| fresh) {
+                                            if let Some(&sp) = UtilitySpell::ALL.get(si) {
+                                                self.cast_spell_from_book(sp);
+                                            }
+                                            return;
+                                        }
+                                    }
+
                                     if let Some(slot) = slot_from_digit_key(code) {
                                         if slot < self.party.members.len() {
                                             self.ui_state.selected_slot = slot;
@@ -2444,6 +2593,11 @@ impl ApplicationHandler for Wiz8App {
                                                     "Time of Day: {lbl} (3D Sky Dome & horizon lighting updated)"
                                                 ));
                                             }
+                                        }
+                                        KeyCode::F8 if fresh => {
+                                            self.save_slots = SaveSnapshot::list_slots();
+                                            self.ui_state.toggle_overlay(WorldOverlay::SaveManager);
+                                            self.audio.play_sfx(&self.vfs, SfxKind::UiClick);
                                         }
                                         KeyCode::F9 if fresh => self.quickload(),
                                         KeyCode::Tab if fresh => {
@@ -3006,6 +3160,44 @@ impl ApplicationHandler for Wiz8App {
                                                     let msg = format!("{} shifted to {} zone!", h.name, z.label());
                                                     self.audio.play_sfx(&self.vfs, SfxKind::UiClick);
                                                     self.show_toast(msg);
+                                                }
+                                            }
+                                            handled_ui = true;
+                                        }
+                                    }
+                                    WorldOverlay::Spells => {
+                                        if (28.0..=516.0).contains(&vx)
+                                            && (66.0..=174.0).contains(&vy)
+                                        {
+                                            let col_i = ((vx - 28.0) / 163.0) as usize;
+                                            let row_i = ((vy - 66.0) / 36.0) as usize;
+                                            let idx = row_i * 3 + col_i.min(2);
+                                            if let Some(&sp) = UtilitySpell::ALL.get(idx) {
+                                                self.cast_spell_from_book(sp);
+                                            }
+                                            handled_ui = true;
+                                        }
+                                    }
+                                    WorldOverlay::SaveManager => {
+                                        if (26.0..=518.0).contains(&vx)
+                                            && (92.0..=428.0).contains(&vy)
+                                        {
+                                            let row = ((vy - 92.0) / 42.0) as usize;
+                                            if row < self.save_slots.len() {
+                                                self.selected_save_slot = row;
+                                                let slot_num = row + 1;
+                                                if (396.0..=450.0).contains(&vx) {
+                                                    let path = SaveSnapshot::slot_path(slot_num);
+                                                    self.save_to_path(&path, &format!("Slot {slot_num}"));
+                                                } else if (456.0..=512.0).contains(&vx) {
+                                                    if self.save_slots[row].exists {
+                                                        let path = SaveSnapshot::slot_path(slot_num);
+                                                        self.load_from_path(&path, &format!("Slot {slot_num}"));
+                                                    } else {
+                                                        self.show_toast(format!("Slot {slot_num} is empty!"));
+                                                    }
+                                                } else {
+                                                    self.audio.play_sfx(&self.vfs, SfxKind::UiClick);
                                                 }
                                             }
                                             handled_ui = true;

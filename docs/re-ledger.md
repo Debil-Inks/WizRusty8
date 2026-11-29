@@ -211,6 +211,12 @@ All binary observations below were collected from the shipped GOG Windows instal
   - `AMBIENTS/AMB WIND 01.WAV` (`405,342` bytes — Arnika / Trynton / Mountain outdoor zones)
   - `AMBIENTS/AMB WATER DRIPPING IN CAVE.WAV` (`239,658` bytes — underground caves & dungeons)
 
+## Verified Item Icons & Traveling Spell `.STI` Assets (Milestone 12)
+
+### 27. `Data/ITEMS/*.STI` & `Data/ICONS/TRAVELINGSPELLS/*.STI`
+- Verified **396** individual Sir-Tech item icon `.STI` files under `Data/ITEMS/` in `DATA.SLF` (`DAGGER.STI`, `GREATSWORD.STI`, `ALDERSTAFF.STI`, `GREATBOW.STI`, `CROSSBOW.STI`, `KITESHIELD.STI`, `CUIRASS.STI`, `BOXHELM.STI`, `GLOVES.STI`, `BOOTS.STI`, `CLOAK.STI`, `DIAMONDRING.STI`, `AMULET.STI`, `BLUEPOTION.STI`, `GREENPOTION.STI`, `KEY.STI`, `ARMORYKEY.STI`, etc.).
+- Verified active traveling spell icon `.STI` files under `Data/ICONS/TRAVELINGSPELLS/` (`LIGHT.STI`, `ARMOR_PLATE.STI`, `ENCHANTED_BLADE.STI`, `MAGIC_SCREEN.STI`, `DETECT_SECRET.STI`, `MISSILE_SHIELD.STI`, `CHAMELEON.STI`, `SHADOW_HOUND.STI`, `X_RAY.STI`).
+
 ## Open Unknowns for Future Milestones
 - `.PVL` placed triggers/switches/zone-portal geometry & automatic level transitions.
 - `.OCT` octree spatial partitioning & frustum/portal visibility culling.

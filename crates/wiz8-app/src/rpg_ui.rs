@@ -11,7 +11,7 @@ use wiz8_formats::npc_db::NpcDb;
 use wiz8_formats::spells_db::{SpellRealm, SpellsDb};
 use wiz8_formats::sti::StiImage;
 use wiz8_render::ui2d::{GpuBitmapFont, GpuSprite, Ui2dRenderer, UiDrawCall, VIRTUAL_HEIGHT, VIRTUAL_WIDTH};
-use wiz8_rules::{AttributeKind, Character, Gender, Party, Race};
+use wiz8_rules::{ActiveBuffs, AttributeKind, Character, Gender, Party, Race, UtilitySpell};
 use wiz8_vfs::Wiz8Vfs;
 
 pub const COL_GOLD: [f32; 4] = [0.98, 0.84, 0.42, 1.0];
@@ -41,6 +41,7 @@ pub enum WorldOverlay {
     Skills,
     Lockpick,
     Combat,
+    SaveManager,
     Help,
 }
 
@@ -91,7 +92,7 @@ impl RpgDatabases {
     }
 }
 
-/// GPU assets for fonts, party creation background, and portraits.
+/// GPU assets for fonts, party creation background, portraits, real `.STI` item icons & traveling buff icons.
 pub struct RpgUiAssets {
     pub font_large: GpuBitmapFont,
     pub font_small: GpuBitmapFont,
@@ -100,6 +101,10 @@ pub struct RpgUiAssets {
     pub portraits: Vec<(String, GpuSprite)>,
     /// Fast lookup of candidate portrait indices per `(Race, Gender)`.
     pub portrait_buckets: HashMap<(Race, Gender), Vec<usize>>,
+    /// Real Sir-Tech `Data/ITEMS/*.STI` icons keyed by uppercase stem (e.g. `DAGGER`, `KEY`, `BLUEPOTION`).
+    pub item_icons: HashMap<String, GpuSprite>,
+    /// Real Sir-Tech `Data/ICONS/TRAVELINGSPELLS/*.STI` active buff icons.
+    pub buff_icons: HashMap<&'static str, GpuSprite>,
 }
 
 impl RpgUiAssets {
@@ -179,13 +184,102 @@ impl RpgUiAssets {
             }
         }
 
+        // Load curated real Sir-Tech `Data/ITEMS/*.STI` icons (takes <8ms!)
+        let mut item_icons = HashMap::new();
+        let icon_stems = [
+            "DAGGER", "GREATSWORD", "ALDERSTAFF", "GREATBOW", "CROSSBOW",
+            "KITESHIELD", "CUIRASS", "BOXHELM", "GLOVES", "BOOTS",
+            "CLOAK", "DIAMONDRING", "AMULET", "BLUEPOTION", "GREENPOTION",
+            "KEY", "ARMORYKEY", "JAILKEY", "ARROW", "BAGPIPES", "CANEZOUROBE",
+        ];
+        for stem in icon_stems {
+            let path = format!("Data/ITEMS/{stem}.STI");
+            if let Ok(bytes) = vfs.read(&path) {
+                if let Ok(sti) = StiImage::parse(&bytes) {
+                    if let Some(frame) = sti.frames.first() {
+                        item_icons.insert(
+                            stem.to_string(),
+                            ui.upload_frame(device, queue, &path, frame),
+                        );
+                    }
+                }
+            }
+        }
+
+        // Load real Sir-Tech `Data/ICONS/TRAVELINGSPELLS/*.STI` active buff icons
+        let mut buff_icons = HashMap::new();
+        let buff_defs = [
+            ("LIGHT", "Data/ICONS/TRAVELINGSPELLS/LIGHT.STI"),
+            ("ARMOR_PLATE", "Data/ICONS/TRAVELINGSPELLS/ARMOR_PLATE.STI"),
+            ("ENCHANTED_BLADE", "Data/ICONS/TRAVELINGSPELLS/ENCHANTED_BLADE.STI"),
+            ("MAGIC_SCREEN", "Data/ICONS/TRAVELINGSPELLS/MAGIC_SCREEN.STI"),
+            ("DETECT_SECRET", "Data/ICONS/TRAVELINGSPELLS/DETECT_SECRET.STI"),
+        ];
+        for (tag, path) in buff_defs {
+            if let Ok(bytes) = vfs.read(path) {
+                if let Ok(sti) = StiImage::parse(&bytes) {
+                    if let Some(frame) = sti.frames.first() {
+                        buff_icons.insert(tag, ui.upload_frame(device, queue, path, frame));
+                    }
+                }
+            }
+        }
+
         Self {
             font_large,
             font_small,
             party_gen_bg,
             portraits,
             portrait_buckets,
+            item_icons,
+            buff_icons,
         }
+    }
+
+    /// Resolves a real Sir-Tech `Data/ITEMS/*.STI` icon sprite for any `ITEMS.DBS` item!
+    pub fn item_icon_for(&self, name: &str, category: u8) -> Option<&GpuSprite> {
+        let u = name.to_ascii_uppercase();
+        let stem = if category == 23 || u.contains("KEY") {
+            if u.contains("WHEEL") || u.contains("ARMORY") { "ARMORYKEY" } else { "KEY" }
+        } else if category == 16 || u.contains("POTION") {
+            if u.contains("HEAL") { "BLUEPOTION" } else { "GREENPOTION" }
+        } else if u.contains("DAGGER") || u.contains("KNIFE") || u.contains("STILETTO") {
+            "DAGGER"
+        } else if u.contains("STAFF") || u.contains("SPEAR") || u.contains("HALBERD") {
+            "ALDERSTAFF"
+        } else if u.contains("CROSSBOW") {
+            "CROSSBOW"
+        } else if u.contains("BOW") || u.contains("SLING") {
+            "GREATBOW"
+        } else if u.contains("ARROW") || u.contains("BOLT") {
+            "ARROW"
+        } else if u.contains("ROBE") {
+            "CANEZOUROBE"
+        } else if u.contains("AMULET") {
+            "AMULET"
+        } else if u.contains("RING") {
+            "DIAMONDRING"
+        } else if u.contains("CLOAK") || u.contains("CAPE") || u.contains("SHROUD") {
+            "CLOAK"
+        } else {
+            match category {
+                0 => "GREATSWORD",
+                1 => "ALDERSTAFF",
+                2 => "DAGGER",
+                3 => "GREATBOW",
+                4 => "ARROW",
+                5 => "KITESHIELD",
+                6 | 7 => "CUIRASS",
+                8 => "BOXHELM",
+                9 => "GLOVES",
+                10 => "BOOTS",
+                11 => "DIAMONDRING",
+                12 => "CLOAK",
+                13 => "BAGPIPES",
+                _ => "GREATSWORD",
+            }
+        };
+        self.item_icons.get(stem).or_else(|| self.item_icons.values().next())
     }
 
     pub fn portrait_for(&self, hero: &Character) -> Option<&GpuSprite> {
@@ -646,7 +740,8 @@ pub fn build_world_overlay_draws<'a>(
         | WorldOverlay::Quests
         | WorldOverlay::Skills
         | WorldOverlay::Lockpick
-        | WorldOverlay::Combat => {}
+        | WorldOverlay::Combat
+        | WorldOverlay::SaveManager => {}
         WorldOverlay::Party => {
             build_party_modal(&mut draws, ui, assets, party, state);
         }
@@ -831,6 +926,57 @@ fn build_items_modal<'a>(
     }
 }
 
+/// Renders the classic Wizardry 8 **Compass Rose**, **Enemy Proximity Eye** (Green/Yellow/Red),
+/// **Time-of-Day Badge**, and active **Traveling Spell Buff `.STI` Icons** on the 3D HUD!
+pub fn push_classic_hud_widgets<'a>(
+    draws: &mut Vec<UiDrawCall<'a>>,
+    ui: &'a Ui2dRenderer,
+    assets: &'a RpgUiAssets,
+    camera_yaw: f32,
+    nearest_enemy_dist: Option<f32>,
+    time_label: &str,
+    buffs: &ActiveBuffs,
+) {
+    // 1. Compass Rose + Time-of-Day pill (`x = 408..524, y = 32..52`)
+    let deg = camera_yaw.to_degrees().rem_euclid(360.0);
+    // FlyCamera forward_xz = (cos(yaw), sin(yaw)) where -Z is North (yaw = -90 deg = 270 deg)
+    let dirs = ["E", "SE", "S", "SW", "W", "NW", "N", "NE"];
+    let dir_idx = (((deg + 22.5) / 45.0).floor() as usize) % 8;
+    let compass = format!("[{}] {}", dirs[dir_idx], time_label);
+    ui.push_panel(draws, 412.0, 32.0, 112.0, 20.0, [0.04, 0.04, 0.06, 0.80], COL_BORDER);
+    Ui2dRenderer::push_text_shadow(draws, &assets.font_small, 419.0, 37.0, 1.0, COL_GOLD, &compass);
+
+    // 2. Classic Wizardry 8 Enemy Proximity Eye (`x = 342..406, y = 32..52`)
+    let (eye_col, eye_txt) = match nearest_enemy_dist {
+        Some(d) if d < 1700.0 => (COL_RED, "EYE:RED"),
+        Some(d) if d < 4200.0 => ([0.98, 0.82, 0.24, 1.0], "EYE:YEL"),
+        _ => (COL_GREEN, "EYE:GRN"),
+    };
+    ui.push_panel(draws, 336.0, 32.0, 72.0, 20.0, [0.04, 0.04, 0.06, 0.82], eye_col);
+    draws.push(ui.rect(341.0, 38.0, 8.0, 8.0, eye_col));
+    Ui2dRenderer::push_text_shadow(draws, &assets.font_small, 352.0, 37.0, 1.0, eye_col, eye_txt);
+
+    // 3. Active Traveling Spell Buff `.STI` Icons (`x = 10.., y = 32`)
+    let active_list: [(&str, f32); 5] = [
+        ("LIGHT", buffs.light_secs),
+        ("ARMOR_PLATE", buffs.armorplate_secs),
+        ("ENCHANTED_BLADE", buffs.enchanted_blade_secs),
+        ("MAGIC_SCREEN", buffs.magic_screen_secs),
+        ("DETECT_SECRET", buffs.detect_secrets_secs),
+    ];
+    let mut bx = 10.0f32;
+    for (tag, secs) in active_list {
+        if secs <= 0.0 {
+            continue;
+        }
+        ui.push_panel(draws, bx, 32.0, 24.0, 24.0, COL_PANEL_DARK, COL_CYAN);
+        if let Some(sp) = assets.buff_icons.get(tag) {
+            draws.push(UiDrawCall::sprite(sp, bx + 2.0, 34.0, 20.0, 20.0));
+        }
+        bx += 28.0;
+    }
+}
+
 fn build_spells_modal<'a>(
     draws: &mut Vec<UiDrawCall<'a>>,
     ui: &'a Ui2dRenderer,
@@ -839,27 +985,44 @@ fn build_spells_modal<'a>(
     state: &RpgUiState,
 ) {
     ui.push_panel(draws, 16.0, 36.0, 512.0, 428.0, COL_PANEL_DARK, COL_GOLD);
-    let total = dbs.spells.spells.len();
-    let end = (state.list_scroll + BROWSER_PAGE_ROWS).min(total);
-    let hdr = format!(
-        "SPELLTABLES.DBS ({} spells) - Showing {}-{}  [Up/Dn/PgUp/PgDn, B close]",
-        total,
-        state.list_scroll + 1,
-        end
-    );
-    Ui2dRenderer::push_text_shadow(draws, &assets.font_small, 26.0, 46.0, 1.0, COL_GOLD, &hdr);
     Ui2dRenderer::push_text_shadow(
         draws,
         &assets.font_small,
         26.0,
-        66.0,
+        45.0,
         1.0,
-        COL_CYAN,
-        "ID   SPELL NAME               REALM    LVL   SP   TARGET",
+        COL_GOLD,
+        "SPELLBOOK & UTILITY CASTING  [Click or Press 1-9 to Cast | Wheel Scroll 150 Spells | B Close]",
     );
 
+    // Top half: Out-of-Combat Castable Utility Spells (3x3 clickable grid, y = 64..178)
+    ui.push_panel(draws, 24.0, 62.0, 496.0, 118.0, COL_PANEL_BG, COL_BORDER);
+    for (i, &sp) in UtilitySpell::ALL.iter().enumerate() {
+        let col_i = i % 3;
+        let row_i = i / 3;
+        let x = 28.0 + (col_i as f32) * 163.0;
+        let y = 66.0 + (row_i as f32) * 36.0;
+        ui.push_panel(draws, x, y, 159.0, 33.0, [0.08, 0.09, 0.14, 0.90], COL_CYAN);
+        let top = format!("[{}] {} ({}SP)", i + 1, sp.name(), sp.sp_cost());
+        Ui2dRenderer::push_text_shadow(draws, &assets.font_small, x + 4.0, y + 4.0, 1.0, COL_GOLD, &top);
+        let desc: String = sp.description().chars().take(24).collect();
+        Ui2dRenderer::push_text_shadow(draws, &assets.font_small, x + 4.0, y + 18.0, 1.0, COL_CREAM, &desc);
+    }
+
+    // Bottom half: All 150 SPELLTABLES.DBS records (`y = 186..456`, 12 visible rows)
+    let total = dbs.spells.spells.len();
+    let page = 12usize;
+    let end = (state.list_scroll + page).min(total);
+    let hdr = format!(
+        "SPELLTABLES.DBS ({} spells) - Showing {}-{}  [Up/Dn/Wheel]",
+        total,
+        state.list_scroll + 1,
+        end
+    );
+    Ui2dRenderer::push_text_shadow(draws, &assets.font_small, 26.0, 186.0, 1.0, COL_CYAN, &hdr);
+
     for (row_idx, sp) in dbs.spells.spells[state.list_scroll..end].iter().enumerate() {
-        let y = 86.0 + (row_idx as f32) * 20.0;
+        let y = 204.0 + (row_idx as f32) * 20.5;
         if row_idx % 2 == 1 {
             draws.push(ui.rect(22.0, y - 2.0, 500.0, 18.0, [1.0, 1.0, 1.0, 0.03]));
         }

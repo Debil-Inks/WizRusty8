@@ -740,6 +740,28 @@ mod tests {
     }
 
     #[test]
+    fn utility_spells_and_traveling_buffs_work() {
+        use crate::spells_cast::{cast_utility_spell, ActiveBuffs, UtilitySpell};
+        let mut party = Party::default_starter();
+        let mut buffs = ActiveBuffs::default();
+        party.members[0].hp = 10;
+        let heal = cast_utility_spell(&mut party, &mut buffs, 4, UtilitySpell::HealWounds);
+        assert!(heal.ok);
+        assert!(party.members[0].hp > 10);
+        let armor = cast_utility_spell(&mut party, &mut buffs, 5, UtilitySpell::Armorplate);
+        assert!(armor.ok);
+        assert_eq!(buffs.party_ac_bonus(), 4);
+        let light = cast_utility_spell(&mut party, &mut buffs, 5, UtilitySpell::Light);
+        assert!(light.ok);
+        assert!(buffs.is_light_active());
+        let knock = cast_utility_spell(&mut party, &mut buffs, 5, UtilitySpell::KnockKnock);
+        assert!(knock.ok && knock.trigger_knock_knock);
+        buffs.tick(301.0);
+        assert_eq!(buffs.party_ac_bonus(), 0);
+        assert!(!buffs.is_light_active());
+    }
+
+    #[test]
     fn save_snapshot_roundtrips_cleanly() {
         let mut party = Party::default_starter();
         party.gold = 777;

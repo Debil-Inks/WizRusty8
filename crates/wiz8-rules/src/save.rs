@@ -12,10 +12,24 @@ use crate::races::{Gender, Race};
 use crate::skills::Skills;
 use std::collections::HashSet;
 use std::fs;
-use std::path::Path;
+use std::path::{Path, PathBuf};
 
 pub const SAVE_MAGIC: &[u8; 4] = b"W8RS";
 pub const SAVE_VERSION: u32 = 4;
+pub const NUM_SAVE_SLOTS: usize = 8;
+
+/// Lightweight summary of a save slot for the Multi-Slot Save/Load Manager (`F8`).
+#[derive(Debug, Clone)]
+pub struct SaveSlotMeta {
+    pub slot: usize,
+    pub path: PathBuf,
+    pub exists: bool,
+    pub level_label: String,
+    pub avg_level: u16,
+    pub gold: u32,
+    pub leader_name: String,
+    pub facts_count: usize,
+}
 
 #[derive(Debug, Clone)]
 pub struct SaveSnapshot {
@@ -264,6 +278,57 @@ impl SaveSnapshot {
     pub fn read_from_file(path: &Path) -> Result<Self, String> {
         let bytes = fs::read(path).map_err(|e| e.to_string())?;
         Self::from_bytes(&bytes)
+    }
+
+    pub fn slot_path(slot: usize) -> PathBuf {
+        PathBuf::from(format!("saves/slot{}.w8s", slot.clamp(1, NUM_SAVE_SLOTS)))
+    }
+
+    /// Scans `saves/slot1.w8s .. saves/slot8.w8s` and returns metadata for all 8 slots.
+    pub fn list_slots() -> Vec<SaveSlotMeta> {
+        let mut out = Vec::with_capacity(NUM_SAVE_SLOTS);
+        for slot in 1..=NUM_SAVE_SLOTS {
+            let path = Self::slot_path(slot);
+            if let Ok(snap) = Self::read_from_file(&path) {
+                let level_label = snap
+                    .level_key
+                    .rsplit('/')
+                    .next()
+                    .unwrap_or(&snap.level_key)
+                    .trim_end_matches(".PVL")
+                    .to_string();
+                let total_lvl: u32 = snap.party.members.iter().map(|m| m.level as u32).sum();
+                let avg_level = (total_lvl / snap.party.members.len().max(1) as u32).max(1) as u16;
+                let leader_name = snap
+                    .party
+                    .members
+                    .first()
+                    .map(|m| m.name.clone())
+                    .unwrap_or_else(|| "Party".to_string());
+                out.push(SaveSlotMeta {
+                    slot,
+                    path,
+                    exists: true,
+                    level_label,
+                    avg_level,
+                    gold: snap.party.gold,
+                    leader_name,
+                    facts_count: snap.active_facts.len(),
+                });
+            } else {
+                out.push(SaveSlotMeta {
+                    slot,
+                    path,
+                    exists: false,
+                    level_label: String::new(),
+                    avg_level: 0,
+                    gold: 0,
+                    leader_name: String::new(),
+                    facts_count: 0,
+                });
+            }
+        }
+        out
     }
 }
 
