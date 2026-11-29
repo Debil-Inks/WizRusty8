@@ -25,6 +25,9 @@ struct ColTri {
 pub struct LevelCollider {
     tris: Vec<ColTri>,
     grid: HashMap<(i32, i32), Vec<u32>>,
+    /// Large solid terrain triangles (e.g. wide seabed/swamp/beach floors spanning >64 grid cells)
+    /// stored separately so they are never dropped from ground/wall collision.
+    large_tris: Vec<u32>,
 }
 
 impl LevelCollider {
@@ -32,6 +35,7 @@ impl LevelCollider {
         let est = level.total_triangles();
         let mut tris = Vec::with_capacity(est);
         let mut grid: HashMap<(i32, i32), Vec<u32>> = HashMap::new();
+        let mut large_tris: Vec<u32> = Vec::new();
 
         for mesh in &level.meshes {
             // `flags_low == 1` marks decorative/pass-through meshes (hanging moss `Droopy_a.tga`,
@@ -88,8 +92,14 @@ impl LevelCollider {
                 let cx1 = (max_x / CELL_SIZE).floor() as i32;
                 let cz0 = (min_z / CELL_SIZE).floor() as i32;
                 let cz1 = (max_z / CELL_SIZE).floor() as i32;
-                // Guard against giant skybox/enclosure triangles flooding thousands of cells
+                let span_x = max_x - min_x;
+                let span_z = max_z - min_z;
+                // Guard against giant skybox/enclosure triangles, but keep real wide terrain/seabed floors!
+                if span_x > 160_000.0 || span_z > 160_000.0 {
+                    continue;
+                }
                 if (cx1 - cx0) * (cz1 - cz0) > 64 {
+                    large_tris.push(tri_id);
                     continue;
                 }
                 for cx in cx0..=cx1 {
@@ -100,7 +110,11 @@ impl LevelCollider {
             }
         }
 
-        Self { tris, grid }
+        Self {
+            tris,
+            grid,
+            large_tris,
+        }
     }
 
     /// Finds the highest walkable floor triangle surface directly beneath `(x, max_y, z)`.
@@ -108,10 +122,22 @@ impl LevelCollider {
     pub fn ground_height_at(&self, x: f32, z: f32, max_y: f32) -> Option<f32> {
         let cx = (x / CELL_SIZE).floor() as i32;
         let cz = (z / CELL_SIZE).floor() as i32;
-        let cell = self.grid.get(&(cx, cz))?;
 
         let mut best_y = f32::NEG_INFINITY;
-        for &tid in cell {
+        if let Some(cell) = self.grid.get(&(cx, cz)) {
+            for &tid in cell {
+                let tri = &self.tris[tid as usize];
+                if tri.normal.y.abs() < 0.55 || tri.min_y > max_y {
+                    continue;
+                }
+                if let Some(hit_y) = vertical_ray_hit_tri(x, z, tri) {
+                    if hit_y <= max_y && hit_y > best_y {
+                        best_y = hit_y;
+                    }
+                }
+            }
+        }
+        for &tid in &self.large_tris {
             let tri = &self.tris[tid as usize];
             if tri.normal.y.abs() < 0.55 || tri.min_y > max_y {
                 continue;
@@ -142,32 +168,36 @@ impl LevelCollider {
         // 2 iterations handles corners cleanly
         for _ in 0..2 {
             let center = Vec3::new(pos.x, (body_min_y + body_max_y) * 0.5, pos.z);
+            let mut push_tri = |tid: u32| {
+                let tri = &self.tris[tid as usize];
+                if tri.normal.y.abs() >= 0.55
+                    || tri.max_y < body_min_y
+                    || tri.min_y > body_max_y
+                {
+                    return;
+                }
+                let closest = closest_point_on_triangle(center, tri.v0, tri.v1, tri.v2);
+                let dx = pos.x - closest.x;
+                let dz = pos.z - closest.z;
+                let dist_sq = dx * dx + dz * dz;
+                if dist_sq < r_sq && dist_sq > 1e-6 {
+                    let dist = dist_sq.sqrt();
+                    let push = radius - dist;
+                    pos.x += (dx / dist) * push;
+                    pos.z += (dz / dist) * push;
+                }
+            };
             for cx in cx0..=cx1 {
                 for cz in cz0..=cz1 {
-                    let Some(cell) = self.grid.get(&(cx, cz)) else {
-                        continue;
-                    };
-                    for &tid in cell {
-                        let tri = &self.tris[tid as usize];
-                        // Skip walkable floors & ceilings above head
-                        if tri.normal.y.abs() >= 0.55
-                            || tri.max_y < body_min_y
-                            || tri.min_y > body_max_y
-                        {
-                            continue;
-                        }
-                        let closest = closest_point_on_triangle(center, tri.v0, tri.v1, tri.v2);
-                        let dx = pos.x - closest.x;
-                        let dz = pos.z - closest.z;
-                        let dist_sq = dx * dx + dz * dz;
-                        if dist_sq < r_sq && dist_sq > 1e-6 {
-                            let dist = dist_sq.sqrt();
-                            let push = radius - dist;
-                            pos.x += (dx / dist) * push;
-                            pos.z += (dz / dist) * push;
+                    if let Some(cell) = self.grid.get(&(cx, cz)) {
+                        for &tid in cell {
+                            push_tri(tid);
                         }
                     }
                 }
+            }
+            for &tid in &self.large_tris {
+                push_tri(tid);
             }
         }
 
@@ -251,6 +281,11 @@ fn closest_point_on_triangle(p: Vec3, a: Vec3, b: Vec3, c: Vec3) -> Vec3 {
 fn is_pass_through_material(mat_name: &str, tex_name: &str) -> bool {
     let m = mat_name.to_ascii_lowercase();
     let t = tex_name.to_ascii_lowercase();
+    // Solid terrain floors *under* water bodies (e.g. `underwater/CausticD.ifl`, `s_swampfloor.tga`)
+    // MUST remain solid colliders! Only skip decorative alpha-cutout foliage & water surface planes.
+    if m.contains("underwater") || t.contains("caustic") || t.contains("swampfloor") {
+        return false;
+    }
     t.ends_with("_a.tga")
         || t.contains("droopy")
         || t.contains("webs")
@@ -261,5 +296,65 @@ fn is_pass_through_material(mat_name: &str, tex_name: &str) -> bool {
         || m.contains("web")
         || m.contains("vine")
         || m.contains("weed")
-        || m.contains("water")
+        || m == "water"
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::path::Path;
+    use wiz8_formats::pvl::PvlLevel;
+    use wiz8_vfs::Wiz8Vfs;
+
+    #[test]
+    fn underwater_terrain_and_large_floors_have_collision() {
+        let root = Path::new(r"E:\GOG Games\Wizardry 8");
+        if !root.is_dir() {
+            return;
+        }
+        let vfs = Wiz8Vfs::open(root).unwrap();
+
+        // 1. MONASTERY1.PVL: `underwater/CausticD.ifl` solid floor polygons (flags_low == 0) must collide!
+        let mon = PvlLevel::parse(&vfs.read("Levels/MONASTERY/MONASTERY1.PVL").unwrap()).unwrap();
+        let mon_col = LevelCollider::build(&mon);
+        let mut checked_underwater = 0usize;
+        for mesh in &mon.meshes {
+            if mesh.flags_low != 0 {
+                continue;
+            }
+            for (pi, v_idx) in mesh.poly_vert_indices.iter().enumerate() {
+                let rt = mesh.poly_tex_indices.get(pi).copied().unwrap_or(mesh.single_tex_idx);
+                if rt >= 0 {
+                    if let Some(mat) = mon.materials.get(rt as usize) {
+                        if mat.name.eq_ignore_ascii_case("underwater")
+                            && v_idx.iter().all(|&i| i >= 0 && (i as usize) < mesh.positions.len())
+                        {
+                            let v0 = Vec3::from_array(mesh.positions[v_idx[0] as usize]);
+                            let v1 = Vec3::from_array(mesh.positions[v_idx[1] as usize]);
+                            let v2 = Vec3::from_array(mesh.positions[v_idx[2] as usize]);
+                            let n = (v1 - v0).cross(v2 - v0).normalize_or_zero();
+                            if n.y.abs() >= 0.55 {
+                                let c = (v0 + v1 + v2) / 3.0;
+                                let gh = mon_col.ground_height_at(c.x, c.z, c.y + 300.0);
+                                assert!(
+                                    gh.is_some(),
+                                    "Missing collision on underwater terrain floor at {c:?}"
+                                );
+                                checked_underwater += 1;
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        assert!(checked_underwater > 0, "Expected underwater terrain floors in MONASTERY1.PVL");
+
+        // 2. SWAMP.PVL: wide terrain triangles (>64 grid cells) must be retained in `large_tris`!
+        let swamp = PvlLevel::parse(&vfs.read("Levels/SWAMP/SWAMP.PVL").unwrap()).unwrap();
+        let swamp_col = LevelCollider::build(&swamp);
+        assert!(
+            !swamp_col.large_tris.is_empty(),
+            "Expected wide SWAMP terrain triangles in large_tris"
+        );
+    }
 }
