@@ -200,6 +200,38 @@ impl QuestJournal {
                 fact_id: 34,
                 fact_name: "FACT_ASTRAL_POSSESS",
             },
+            QuestEntry {
+                id: "q_boss_gregor",
+                title: "Boss Trophy: Gregor",
+                zone: "Lower Monastery",
+                objective: "Defeat Gregor, Monastery Horror (drops Burning Spear).",
+                fact_id: 9101,
+                fact_name: "WIZ8_BOSS_GREGOR_SLAIN",
+            },
+            QuestEntry {
+                id: "q_boss_savant",
+                title: "Boss Trophy: Savant Commander",
+                zone: "Arnika",
+                objective: "Defeat the Savant Trooper Commander (drops Enchanted Longsword).",
+                fact_id: 9102,
+                fact_name: "WIZ8_BOSS_SAVANT_SLAIN",
+            },
+            QuestEntry {
+                id: "q_boss_steelhide",
+                title: "Boss Trophy: Steelhide",
+                zone: "Swamp",
+                objective: "Slay Steelhide, Swamp Leviathan (drops Dread Spear).",
+                fact_id: 9103,
+                fact_name: "WIZ8_BOSS_STEELHIDE_SLAIN",
+            },
+            QuestEntry {
+                id: "q_boss_nebdar",
+                title: "Final Boss: Nebdar of the Circle",
+                zone: "Ascension Peak",
+                objective: "Conquer Nebdar at Ascension Peak to ascend the Cosmic Circle!",
+                fact_id: 9105,
+                fact_name: "WIZ8_BOSS_NEBDAR_SLAIN",
+            },
         ];
 
         defs.into_iter()

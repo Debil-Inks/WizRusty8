@@ -297,6 +297,10 @@ pub struct CombatState {
     pub outcome: CombatOutcome,
     /// Post-battle loot pool dropped by defeated enemies (claimed in Victory spoils panel).
     pub loot_pool: Vec<InventoryItem>,
+    /// Set when fighting a named Wizardry 8 Boss (`Gregor`, `Steelhide`, `Nebdar`, etc.).
+    pub boss_title: Option<String>,
+    pub boss_fact: Option<(u32, &'static str)>,
+    pub is_final_boss: bool,
     pub rng: CombatRng,
 }
 
@@ -348,6 +352,9 @@ impl CombatState {
             log,
             outcome: CombatOutcome::Ongoing,
             loot_pool,
+            boss_title: None,
+            boss_fact: None,
+            is_final_boss: false,
             rng: CombatRng::new(seed),
         }
     }

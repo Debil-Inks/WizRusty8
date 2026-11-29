@@ -43,6 +43,7 @@ pub enum WorldOverlay {
     Combat,
     SaveManager,
     Alchemy,
+    CampaignVictory,
     Help,
 }
 
@@ -743,7 +744,8 @@ pub fn build_world_overlay_draws<'a>(
         | WorldOverlay::Lockpick
         | WorldOverlay::Combat
         | WorldOverlay::SaveManager
-        | WorldOverlay::Alchemy => {}
+        | WorldOverlay::Alchemy
+        | WorldOverlay::CampaignVictory => {}
         WorldOverlay::Party => {
             build_party_modal(&mut draws, ui, assets, party, state);
         }

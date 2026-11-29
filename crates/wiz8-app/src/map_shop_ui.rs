@@ -180,8 +180,13 @@ pub fn push_corner_minimap<'a>(
         if !clip_ok(mx, my) {
             continue;
         }
-        let col = if mon.is_npc { COL_GREEN } else { COL_RED };
-        draws.push(ui.rect(mx - 2.0, my - 2.0, 4.0, 4.0, col));
+        if mon.is_boss {
+            draws.push(ui.rect(mx - 3.5, my - 3.5, 7.0, 7.0, COL_GOLD));
+            draws.push(ui.rect(mx - 2.0, my - 2.0, 4.0, 4.0, COL_RED));
+        } else {
+            let col = if mon.is_npc { COL_GREEN } else { COL_RED };
+            draws.push(ui.rect(mx - 2.0, my - 2.0, 4.0, 4.0, col));
+        }
     }
 
     // 4. Player position + heading arrow

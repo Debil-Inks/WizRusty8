@@ -4,8 +4,8 @@ mod rpg_ui;
 
 use clap::Parser;
 use gameplay_ui::{
-    build_alchemy_modal, build_combat_modal, build_dialogue_modal, build_formation_modal,
-    build_inventory_modal, build_lockpick_modal, build_quest_journal_modal,
+    build_alchemy_modal, build_campaign_victory_modal, build_combat_modal, build_dialogue_modal,
+    build_formation_modal, build_inventory_modal, build_lockpick_modal, build_quest_journal_modal,
     build_save_manager_modal, build_skills_levelup_modal, push_world_prompts, DialogueSession,
 };
 use glam::Vec3;
@@ -45,10 +45,11 @@ use wiz8_render::collision::{EYE_HEIGHT, GRAVITY, JUMP_VELOCITY, MAX_STEP_UP, PL
 use wiz8_render::ui2d::{GpuSprite, Ui2dRenderer, UiDrawCall, VIRTUAL_HEIGHT, VIRTUAL_WIDTH};
 use wiz8_render::world3d::{FlyCamera, GpuLevelScene, InteractableKind, World3dRenderer};
 use wiz8_rules::{
-    cast_utility_spell, find_nsf_quest_reward, find_rpc_for_nsf, mix_alchemy_recipe, ActiveBuffs,
-    AlchemyRecipe, AttributeKind, CombatEnemy, CombatOutcome, CombatSpell, CombatState,
-    EnemyAbility, EnemyRange, FormationZone, InventoryItem, LockpickOutcome, LockpickState, Party,
-    PlannedAction, QuestJournal, SaveSlotMeta, SaveSnapshot, SkillKind, UtilitySpell,
+    cast_utility_spell, find_boss_by_label, find_nsf_quest_reward, find_rpc_for_nsf,
+    mix_alchemy_recipe, ActiveBuffs, AlchemyRecipe, AttributeKind, CombatEnemy, CombatOutcome,
+    CombatSpell, CombatState, EnemyAbility, EnemyRange, FormationZone, InventoryItem,
+    LockpickOutcome, LockpickState, Party, PlannedAction, QuestJournal, SaveSlotMeta,
+    SaveSnapshot, SkillKind, UtilitySpell,
 };
 use wiz8_vfs::Wiz8Vfs;
 
@@ -998,6 +999,46 @@ impl Wiz8App {
         // Frame the live 3D enemy right in the open center viewport!
         self.combat_camera_target = actor_pos.map(|p| p + Vec3::new(0.0, 440.0, 0.0));
 
+        // Check if this is one of Wizardry 8's 5 Iconic Named Boss Guardians!
+        if let Some(boss) = find_boss_by_label(label) {
+            let boss_enemy = CombatEnemy {
+                name: boss.name.to_string(),
+                scene_actor_idx: actor_idx,
+                level: boss.level,
+                hp: boss.hp,
+                max_hp: boss.hp,
+                armor_class: boss.ac,
+                min_dmg: boss.min_dmg,
+                max_dmg: boss.max_dmg,
+                attack_rating: boss.attack_rating,
+                swings: boss.swings,
+                speed: boss.speed,
+                xp_reward: boss.xp_reward,
+                gold_reward: boss.gold_reward,
+                range: start_range,
+                ability: boss.ability,
+                status: None,
+            };
+            let mut loot_pool: Vec<InventoryItem> = boss
+                .legendary_item_ids
+                .iter()
+                .filter_map(|&id| self.item_from_db_id(id))
+                .collect();
+            if loot_pool.is_empty() {
+                loot_pool.push(self.pick_real_loot_item());
+            }
+            let seed = self.rng_counter ^ (self.start_time.elapsed().as_nanos() as u64);
+            let mut state = CombatState::start(&self.party, vec![boss_enemy], loot_pool, seed);
+            state.boss_title = Some(boss.title.to_string());
+            state.boss_fact = Some((boss.fact_id, boss.fact_name));
+            state.is_final_boss = boss.is_final_boss;
+            state.push_log(format!("BOSS ENCOUNTER: {}!", boss.title));
+            self.combat = Some(state);
+            self.ui_state.overlay = WorldOverlay::Combat;
+            self.audio.play_sfx(&self.vfs, SfxKind::SwordSwing);
+            return;
+        }
+
         // Look up authentic MONSTERS.DBS stats by model stem!
         let db_rec = self.dbs.monsters.find_by_model_stem(mon_key).cloned();
         let (base_name, level, hp, ac, dmin, dmax, atk_rating, swings, speed, xp, gold, ability) =
@@ -1174,6 +1215,19 @@ impl Wiz8App {
                             }
                             self.defeated_actors.insert(format!("{level_key}:{actor_idx}"));
                         }
+                    }
+                    if let Some((bf_id, bf_name)) = combat.boss_fact {
+                        self.journal.set_fact(bf_id, bf_name);
+                        self.audio.play_sfx(&self.vfs, SfxKind::LevelUp);
+                    }
+                    let all_bosses_slain = [9101u32, 9102, 9103, 9104, 9105]
+                        .iter()
+                        .all(|&fid| self.journal.has_fact(fid));
+                    if combat.is_final_boss || all_bosses_slain {
+                        self.journal.set_fact(34, "FACT_ASTRAL_POSSESS");
+                        self.ui_state.overlay = WorldOverlay::CampaignVictory;
+                        self.show_toast("ASCENSION COMPLETE! You have conquered the Cosmic Circle!");
+                        return;
                     }
                     if taken > 0 {
                         self.audio.play_sfx(&self.vfs, SfxKind::ChestOpen);
@@ -1543,11 +1597,11 @@ impl Wiz8App {
                 Ui2dRenderer::push_text_shadow(
                     &mut draws,
                     &gpu.rpg_ui.font_small,
-                    28.0,
+                    24.0,
                     456.0,
                     1.0,
                     rpg_ui::COL_GOLD,
-                    "WizRusty8 M14 | Alchemy, Bard Songs, Gadgets, Scrolls, Multi-Clip 3D & STI HUD",
+                    "WizRusty8 M15 | Boss Guardians, Legendary Drops, Alchemy, Multi-Clip 3D & HUD",
                 );
                 gpu.ui.render(
                     &gpu.device,
@@ -1711,6 +1765,15 @@ impl Wiz8App {
                             &gpu.rpg_ui,
                             &self.party,
                             self.selected_alchemy_idx,
+                        );
+                    }
+                    WorldOverlay::CampaignVictory => {
+                        build_campaign_victory_modal(
+                            &mut overlay_draws,
+                            &gpu.ui,
+                            &gpu.rpg_ui,
+                            &self.party,
+                            &self.journal,
                         );
                     }
                     WorldOverlay::None => {
@@ -2616,6 +2679,14 @@ impl ApplicationHandler for Wiz8App {
                                                 }
                                             }
                                             _ => {}
+                                        }
+                                        return;
+                                    }
+
+                                    // 3e. Cosmic Circle Campaign Victory modal
+                                    if self.ui_state.overlay == WorldOverlay::CampaignVictory {
+                                        if matches!(code, KeyCode::Enter | KeyCode::Space | KeyCode::Escape) && fresh {
+                                            self.ui_state.overlay = WorldOverlay::None;
                                         }
                                         return;
                                     }

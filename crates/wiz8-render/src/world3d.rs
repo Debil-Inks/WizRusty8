@@ -295,6 +295,7 @@ pub struct AnimatedMonster {
     pub label: String,
     pub mon_key: String,
     pub is_npc: bool,
+    pub is_boss: bool,
     pub alive: bool,
     pub position: Vec3,
     pub home_pos: Vec3,
@@ -1103,16 +1104,19 @@ impl World3dRenderer {
 
         let u_mon = mon_vfs_key.to_ascii_uppercase();
         let u_lbl = label.to_ascii_uppercase();
-        let is_npc = u_mon.contains("HIGARDI")
-            || u_mon.contains("TRYNNIE_NPC")
-            || u_mon.contains("UMPANI")
-            || u_lbl.contains("NP_")
-            || u_lbl.contains("GUARD");
+        let is_boss = u_lbl.starts_with("BOSS:");
+        let is_npc = !is_boss
+            && (u_mon.contains("HIGARDI")
+                || u_mon.contains("TRYNNIE_NPC")
+                || u_mon.contains("UMPANI")
+                || u_lbl.contains("NP_")
+                || u_lbl.contains("GUARD"));
 
         let mut actor = AnimatedMonster {
             label,
             mon_key: mon_vfs_key.to_string(),
             is_npc,
+            is_boss,
             alive: true,
             position: grounded_pos,
             home_pos: grounded_pos,
@@ -1338,10 +1342,10 @@ impl World3dRenderer {
             .map(|(_, p)| *p)
             .unwrap_or_else(|| snap_eye_to_ground(&collider, level.suggested_spawn()));
 
-        // Spawn iconic animated .MON creatures at real Named Position Points & nearby waypoints!
+        // Spawn iconic animated .MON creatures & Named Boss Guardians!
         let mut monsters = Vec::new();
         let spawn_specs = choose_zone_monsters(pvl_vfs_key, &level.named_positions, wpt.as_ref());
-        for (idx, (mon_key, label, raw_pos, yaw)) in spawn_specs.into_iter().enumerate() {
+        for (idx, (mon_key, label, raw_pos, yaw, scale)) in spawn_specs.into_iter().enumerate() {
             let ground_y = collider
                 .ground_height_at(raw_pos[0], raw_pos[2], raw_pos[1] + 600.0)
                 .unwrap_or(raw_pos[1]);
@@ -1354,7 +1358,7 @@ impl World3dRenderer {
                 label,
                 feet,
                 yaw,
-                1.0,
+                scale,
                 (idx as f32) * 0.73,
             ) {
                 monsters.push(actor);
@@ -2318,6 +2322,18 @@ fn rebuild_interactable_props(
         }
     }
 
+    // Pulsing crimson-gold Boss Aura plinth beneath living Named Boss Guardians!
+    for mon in &scene.monsters {
+        if mon.alive && mon.is_boss {
+            push_colored_box(
+                &mut scene.prop_scratch,
+                mon.position + Vec3::new(0.0, 12.0, 0.0),
+                Vec3::new(340.0, 12.0, 340.0),
+                [0.98 * pulse, 0.24 * pulse, 0.14, 1.0],
+            );
+        }
+    }
+
     let proj_end = scene.prop_scratch.len() as u32;
     if proj_end > proj_start {
         scene.prop_batches.push(DrawBatch {
@@ -2364,7 +2380,7 @@ fn choose_zone_monsters(
     level_key: &str,
     named_positions: &[PvlNamedPosition],
     wpt: Option<&WptGraph>,
-) -> Vec<(&'static str, String, [f32; 3], f32)> {
+) -> Vec<(&'static str, String, [f32; 3], f32, f32)> {
     let u = level_key.to_ascii_uppercase();
     let pool: &[&'static str] = if u.contains("MONASTERY") {
         &[
@@ -2423,7 +2439,7 @@ fn choose_zone_monsters(
         } else {
             pool[i % pool.len()]
         };
-        out.push((mon, np.name.clone(), np.position, np.orientation[0]));
+        out.push((mon, np.name.clone(), np.position, np.orientation[0], 1.0));
     }
 
     // 2. Also place 2 creatures along the early .WPT path near the player's starting view!
@@ -2436,7 +2452,30 @@ fn choose_zone_monsters(
                     format!("WPT#{node_idx}"),
                     node.position,
                     (node_idx as f32) * 1.1,
+                    1.0,
                 ));
+            }
+        }
+
+        // 3. Place the zone's Iconic Named Boss Guardian on a dramatic mid-zone waypoint!
+        let boss_spec: Option<(&'static str, &'static str, f32)> = if u.contains("MONASTERY1") {
+            Some(("Data/Monsters/WATER_SCORP_IDLE.MON", "BOSS: Gregor", 1.28))
+        } else if u.contains("ARNIKA") {
+            Some(("Data/Monsters/SAVANT_TROOPER_IDLE.MON", "BOSS: Savant Commander", 1.26))
+        } else if u.contains("SWAMP") {
+            Some(("Data/Monsters/CROCODILE_IDLE.MON", "BOSS: Steelhide", 1.38))
+        } else if u.contains("RAPAX") {
+            Some(("Data/Monsters/GDEMON_IDLE.MON", "BOSS: Rapax Demon Templar", 1.32))
+        } else if u.contains("ASCENSION") {
+            Some(("Data/Monsters/SORCERESS_IDLE.MON", "BOSS: Nebdar", 1.25))
+        } else {
+            None
+        };
+        if let Some((b_mon, b_label, b_scale)) = boss_spec {
+            if graph.nodes.len() > 3 {
+                let b_idx = (graph.nodes.len() / 3).clamp(3, graph.nodes.len() - 1);
+                let node = &graph.nodes[b_idx];
+                out.push((b_mon, b_label.to_string(), node.position, 0.0, b_scale));
             }
         }
     }

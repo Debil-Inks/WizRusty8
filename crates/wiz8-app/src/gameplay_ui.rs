@@ -458,52 +458,68 @@ pub fn build_combat_modal<'a>(
         &hdr,
     );
 
-    // Up to 3 Enemy Target Cards side-by-side (`x = 12 + i * 170`, `y = 47..76`)
-    for (i, e) in combat.enemies.iter().take(3).enumerate() {
-        let cx = 12.0 + (i as f32) * 170.0;
-        let is_target = i == combat.selected_target && e.is_alive();
-        let bg = if !e.is_alive() {
-            [0.06, 0.06, 0.07, 0.72]
-        } else if is_target {
-            [0.36, 0.10, 0.10, 0.88]
+    // Up to 3 Enemy Target Cards side-by-side — OR dramatic full-width Boss HP Bar when fighting a Boss!
+    if let (Some(b_title), Some(boss)) = (&combat.boss_title, combat.enemies.first()) {
+        ui.push_panel(draws, 12.0, 47.0, 508.0, 29.0, [0.28, 0.05, 0.05, 0.92], COL_GOLD);
+        let b_status = if !boss.is_alive() {
+            "VANQUISHED!".to_string()
+        } else if let Some((eff, _)) = boss.status {
+            format!("HP {}/{} [{}] [{}]", boss.hp, boss.max_hp, boss.range.label(), eff.tag())
         } else {
-            [0.08, 0.05, 0.06, 0.82]
+            format!("HP {}/{} [{}]", boss.hp, boss.max_hp, boss.range.label())
         };
-        let border = if is_target { COL_GOLD } else { COL_BORDER };
-        ui.push_panel(draws, cx, 47.0, 166.0, 29.0, bg, border);
-
-        let short_name: String = e.name.chars().take(13).collect();
-        let badge = if !e.is_alive() {
-            "SLAIN".to_string()
-        } else if let Some((eff, _)) = e.status {
-            format!("[{}]", eff.tag())
-        } else {
-            format!("[{}]", e.range.label())
-        };
-        let top_txt = format!("#{} {} {}", i + 1, short_name, badge);
-        Ui2dRenderer::push_text_shadow(
-            draws,
-            &assets.font_small,
-            cx + 4.0,
-            50.0,
-            1.0,
-            if !e.is_alive() {
-                COL_MUTED
+        let hdr_line = format!("BOSS: {}  -  {}", b_title, b_status);
+        Ui2dRenderer::push_text_shadow(draws, &assets.font_small, 18.0, 50.0, 1.0, COL_GOLD, &hdr_line);
+        let frac = (boss.hp as f32 / boss.max_hp.max(1) as f32).clamp(0.0, 1.0);
+        draws.push(ui.rect(18.0, 65.0, 496.0, 7.0, [0.16, 0.03, 0.03, 0.95]));
+        draws.push(ui.rect(18.0, 65.0, 496.0 * frac, 7.0, [0.96, 0.22, 0.16, 0.98]));
+    } else {
+        for (i, e) in combat.enemies.iter().take(3).enumerate() {
+            let cx = 12.0 + (i as f32) * 170.0;
+            let is_target = i == combat.selected_target && e.is_alive();
+            let bg = if !e.is_alive() {
+                [0.06, 0.06, 0.07, 0.72]
             } else if is_target {
-                COL_GOLD
+                [0.36, 0.10, 0.10, 0.88]
             } else {
-                COL_CREAM
-            },
-            &top_txt,
-        );
+                [0.08, 0.05, 0.06, 0.82]
+            };
+            let border = if is_target { COL_GOLD } else { COL_BORDER };
+            ui.push_panel(draws, cx, 47.0, 166.0, 29.0, bg, border);
 
-        // HP bar + stats
-        if e.is_alive() {
-            let frac = (e.hp as f32 / e.max_hp.max(1) as f32).clamp(0.0, 1.0);
-            draws.push(ui.rect(cx + 4.0, 66.0, 102.0, 6.0, [0.22, 0.05, 0.05, 0.95]));
-            draws.push(ui.rect(cx + 4.0, 66.0, 102.0 * frac, 6.0, [0.92, 0.24, 0.24, 0.95]));
-            let hp_s = format!("{}/{}", e.hp, e.max_hp);
-            Ui2dRenderer::push_text_shadow(draws, &assets.font_small, cx + 110.0, 63.0, 1.0, COL_CREAM, &hp_s);
+            let short_name: String = e.name.chars().take(13).collect();
+            let badge = if !e.is_alive() {
+                "SLAIN".to_string()
+            } else if let Some((eff, _)) = e.status {
+                format!("[{}]", eff.tag())
+            } else {
+                format!("[{}]", e.range.label())
+            };
+            let top_txt = format!("#{} {} {}", i + 1, short_name, badge);
+            Ui2dRenderer::push_text_shadow(
+                draws,
+                &assets.font_small,
+                cx + 4.0,
+                50.0,
+                1.0,
+                if !e.is_alive() {
+                    COL_MUTED
+                } else if is_target {
+                    COL_GOLD
+                } else {
+                    COL_CREAM
+                },
+                &top_txt,
+            );
+
+            // HP bar + stats
+            if e.is_alive() {
+                let frac = (e.hp as f32 / e.max_hp.max(1) as f32).clamp(0.0, 1.0);
+                draws.push(ui.rect(cx + 4.0, 66.0, 102.0, 6.0, [0.22, 0.05, 0.05, 0.95]));
+                draws.push(ui.rect(cx + 4.0, 66.0, 102.0 * frac, 6.0, [0.92, 0.24, 0.24, 0.95]));
+                let hp_s = format!("{}/{}", e.hp, e.max_hp);
+                Ui2dRenderer::push_text_shadow(draws, &assets.font_small, cx + 110.0, 63.0, 1.0, COL_CREAM, &hp_s);
+            }
         }
     }
 
@@ -912,6 +928,86 @@ pub fn build_formation_modal<'a>(
     }
 }
 
+/// Renders the **Cosmic Circle Campaign Victory Modal** when Nebdar / Ascension Peak is conquered!
+pub fn build_campaign_victory_modal<'a>(
+    draws: &mut Vec<UiDrawCall<'a>>,
+    ui: &'a Ui2dRenderer,
+    assets: &'a RpgUiAssets,
+    party: &Party,
+    journal: &QuestJournal,
+) {
+    ui.push_panel(draws, 28.0, 44.0, 488.0, 404.0, [0.04, 0.04, 0.08, 0.95], COL_GOLD);
+    Ui2dRenderer::push_text_shadow(
+        draws,
+        &assets.font_large,
+        74.0,
+        58.0,
+        1.0,
+        COL_GOLD,
+        "ASCENSION TO THE COSMIC CIRCLE!",
+    );
+    Ui2dRenderer::push_text_shadow(
+        draws,
+        &assets.font_small,
+        52.0,
+        88.0,
+        1.0,
+        COL_CYAN,
+        "You have vanquished the Guardians of Dominus and claimed the Astral Dominae!",
+    );
+
+    let bosses_slain = [9101u32, 9102, 9103, 9104, 9105]
+        .iter()
+        .filter(|&&fid| journal.has_fact(fid))
+        .count();
+    let stats = format!(
+        "Boss Trophies: {}/5  |  Story Facts: {}  |  Treasury: {}g",
+        bosses_slain,
+        journal.active_facts.len(),
+        party.gold
+    );
+    Ui2dRenderer::push_text_shadow(draws, &assets.font_small, 52.0, 112.0, 1.0, COL_GREEN, &stats);
+
+    // Heroic Party Hall of Fame
+    ui.push_panel(draws, 42.0, 136.0, 460.0, 232.0, COL_PANEL_BG, COL_BORDER);
+    Ui2dRenderer::push_text_shadow(
+        draws,
+        &assets.font_small,
+        54.0,
+        144.0,
+        1.0,
+        COL_GOLD,
+        "CHAMPIONS OF THE COSMIC CIRCLE:",
+    );
+    for (i, h) in party.members.iter().enumerate() {
+        let y = 166.0 + (i as f32) * 32.0;
+        if let Some(port) = assets.portrait_for(h) {
+            draws.push(UiDrawCall::sprite(port, 52.0, y, 24.0, 28.0));
+        }
+        let line = format!(
+            "{}. {:<10} Lvl {:>2} {:<10} ({})  XP: {}",
+            i + 1,
+            h.name,
+            h.level,
+            h.profession.name(),
+            h.race.name(),
+            h.xp
+        );
+        Ui2dRenderer::push_text_shadow(draws, &assets.font_small, 84.0, y + 7.0, 1.0, COL_CREAM, &line);
+    }
+
+    ui.push_panel(draws, 116.0, 390.0, 312.0, 34.0, [0.10, 0.24, 0.14, 0.95], COL_GREEN);
+    Ui2dRenderer::push_text_shadow(
+        draws,
+        &assets.font_small,
+        136.0,
+        401.0,
+        1.0,
+        COL_GREEN,
+        "[Enter / Esc] Continue Exploring Dominus",
+    );
+}
+
 /// Renders the **Alchemy Mixing Bench & Class Specialty Kit** modal (`X` key).
 pub fn build_alchemy_modal<'a>(
     draws: &mut Vec<UiDrawCall<'a>>,
@@ -1113,22 +1209,22 @@ pub fn build_quest_journal_modal<'a>(
     );
     Ui2dRenderer::push_text_shadow(draws, &assets.font_small, 26.0, 46.0, 1.0, COL_GOLD, &hdr);
 
-    // Quest list
+    // Quest list (compact rows so Story Quests + Boss Trophies all fit cleanly!)
     ui.push_panel(draws, 24.0, 66.0, 496.0, 288.0, COL_PANEL_BG, COL_BORDER);
-    for (i, (q, status)) in quests.iter().enumerate() {
-        let y = 74.0 + (i as f32) * 30.5;
+    for (i, (q, status)) in quests.iter().take(12).enumerate() {
+        let y = 70.0 + (i as f32) * 23.2;
         let (badge, col) = match status {
             QuestStatus::Completed => ("[DONE]", COL_GREEN),
             QuestStatus::Active => ("[OPEN]", COL_GOLD),
         };
-        let line1 = format!("{badge} {}  ({})", q.title, q.zone);
+        let line1 = format!("{badge} {} ({})", q.title, q.zone);
         Ui2dRenderer::push_text_shadow(draws, &assets.font_small, 32.0, y, 1.0, col, &line1);
-        let line2 = format!("       {}", q.objective);
+        let line2 = format!("       {}", q.objective.chars().take(58).collect::<String>());
         Ui2dRenderer::push_text_shadow(
             draws,
             &assets.font_small,
             32.0,
-            y + 13.0,
+            y + 11.0,
             1.0,
             if *status == QuestStatus::Completed {
                 COL_MUTED

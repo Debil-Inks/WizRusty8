@@ -234,6 +234,14 @@ All binary observations below were collected from the shipped GOG Windows instal
   - `cat=18` (**12** Powders): `#357 Devil Dust`, `#358 Faerie Dust`, `#360 Flash Powder`, `#364 Concussion Powder`.
   - `cat=20` (**22** Scrolls): `#385 Scroll of Magic Missiles`, `#389 Scroll of Knock Knock`, `#390 Scroll of Freeze Flesh`, `#396 Scroll of Fireball`, `#408 Scroll of Heal All`.
 
+## Verified Boss `.MLS`/`.MON` Models & Legendary `ITEMS.DBS` IDs (Milestone 15)
+
+### 30. Named Boss Guardians
+- Verified directly against `MONSTERS.SLF` & `MONSTERS.DBS`:
+  - `GREGOR.MLS` (`MONSTERS.DBS #414`) references `water_scorp_idle.mon` / `water_scorp_walk.mon` (`scale 1.1..1.25`).
+  - `CROCODILE_IDLE.MON` (`Steelhide #100`), `SAVANT_TROOPER_IDLE.MON` (`Savant Trooper #417`), `GDEMON_IDLE.MON` (Rapax Demon), and `SORCERESS_IDLE.MON` (`Nebdar #5`).
+  - Verified legendary `ITEMS.DBS` drops: `#466 Burning Spear`, `#795 Enchanted Longsword`, `#683 Lightning Rod`, `#815 Dread Spear`, `#679 Dragonhide Cloak`, `#805 Cloak of Many Colors`, `#320 Pipes of Doom`, `#818 Amulet of Nebdar`, `#812 Ring of Power`.
+
 ## Open Unknowns for Future Milestones
 - `.PVL` placed triggers/switches/zone-portal geometry & automatic level transitions.
 - `.OCT` octree spatial partitioning & frustum/portal visibility culling.

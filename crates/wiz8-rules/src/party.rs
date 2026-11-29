@@ -866,6 +866,19 @@ mod tests {
     }
 
     #[test]
+    fn iconic_bosses_and_trophies_resolve_cleanly() {
+        use crate::bosses::{find_boss_by_label, find_boss_for_level, ICONIC_BOSSES};
+        assert_eq!(ICONIC_BOSSES.len(), 5);
+        let gregor = find_boss_for_level("LEVELS/MONASTERY/MONASTERY1.PVL").expect("Gregor");
+        assert_eq!(gregor.name, "Gregor");
+        assert_eq!(gregor.legendary_item_ids[0], 466);
+        let by_lbl = find_boss_by_label("BOSS: Gregor").expect("Gregor by label");
+        assert_eq!(by_lbl.fact_id, 9101);
+        let nebdar = find_boss_for_level("LEVELS/ASCENSION/ASCENSION.PVL").expect("Nebdar");
+        assert!(nebdar.is_final_boss);
+    }
+
+    #[test]
     fn save_snapshot_roundtrips_cleanly() {
         let mut party = Party::default_starter();
         party.gold = 777;
