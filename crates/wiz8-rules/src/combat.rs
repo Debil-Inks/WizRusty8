@@ -1,53 +1,140 @@
-//! Phase-based Wizardry 8 combat engine (Planning Phase -> Initiative-Ordered Resolution Phase).
+//! Phase-based Wizardry 8 combat engine (Milestone 8: Power Level 1–7 spells,
+//! status effects, elemental VFX cues, and practice-by-doing skill gains).
 
 use crate::inventory::InventoryItem;
 use crate::party::Party;
 use crate::professions::SpellSchool;
+use crate::skills::SkillKind;
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum StatusEffect {
+    Asleep,
+    Paralyzed,
+    Poisoned,
+    Blinded,
+}
+
+impl StatusEffect {
+    pub fn tag(self) -> &'static str {
+        match self {
+            Self::Asleep => "SLP",
+            Self::Paralyzed => "PAR",
+            Self::Poisoned => "PSN",
+            Self::Blinded => "BLD",
+        }
+    }
+}
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum CombatSpell {
     EnergyBlast,
     Frost,
+    AcidSplash,
+    MagicMissiles,
     Fireball,
+    Sleep,
+    Paralyze,
     HealWounds,
     Bless,
+    CureCondition,
 }
 
 impl CombatSpell {
+    pub const OFFENSIVE: [CombatSpell; 7] = [
+        CombatSpell::EnergyBlast,
+        CombatSpell::Frost,
+        CombatSpell::AcidSplash,
+        CombatSpell::MagicMissiles,
+        CombatSpell::Fireball,
+        CombatSpell::Sleep,
+        CombatSpell::Paralyze,
+    ];
+
+    pub const SUPPORT: [CombatSpell; 3] = [
+        CombatSpell::HealWounds,
+        CombatSpell::Bless,
+        CombatSpell::CureCondition,
+    ];
+
     pub fn name(self) -> &'static str {
         match self {
             Self::EnergyBlast => "Energy Blast",
             Self::Frost => "Frost",
+            Self::AcidSplash => "Acid Splash",
+            Self::MagicMissiles => "Magic Missiles",
             Self::Fireball => "Fireball",
+            Self::Sleep => "Sleep",
+            Self::Paralyze => "Paralyze",
             Self::HealWounds => "Heal Wounds",
             Self::Bless => "Bless",
+            Self::CureCondition => "Cure Poison",
         }
     }
 
-    pub fn sp_cost(self) -> i32 {
+    pub fn base_sp_cost(self) -> i32 {
         match self {
             Self::EnergyBlast => 2,
             Self::Frost => 2,
-            Self::Fireball => 6,
+            Self::AcidSplash => 2,
+            Self::Sleep => 3,
             Self::HealWounds => 3,
+            Self::CureCondition => 3,
             Self::Bless => 4,
+            Self::MagicMissiles => 4,
+            Self::Paralyze => 5,
+            Self::Fireball => 6,
+        }
+    }
+
+    pub fn sp_cost(self, power_level: u8) -> i32 {
+        self.base_sp_cost() * (power_level.clamp(1, 7) as i32)
+    }
+
+    /// RGB color for 3D spell projectile orbs & combat flash VFX.
+    pub fn vfx_color(self) -> [f32; 3] {
+        match self {
+            Self::EnergyBlast | Self::MagicMissiles => [0.52, 0.84, 1.0],
+            Self::Frost => [0.38, 0.78, 1.0],
+            Self::AcidSplash => [0.36, 0.94, 0.34],
+            Self::Fireball => [1.0, 0.45, 0.12],
+            Self::Sleep | Self::Paralyze => [0.82, 0.48, 1.0],
+            Self::HealWounds | Self::Bless | Self::CureCondition => [1.0, 0.88, 0.38],
         }
     }
 
     pub fn is_offensive(self) -> bool {
-        matches!(self, Self::EnergyBlast | Self::Frost | Self::Fireball)
+        matches!(
+            self,
+            Self::EnergyBlast
+                | Self::Frost
+                | Self::AcidSplash
+                | Self::MagicMissiles
+                | Self::Fireball
+                | Self::Sleep
+                | Self::Paralyze
+        )
     }
 
-    pub fn is_aoe(self) -> bool {
-        matches!(self, Self::Fireball)
+    pub fn next_offensive(cur: Option<Self>) -> Self {
+        match cur.and_then(|s| Self::OFFENSIVE.iter().position(|&x| x == s)) {
+            Some(i) => Self::OFFENSIVE[(i + 1) % Self::OFFENSIVE.len()],
+            None => Self::EnergyBlast,
+        }
+    }
+
+    pub fn next_support(cur: Option<Self>) -> Self {
+        match cur.and_then(|s| Self::SUPPORT.iter().position(|&x| x == s)) {
+            Some(i) => Self::SUPPORT[(i + 1) % Self::SUPPORT.len()],
+            None => Self::HealWounds,
+        }
     }
 
     pub fn default_offensive_for(school: SpellSchool) -> Option<Self> {
         match school {
             SpellSchool::Mage | SpellSchool::AllFour => Some(Self::EnergyBlast),
-            SpellSchool::Alchemist => Some(Self::Frost),
-            SpellSchool::Psionic => Some(Self::EnergyBlast),
-            SpellSchool::Priest => Some(Self::EnergyBlast),
+            SpellSchool::Alchemist => Some(Self::AcidSplash),
+            SpellSchool::Psionic => Some(Self::Sleep),
+            SpellSchool::Priest => Some(Self::MagicMissiles),
             SpellSchool::None => None,
         }
     }
@@ -66,7 +153,7 @@ impl CombatSpell {
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum PlannedAction {
     Attack { target: usize },
-    CastSpell { spell: CombatSpell, target: usize },
+    CastSpell { spell: CombatSpell, power: u8, target: usize },
     Defend,
     UsePotion,
     Flee,
@@ -76,7 +163,9 @@ impl PlannedAction {
     pub fn short_label(self) -> String {
         match self {
             Self::Attack { target } => format!("Attack #{}", target + 1),
-            Self::CastSpell { spell, .. } => format!("Cast {}", spell.name()),
+            Self::CastSpell { spell, power, .. } => {
+                format!("{} PL{} ({}SP)", spell.name(), power, spell.sp_cost(power))
+            }
             Self::Defend => "Defend (+AC)".to_string(),
             Self::UsePotion => "Use Potion".to_string(),
             Self::Flee => "Flee".to_string(),
@@ -96,6 +185,7 @@ pub struct CombatEnemy {
     pub speed: i32,
     pub xp_reward: u32,
     pub gold_reward: u32,
+    pub status: Option<(StatusEffect, u8)>,
 }
 
 impl CombatEnemy {
@@ -110,6 +200,14 @@ pub enum CombatOutcome {
     Victory { xp_each: u32, gold_found: u32, leveled_up: bool },
     Fled,
     Defeat,
+}
+
+#[derive(Debug, Clone, Copy)]
+pub struct RoundEffects {
+    pub weapon_sfx: bool,
+    pub magic_sfx: bool,
+    pub leveled_up: bool,
+    pub spell_vfx_color: Option<[f32; 3]>,
 }
 
 /// Deterministic xorshift64 PRNG so combat rolls are fast, zero-dep, and unit-testable.
@@ -146,6 +244,7 @@ pub struct CombatState {
     pub planned: Vec<PlannedAction>,
     pub active_hero: usize,
     pub selected_target: usize,
+    pub power_level: u8,
     pub blessed_rounds: u8,
     pub log: Vec<String>,
     pub outcome: CombatOutcome,
@@ -165,11 +264,7 @@ impl CombatState {
         for _ in 0..n {
             planned.push(PlannedAction::Attack { target: 0 });
         }
-        let first_alive = party
-            .members
-            .iter()
-            .position(|m| m.hp > 0)
-            .unwrap_or(0);
+        let first_alive = party.members.iter().position(|m| m.hp > 0).unwrap_or(0);
         let mut log = Vec::new();
         if let Some(first) = enemies.first() {
             log.push(format!(
@@ -184,6 +279,7 @@ impl CombatState {
             planned,
             active_hero: first_alive,
             selected_target: 0,
+            power_level: 1,
             blessed_rounds: 0,
             log,
             outcome: CombatOutcome::Ongoing,
@@ -218,6 +314,19 @@ impl CombatState {
         }
     }
 
+    pub fn adjust_power_level(&mut self, delta: i8) {
+        self.power_level = (self.power_level as i8 + delta).clamp(1, 7) as u8;
+        if let Some(PlannedAction::CastSpell { spell, target, .. }) =
+            self.planned.get(self.active_hero).copied()
+        {
+            self.planned[self.active_hero] = PlannedAction::CastSpell {
+                spell,
+                power: self.power_level,
+                target,
+            };
+        }
+    }
+
     pub fn set_hero_action(&mut self, party: &Party, action: PlannedAction) {
         if self.outcome != CombatOutcome::Ongoing {
             return;
@@ -225,7 +334,6 @@ impl CombatState {
         if self.active_hero < self.planned.len() {
             self.planned[self.active_hero] = action;
         }
-        // Advance selection to next living hero for snappy party planning
         let n = party.members.len();
         for step in 1..=n {
             let next = (self.active_hero + step) % n;
@@ -236,17 +344,29 @@ impl CombatState {
         }
     }
 
-    /// Executes one full Wizardry 8 initiative-ordered combat round.
-    /// Returns `(played_weapon_sfx, played_magic_sfx, leveled_up)`.
-    pub fn execute_round(&mut self, party: &mut Party) -> (bool, bool, bool) {
+    /// Sets spell without immediately jumping away so players can cycle S/D and adjust PL 1–7.
+    pub fn set_hero_spell_stay(&mut self, action: PlannedAction) {
         if self.outcome != CombatOutcome::Ongoing {
-            return (false, false, false);
+            return;
+        }
+        if self.active_hero < self.planned.len() {
+            self.planned[self.active_hero] = action;
+        }
+    }
+
+    /// Executes one full Wizardry 8 initiative-ordered combat round.
+    pub fn execute_round(&mut self, party: &mut Party) -> RoundEffects {
+        let mut fx = RoundEffects {
+            weapon_sfx: false,
+            magic_sfx: false,
+            leveled_up: false,
+            spell_vfx_color: None,
+        };
+        if self.outcome != CombatOutcome::Ongoing {
+            return fx;
         }
 
-        let mut weapon_sfx = false;
-        let mut magic_sfx = false;
         let mut defending = vec![false; party.members.len()];
-
         self.push_log(format!("--- Round {} ---", self.round));
 
         // Build initiative queue: `(initiative, is_hero, index)`
@@ -276,6 +396,19 @@ impl CombatState {
                 if party.members[idx].hp <= 0 {
                     continue;
                 }
+                // Tick poison on hero if poisoned
+                if let Some((StatusEffect::Poisoned, turns)) = party.members[idx].status {
+                    let pdmg = 3;
+                    party.members[idx].hp = (party.members[idx].hp - pdmg).max(1);
+                    party.members[idx].status = if turns > 1 {
+                        Some((StatusEffect::Poisoned, turns - 1))
+                    } else {
+                        None
+                    };
+                    let hn = party.members[idx].name.clone();
+                    self.push_log(format!("{hn} suffers {pdmg} poison dmg!"));
+                }
+
                 let action = self.planned[idx];
                 match action {
                     PlannedAction::Defend => {
@@ -288,43 +421,68 @@ impl CombatState {
                         if roll <= 65 {
                             self.push_log("The party breaks contact and retreats!".to_string());
                             self.outcome = CombatOutcome::Fled;
-                            return (weapon_sfx, magic_sfx, false);
+                            return fx;
                         } else {
                             let name = party.members[idx].name.clone();
-                            self.push_log(format!("{name} tried to flee, but enemies blocked the exit!"));
+                            self.push_log(format!("{name} tried to flee, but foes blocked the exit!"));
                         }
                     }
                     PlannedAction::UsePotion => {
-                        if let Some(p_idx) = party.backpack.iter().position(|it| it.is_consumable_heal()) {
+                        if let Some(p_idx) =
+                            party.backpack.iter().position(|it| it.is_consumable_heal())
+                        {
                             let item = party.backpack.remove(p_idx);
                             let h = &mut party.members[idx];
                             let heal = 25.min(h.max_hp - h.hp);
                             h.hp += heal;
+                            h.status = None;
                             let name = h.name.clone();
                             self.push_log(format!("{name} drinks {} (+{heal} HP).", item.name));
-                            magic_sfx = true;
+                            fx.magic_sfx = true;
                         } else {
                             let name = party.members[idx].name.clone();
-                            self.push_log(format!("{name} reaches for a potion, but the pack has none!"));
+                            self.push_log(format!("{name} has no healing potions left!"));
                         }
                     }
-                    PlannedAction::CastSpell { spell, target } => {
-                        let cost = spell.sp_cost();
+                    PlannedAction::CastSpell {
+                        spell,
+                        power,
+                        target,
+                    } => {
+                        let pl = power.clamp(1, 7);
+                        let cost = spell.sp_cost(pl);
                         if party.members[idx].sp < cost {
                             let name = party.members[idx].name.clone();
-                            self.push_log(format!("{name} lacks SP for {}!", spell.name()));
+                            self.push_log(format!(
+                                "{name} lacks SP for {} PL{pl} ({cost} SP)!",
+                                spell.name()
+                            ));
                             continue;
                         }
                         party.members[idx].sp -= cost;
-                        magic_sfx = true;
+                        fx.magic_sfx = true;
+                        fx.spell_vfx_color = Some(spell.vfx_color());
+
+                        // Practice-by-doing magic skill gain!
+                        let magic_skill_kind = match spell {
+                            CombatSpell::HealWounds
+                            | CombatSpell::Bless
+                            | CombatSpell::CureCondition => SkillKind::Divinity,
+                            _ => SkillKind::Wizardry,
+                        };
+                        party.members[idx].skills.practice(magic_skill_kind, 1);
+
                         let caster_name = party.members[idx].name.clone();
-                        let int_pie = (party.members[idx].attributes.intelligence as i32
+                        let skill_bonus =
+                            party.members[idx].skills.get(magic_skill_kind) as i32 / 6;
+                        let stat_bonus = (party.members[idx].attributes.intelligence as i32
                             + party.members[idx].attributes.piety as i32)
-                            / 16;
+                            / 16
+                            + skill_bonus;
+                        let pl_scale = pl as i32;
 
                         match spell {
                             CombatSpell::HealWounds => {
-                                // Heal lowest-HP living party member
                                 if let Some((t_idx, _)) = party
                                     .members
                                     .iter()
@@ -332,24 +490,33 @@ impl CombatState {
                                     .filter(|(_, m)| m.hp > 0)
                                     .min_by_key(|(_, m)| m.hp * 100 / m.max_hp.max(1))
                                 {
-                                    let amount = self.rng.range(10, 18) + int_pie;
+                                    let amount =
+                                        (self.rng.range(8, 15) * pl_scale) + stat_bonus;
                                     let target_h = &mut party.members[t_idx];
                                     let gained = amount.min(target_h.max_hp - target_h.hp);
                                     target_h.hp += gained;
                                     let tname = target_h.name.clone();
                                     self.push_log(format!(
-                                        "{caster_name} casts Heal Wounds on {tname} (+{gained} HP)!"
+                                        "{caster_name} casts Heal Wounds PL{pl} on {tname} (+{gained} HP)!"
                                     ));
                                 }
                             }
                             CombatSpell::Bless => {
-                                self.blessed_rounds = 4;
+                                self.blessed_rounds = (2 + pl * 2).min(12);
                                 self.push_log(format!(
-                                    "{caster_name} casts Bless! Party accuracy & AC boosted!"
+                                    "{caster_name} casts Bless PL{pl}! Party accuracy & AC boosted!"
+                                ));
+                            }
+                            CombatSpell::CureCondition => {
+                                for m in &mut party.members {
+                                    m.status = None;
+                                }
+                                self.push_log(format!(
+                                    "{caster_name} casts Cure Poison! Party ailments cleansed!"
                                 ));
                             }
                             CombatSpell::Fireball => {
-                                let base = self.rng.range(14, 24) + int_pie;
+                                let base = (self.rng.range(10, 18) * pl_scale) + stat_bonus;
                                 let mut hits = 0;
                                 for e in &mut self.enemies {
                                     if e.is_alive() {
@@ -358,57 +525,113 @@ impl CombatState {
                                     }
                                 }
                                 self.push_log(format!(
-                                    "{caster_name} hurls Fireball ({base} dmg to {hits} foe(s))!"
+                                    "{caster_name} hurls Fireball PL{pl} ({base} dmg to {hits} foe(s))!"
                                 ));
                             }
-                            CombatSpell::EnergyBlast | CombatSpell::Frost => {
-                                let t_idx = if self.enemies.get(target).map(|e| e.is_alive()).unwrap_or(false) {
-                                    target
-                                } else if let Some(first) = self.first_living_enemy() {
-                                    first
-                                } else {
-                                    continue;
-                                };
-                                let dmg = self.rng.range(8, 16) + int_pie;
-                                let ename = self.enemies[t_idx].name.clone();
-                                self.enemies[t_idx].hp = (self.enemies[t_idx].hp - dmg).max(0);
-                                let killed = !self.enemies[t_idx].is_alive();
+                            CombatSpell::Sleep => {
+                                let mut affected = 0;
+                                for e in &mut self.enemies {
+                                    if e.is_alive() && self.rng.range(1, 100) <= 55 + pl_scale * 6 {
+                                        e.status = Some((StatusEffect::Asleep, 1 + pl));
+                                        affected += 1;
+                                    }
+                                }
                                 self.push_log(format!(
-                                    "{caster_name} casts {} at {ename} for {dmg} dmg!{}",
-                                    spell.name(),
-                                    if killed { " SLAIN!" } else { "" }
+                                    "{caster_name} casts Sleep PL{pl}: {affected} foe(s) fall asleep!"
                                 ));
+                            }
+                            CombatSpell::Paralyze => {
+                                let t_idx = self.resolve_enemy_target(target);
+                                if let Some(ti) = t_idx {
+                                    let ename = self.enemies[ti].name.clone();
+                                    self.enemies[ti].status =
+                                        Some((StatusEffect::Paralyzed, 1 + pl));
+                                    self.push_log(format!(
+                                        "{caster_name} casts Paralyze PL{pl}: {ename} is PARALYZED!"
+                                    ));
+                                }
+                            }
+                            CombatSpell::EnergyBlast
+                            | CombatSpell::Frost
+                            | CombatSpell::AcidSplash
+                            | CombatSpell::MagicMissiles => {
+                                if let Some(ti) = self.resolve_enemy_target(target) {
+                                    let dmg = (self.rng.range(7, 14) * pl_scale) + stat_bonus;
+                                    let ename = self.enemies[ti].name.clone();
+                                    self.enemies[ti].hp = (self.enemies[ti].hp - dmg).max(0);
+                                    if spell == CombatSpell::AcidSplash && self.enemies[ti].is_alive() {
+                                        self.enemies[ti].status =
+                                            Some((StatusEffect::Poisoned, 2 + pl));
+                                    } else if spell == CombatSpell::Frost
+                                        && self.enemies[ti].is_alive()
+                                        && self.rng.range(1, 100) <= 30 + pl_scale * 5
+                                    {
+                                        self.enemies[ti].status =
+                                            Some((StatusEffect::Paralyzed, 1));
+                                    }
+                                    let killed = !self.enemies[ti].is_alive();
+                                    self.push_log(format!(
+                                        "{caster_name} casts {} PL{pl} at {ename} for {dmg} dmg!{}",
+                                        spell.name(),
+                                        if killed { " SLAIN!" } else { "" }
+                                    ));
+                                }
                             }
                         }
                     }
                     PlannedAction::Attack { target } => {
-                        let t_idx = if self.enemies.get(target).map(|e| e.is_alive()).unwrap_or(false) {
-                            target
-                        } else if let Some(first) = self.first_living_enemy() {
-                            first
-                        } else {
+                        let Some(t_idx) = self.resolve_enemy_target(target) else {
                             continue;
                         };
-                        weapon_sfx = true;
-                        let h = &party.members[idx];
+                        fx.weapon_sfx = true;
+                        let h = &mut party.members[idx];
+                        let is_ranged = h
+                            .equipment
+                            .weapon
+                            .as_ref()
+                            .map(|w| w.category == 3)
+                            .unwrap_or(false);
+                        let atk_skill_kind = if is_ranged {
+                            SkillKind::Ranged
+                        } else {
+                            SkillKind::CloseCombat
+                        };
+                        let skill_bonus = h.skills.get(atk_skill_kind) as i32 / 8;
                         let bless_bonus = if self.blessed_rounds > 0 { 3 } else { 0 };
+                        let sleeping_bonus = if matches!(
+                            self.enemies[t_idx].status,
+                            Some((StatusEffect::Asleep | StatusEffect::Paralyzed, _))
+                        ) {
+                            6
+                        } else {
+                            0
+                        };
                         let atk_roll = self.rng.range(1, 20)
                             + (h.attributes.dexterity as i32 / 12)
                             + h.level as i32
-                            + bless_bonus;
+                            + skill_bonus
+                            + bless_bonus
+                            + sleeping_bonus;
                         let target_ac = self.enemies[t_idx].armor_class;
                         let hname = h.name.clone();
                         let ename = self.enemies[t_idx].name.clone();
 
                         if atk_roll >= target_ac {
+                            h.skills.practice(atk_skill_kind, 1);
                             let (lo, hi) = h.equipment.weapon_damage();
-                            let str_bonus = (h.attributes.strength as i32 - 40) / 8;
-                            let crit = atk_roll >= target_ac + 12;
-                            let mut dmg = (self.rng.range(lo as i32, hi as i32) + str_bonus).max(1);
+                            let str_bonus = (h.attributes.strength as i32 - 40) / 8
+                                + (h.skills.weaponry as i32 / 12);
+                            let crit = atk_roll >= target_ac + 11;
+                            let mut dmg =
+                                (self.rng.range(lo as i32, hi as i32) + str_bonus).max(1);
                             if crit {
                                 dmg *= 2;
                             }
                             self.enemies[t_idx].hp = (self.enemies[t_idx].hp - dmg).max(0);
+                            // Waking a sleeping enemy on hit
+                            if matches!(self.enemies[t_idx].status, Some((StatusEffect::Asleep, _))) {
+                                self.enemies[t_idx].status = None;
+                            }
                             let slain = !self.enemies[t_idx].is_alive();
                             self.push_log(format!(
                                 "{hname} {} {ename} for {dmg} dmg!{}",
@@ -425,6 +648,40 @@ impl CombatState {
                 if !self.enemies[idx].is_alive() {
                     continue;
                 }
+                // Check enemy status effect
+                if let Some((eff, turns)) = self.enemies[idx].status {
+                    let next_status = if turns > 1 {
+                        Some((eff, turns - 1))
+                    } else {
+                        None
+                    };
+                    self.enemies[idx].status = next_status;
+                    let ename = self.enemies[idx].name.clone();
+                    match eff {
+                        StatusEffect::Asleep => {
+                            self.push_log(format!("{ename} sleeps soundly and skips its turn."));
+                            continue;
+                        }
+                        StatusEffect::Paralyzed => {
+                            self.push_log(format!("{ename} is paralyzed and cannot act!"));
+                            continue;
+                        }
+                        StatusEffect::Poisoned => {
+                            let pdmg = 5;
+                            self.enemies[idx].hp = (self.enemies[idx].hp - pdmg).max(0);
+                            let dead = !self.enemies[idx].is_alive();
+                            self.push_log(format!(
+                                "{ename} takes {pdmg} acid/poison dmg!{}",
+                                if dead { " SLAIN!" } else { "" }
+                            ));
+                            if dead {
+                                continue;
+                            }
+                        }
+                        StatusEffect::Blinded => {}
+                    }
+                }
+
                 let living_heroes: Vec<usize> = party
                     .members
                     .iter()
@@ -443,7 +700,7 @@ impl CombatState {
                     + if defending[pick] { 6 } else { 0 }
                     + if self.blessed_rounds > 0 { 2 } else { 0 };
                 let hname = party.members[pick].name.clone();
-                weapon_sfx = true;
+                fx.weapon_sfx = true;
                 if roll >= hero_ac {
                     let dmg = self.rng.range(enemy.min_dmg, enemy.max_dmg).max(1);
                     party.members[pick].hp = (party.members[pick].hp - dmg).max(0);
@@ -463,7 +720,6 @@ impl CombatState {
         }
 
         // Check Victory / Defeat
-        let mut any_leveled = false;
         if self.enemies.iter().all(|e| !e.is_alive()) {
             let total_xp: u32 = self.enemies.iter().map(|e| e.xp_reward).sum();
             let total_gold: u32 = self.enemies.iter().map(|e| e.gold_reward).sum();
@@ -473,7 +729,7 @@ impl CombatState {
 
             for h in &mut party.members {
                 if h.hp > 0 && h.award_xp(xp_each) {
-                    any_leveled = true;
+                    fx.leveled_up = true;
                 }
             }
             if let Some(loot) = self.loot_drop.take() {
@@ -482,12 +738,12 @@ impl CombatState {
             }
             self.push_log(format!(
                 "VICTORY! +{xp_each} XP each, +{total_gold} Gold!{}",
-                if any_leveled { " LEVEL UP!" } else { "" }
+                if fx.leveled_up { " LEVEL UP! Press [Z] to spend points!" } else { "" }
             ));
             self.outcome = CombatOutcome::Victory {
                 xp_each,
                 gold_found: total_gold,
-                leveled_up: any_leveled,
+                leveled_up: fx.leveled_up,
             };
         } else if party.members.iter().all(|m| m.hp <= 0) {
             self.push_log("Your party has fallen! Press Enter to rally at camp.".to_string());
@@ -501,6 +757,19 @@ impl CombatState {
             }
         }
 
-        (weapon_sfx, magic_sfx, any_leveled)
+        fx
+    }
+
+    fn resolve_enemy_target(&self, preferred: usize) -> Option<usize> {
+        if self
+            .enemies
+            .get(preferred)
+            .map(|e| e.is_alive())
+            .unwrap_or(false)
+        {
+            Some(preferred)
+        } else {
+            self.first_living_enemy()
+        }
     }
 }

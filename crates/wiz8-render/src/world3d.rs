@@ -157,6 +157,8 @@ pub struct AnimatedMonster {
     pub alive: bool,
     pub mesh: StMesh,
     pub position: Vec3,
+    pub home_pos: Vec3,
+    pub patrol_target: Option<Vec3>,
     pub yaw: f32,
     pub scale: f32,
     pub phase_offset: f32,
@@ -166,6 +168,15 @@ pub struct AnimatedMonster {
     /// Order of polygon indices grouped by GPU texture index so dynamic updates match `batches`.
     poly_order: Vec<usize>,
     scratch: Vec<WorldVertex>,
+}
+
+/// Live 3D spell projectile orb flying from the party toward a target in combat.
+#[derive(Debug, Clone)]
+pub struct SpellProjectile {
+    pub start: Vec3,
+    pub end: Vec3,
+    pub color: [f32; 3],
+    pub progress: f32,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -255,6 +266,7 @@ pub struct GpuLevelScene {
     pub visited_nodes: Vec<bool>,
     pub monsters: Vec<AnimatedMonster>,
     pub interactables: Vec<WorldInteractable>,
+    pub projectiles: Vec<SpellProjectile>,
     vertex_buffer: wgpu::Buffer,
     prop_vb: wgpu::Buffer,
     prop_vert_count: u32,
@@ -277,6 +289,106 @@ impl GpuLevelScene {
                     let dz = node.position[2] - pos.z;
                     if dx * dx + dz * dz <= r2 {
                         *slot = true;
+                    }
+                }
+            }
+        }
+    }
+
+    pub fn spawn_spell_projectile(&mut self, start: Vec3, end: Vec3, color: [f32; 3]) {
+        if self.projectiles.len() < 8 {
+            self.projectiles.push(SpellProjectile {
+                start,
+                end,
+                color,
+                progress: 0.0,
+            });
+        }
+    }
+
+    /// Updates live hostile `.MON` patrol movement along `.WPT` corridors & advances 3D spell orbs.
+    pub fn update_actors_and_vfx(&mut self, camera_pos: Vec3, dt: f32) {
+        // 1. Advance & prune 3D spell projectiles
+        for proj in &mut self.projectiles {
+            proj.progress += dt * 1.9;
+        }
+        self.projectiles.retain(|p| p.progress < 1.0);
+
+        // 2. Hostile patrol along .WPT edges (NPCs hold post and turn to face player nearby)
+        let patrol_speed = 420.0 * dt; // ~0.85 m/s natural stalking speed
+        for (mi, mon) in self.monsters.iter_mut().enumerate() {
+            if !mon.alive {
+                continue;
+            }
+            let to_player = Vec3::new(
+                camera_pos.x - mon.position.x,
+                0.0,
+                camera_pos.z - mon.position.z,
+            );
+            let dist_player = to_player.length();
+
+            if dist_player < 3000.0 && dist_player > 10.0 {
+                // Turn to face the approaching party!
+                mon.yaw = to_player.x.atan2(to_player.z);
+                continue;
+            }
+            if mon.is_npc {
+                continue;
+            }
+
+            // Pick a nearby connected .WPT patrol target if none active
+            if mon.patrol_target.is_none() {
+                if let Some(graph) = &self.wpt {
+                    if let Some((nearest_idx, _)) = graph
+                        .nodes
+                        .iter()
+                        .enumerate()
+                        .skip(1)
+                        .min_by(|(_, a), (_, b)| {
+                            let da = Vec3::from_array(a.position).distance_squared(mon.position);
+                            let db = Vec3::from_array(b.position).distance_squared(mon.position);
+                            da.total_cmp(&db)
+                        })
+                    {
+                        let neighbors: Vec<usize> = graph
+                            .edges
+                            .iter()
+                            .filter(|e| e.from == nearest_idx)
+                            .map(|e| e.to)
+                            .collect();
+                        if !neighbors.is_empty() {
+                            let pick = neighbors[(mi + (mon.phase_offset as usize)) % neighbors.len()];
+                            let np = Vec3::from_array(graph.nodes[pick].position);
+                            if np.distance(mon.home_pos) < 8500.0 {
+                                mon.patrol_target = Some(np);
+                            }
+                        }
+                    }
+                }
+            }
+
+            if let Some(target) = mon.patrol_target {
+                let delta = Vec3::new(target.x - mon.position.x, 0.0, target.z - mon.position.z);
+                let dist = delta.length();
+                if dist < 240.0 {
+                    // Swap between home post and corridor neighbor
+                    mon.patrol_target = if target.distance(mon.home_pos) > 400.0 {
+                        Some(mon.home_pos)
+                    } else {
+                        None
+                    };
+                } else {
+                    let dir = delta / dist;
+                    mon.position.x += dir.x * patrol_speed;
+                    mon.position.z += dir.z * patrol_speed;
+                    mon.yaw = dir.x.atan2(dir.z);
+                    if let Some(gy) = self.collider.ground_height_at(
+                        mon.position.x,
+                        mon.position.z,
+                        mon.position.y + 600.0,
+                    ) {
+                        let (bmin, _) = mon.mesh.bounds_frame0();
+                        mon.position.y = gy - bmin[1] * mon.scale;
                     }
                 }
             }
@@ -659,6 +771,8 @@ impl World3dRenderer {
             alive: true,
             mesh,
             position: grounded_pos,
+            home_pos: grounded_pos,
+            patrol_target: None,
             yaw,
             scale,
             phase_offset,
@@ -795,7 +909,9 @@ impl World3dRenderer {
                     bucket.push(WorldVertex {
                         pos,
                         normal,
-                        uv: [uv[0], 1.0 - uv[1]],
+                        // Wizardry 8 .PVL UVs use Direct3D/wgpu top-down V (0=top, 1=bottom),
+                        // matching `image`'s top-down decoded TGA rows (verified on Droopy_a.tga).
+                        uv: [uv[0], uv[1]],
                         color: [rgb[0], rgb[1], rgb[2], 1.0],
                     });
                 }
@@ -992,7 +1108,7 @@ impl World3dRenderer {
             }
         }
 
-        let prop_cap = (interactables.len() * 72).max(72);
+        let prop_cap = (interactables.len() * 72 + 8 * 72).max(144);
         let prop_init = vec![
             WorldVertex {
                 pos: [0.0; 3],
@@ -1040,6 +1156,7 @@ impl World3dRenderer {
             visited_nodes,
             monsters,
             interactables,
+            projectiles: Vec::new(),
             vertex_buffer,
             prop_vb,
             prop_vert_count: 0,
@@ -1368,6 +1485,25 @@ fn rebuild_interactable_props(queue: &wgpu::Queue, scene: &mut GpuLevelScene, an
                 );
             }
         }
+    }
+    // Render active 3D spell projectile orbs + trailing spark
+    for proj in &scene.projectiles {
+        let p = proj.start.lerp(proj.end, proj.progress);
+        let trail = proj.start.lerp(proj.end, (proj.progress - 0.10).max(0.0));
+        let burst = if proj.progress > 0.80 { 1.6 } else { 1.0 };
+        let c = [proj.color[0], proj.color[1], proj.color[2], 1.0];
+        push_colored_box(
+            &mut scene.prop_scratch,
+            p,
+            Vec3::splat(130.0 * burst),
+            c,
+        );
+        push_colored_box(
+            &mut scene.prop_scratch,
+            trail,
+            Vec3::splat(70.0),
+            [c[0] * 0.85, c[1] * 0.85, c[2] * 0.85, 1.0],
+        );
     }
     scene.prop_vert_count = scene.prop_scratch.len() as u32;
     if !scene.prop_scratch.is_empty() {

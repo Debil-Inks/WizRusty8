@@ -161,6 +161,15 @@ All binary observations below were collected from the shipped GOG Windows instal
 - Verified `SOUND.SLF` lockpicking & lever WAVs (`MISC/LOCK_PIN_FALLING.WAV`, `MISC/LOCK_PICKING_SUCCESS.WAV`, `MISC/LOCK_OPEN_FAIL.WAV`, `MISC/LOCK_FORCING_SUCCESSFUL.WAV`, `MISC/LOCK_FORCING_FAIL.WAV`, `AMBIENTS/SWITCH LEVER 01.WAV`).
 - Verified all 8 RPC dialogue scripts (`NPC_VI.NSF`, `NPC_MYLES.NSF`, `NPC_MADRAS.NSF`, `NPC_SPARKLE.NSF`, `NPC_SAXX.NSF`, `NPC_RFS81A.NSF`, `NPC_URQ.NSF`, `NPC_GLUMPH.NSF`).
 
+## Verified Findings & Gameplay Systems (Milestone 8)
+
+### 21. `.PVL` UV Convention & Non-Colliding Mesh Flags (`flags_low`)
+- Verified on `MONASTERY1.PVL` Mesh `242` (`spanish moss`, `Droopy_a.tga`, `topDownBit == false`, opaque roots on top row after top-down TGA decode): top archway vertices (`y = 2682`) carry `v = 0.04` and bottom hanging edge (`y = 1017`) carries `v = 0.96`. Thus `.PVL` UVs natively match Direct3D/wgpu top-down V (`[u, v]`, no `1.0 - v` flip).
+- Verified `flags_word & 0xff` (`flags_low`) across all 314 meshes of `MONASTERY1.PVL`: `0` (`192` meshes) = solid walls & floors; `1` (`99` meshes) = non-colliding decorative/pass-through meshes (`Droopy_a.tga`, `webs_a.tga`, `edgestone_a.tga`, `clifweeds_a.tga`, `Water.ifl`); `2` (`23` meshes) = untextured helper volumes. `LevelCollider::build` now restricts collision to solid `flags_low == 0` non-foliage architecture so hanging moss, webs, and grass never block movement.
+
+### 22. Clean-Room Milestone 8 Additions
+- Added `crates/wiz8-rules/src/skills.rs` (8 skills + practice-by-doing), Power Level `1–7` scaling & status effects (`Asleep`, `Paralyzed`, `Poisoned`, `Blinded`) in `combat.rs`, `W8RS` v3 backward-compatible save persistence, `.WPT` corridor monster patrol AI, and 3D spell projectile orbs in `world3d.rs`.
+
 ## Open Unknowns for Future Milestones
 - `.PVL` placed triggers/switches/zone-portal geometry & automatic level transitions.
 - `.OCT` octree spatial partitioning & frustum/portal visibility culling.

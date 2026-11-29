@@ -1,8 +1,10 @@
 //! Character & 6-slot Party model for clean-room Wizardry 8 gameplay.
 
+use crate::combat::StatusEffect;
 use crate::inventory::{Equipment, EquipmentSlot, InventoryItem};
 use crate::professions::Profession;
 use crate::races::{Gender, Race};
+use crate::skills::{SkillKind, Skills};
 
 pub const MAX_PARTY_SIZE: usize = 6;
 pub const STARTING_BONUS_POINTS: u16 = 45;
@@ -121,6 +123,9 @@ pub struct Character {
     pub xp: u32,
     pub attributes: Attributes,
     pub bonus_points: u16,
+    pub skills: Skills,
+    pub skill_points: u16,
+    pub status: Option<(StatusEffect, u8)>,
     pub portrait_variant: usize,
     pub hp: i32,
     pub max_hp: i32,
@@ -148,6 +153,9 @@ impl Character {
             xp: 0,
             attributes: race.base_attributes(gender),
             bonus_points: STARTING_BONUS_POINTS,
+            skills: Skills::for_profession(profession),
+            skill_points: 6,
+            status: None,
             portrait_variant,
             hp: 1,
             max_hp: 1,
@@ -178,16 +186,31 @@ impl Character {
         while self.xp >= self.next_level_xp() {
             self.level += 1;
             self.bonus_points += 6;
+            self.skill_points += 9;
             self.recalculate_vitals();
             leveled = true;
         }
         leveled
     }
 
+    pub fn spend_skill_point(&mut self, kind: SkillKind) -> bool {
+        if self.skill_points == 0 {
+            return false;
+        }
+        let cur = self.skills.get(kind);
+        if cur >= 100 {
+            return false;
+        }
+        *self.skills.get_mut(kind) = cur + 1;
+        self.skill_points -= 1;
+        true
+    }
+
     pub fn rest_full(&mut self) {
         self.hp = self.max_hp;
         self.stamina = self.max_stamina;
         self.sp = self.max_sp;
+        self.status = None;
     }
 
     pub fn set_race_and_gender(&mut self, race: Race, gender: Gender) {
@@ -224,6 +247,7 @@ impl Character {
             self.bonus_points = STARTING_BONUS_POINTS;
         }
         self.equipment = default_equipment_for(profession);
+        self.skills = Skills::for_profession(profession);
         self.auto_spend_for_profession(profession);
         self.recalculate_vitals();
     }
@@ -571,6 +595,7 @@ mod tests {
             speed: 25,
             xp_reward: 600,
             gold_reward: 45,
+            status: None,
         }];
         let mut combat = CombatState::start(&party, foes, None, 12345);
         for _ in 0..10 {

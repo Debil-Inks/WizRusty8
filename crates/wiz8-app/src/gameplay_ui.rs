@@ -11,8 +11,8 @@ use crate::rpg_ui::{
 use wiz8_formats::nsf::NsfScript;
 use wiz8_render::ui2d::{Ui2dRenderer, UiDrawCall};
 use wiz8_rules::{
-    find_rpc_for_nsf, CombatOutcome, CombatSpell, CombatState, EquipmentSlot, LockpickOutcome,
-    LockpickState, Party, QuestJournal, QuestStatus,
+    find_rpc_for_nsf, AttributeKind, CombatOutcome, CombatState, EquipmentSlot, LockpickOutcome,
+    LockpickState, Party, QuestJournal, QuestStatus, SkillKind,
 };
 
 /// Active `.NSF` NPC dialogue state.
@@ -344,8 +344,8 @@ pub fn build_combat_modal<'a>(
 
     let hdr = match combat.outcome {
         CombatOutcome::Ongoing => format!(
-            "PHASE COMBAT - ROUND {}   [Enter: Execute Round | Tab: Target]",
-            combat.round
+            "PHASE COMBAT - RND {} | Spell Power PL{} (+/-)  [Enter: Go | Tab: Target]",
+            combat.round, combat.power_level
         ),
         CombatOutcome::Victory {
             xp_each,
@@ -383,11 +383,15 @@ pub fn build_combat_modal<'a>(
         }
         let marker = if is_target { ">" } else { " " };
         let status = if e.is_alive() {
-            format!("HP {:>3}/{:<3}  AC {:>2}", e.hp, e.max_hp, e.armor_class)
+            let st_tag = match e.status {
+                Some((eff, _)) => format!(" [{}]", eff.tag()),
+                None => String::new(),
+            };
+            format!("HP {:>3}/{:<3} AC {:>2}{}", e.hp, e.max_hp, e.armor_class, st_tag)
         } else {
             "SLAIN".to_string()
         };
-        let row = format!("{marker} #{}: {:<26} {}", i + 1, e.name, status);
+        let row = format!("{marker} #{}: {:<22} {}", i + 1, e.name, status);
         Ui2dRenderer::push_text_shadow(
             draws,
             &assets.font_small,
@@ -408,13 +412,10 @@ pub fn build_combat_modal<'a>(
     // 2. Party Action Planner
     ui.push_panel(draws, 24.0, 152.0, 496.0, 146.0, COL_PANEL_BG, COL_BORDER);
     let planner_hdr = if let Some(h) = party.members.get(combat.active_hero) {
-        let atk_sp = CombatSpell::default_offensive_for(h.profession.spell_school())
-            .map(|s| format!("{}({}SP)", s.name(), s.sp_cost()))
-            .unwrap_or_else(|| "-".to_string());
-        let sup_sp = CombatSpell::default_support_for(h.profession.spell_school())
-            .map(|s| format!("{}({}SP)", s.name(), s.sp_cost()))
-            .unwrap_or_else(|| "-".to_string());
-        format!("PLAN [{}]: A Atk | S {} | D {} | V Def | Q Pot | L Flee", h.name, atk_sp, sup_sp)
+        format!(
+            "PLAN [{}]: A Atk | S Cycle Off-Spell | D Support | +/- PL{} | V Def | Q Pot | L Flee",
+            h.name, combat.power_level
+        )
     } else {
         "PARTY ORDERS:".to_string()
     };
@@ -663,4 +664,134 @@ pub fn build_lockpick_modal<'a>(
         "Keys 1-5 / Click Pin: Pick | D: Disarm Trap | X: Force Lock | Esc: Leave"
     };
     Ui2dRenderer::push_text_shadow(draws, &assets.font_small, 72.0, 358.0, 1.0, COL_CYAN, footer);
+}
+
+/// Renders the Skills & Manual Level-Up Point Allocation modal (`Z` key -> `WorldOverlay::Skills`).
+pub fn build_skills_levelup_modal<'a>(
+    draws: &mut Vec<UiDrawCall<'a>>,
+    ui: &'a Ui2dRenderer,
+    assets: &'a RpgUiAssets,
+    party: &Party,
+    selected_slot: usize,
+    selected_row: usize,
+) {
+    ui.push_panel(draws, 16.0, 36.0, 512.0, 428.0, COL_PANEL_DARK, COL_GOLD);
+    Ui2dRenderer::push_text_shadow(
+        draws,
+        &assets.font_small,
+        26.0,
+        46.0,
+        1.0,
+        COL_GOLD,
+        "SKILLS & LEVEL-UP SHEET  [1-6 Hero | Up/Dn Select | Enter/Click +1 | Z/Esc Close]",
+    );
+
+    let Some(hero) = party.members.get(selected_slot) else {
+        return;
+    };
+
+    // Hero summary header
+    ui.push_panel(draws, 24.0, 66.0, 496.0, 54.0, COL_PANEL_BG, COL_BORDER);
+    let title = format!(
+        "{} - Lvl {} {} {}   XP: {}/{}",
+        hero.name,
+        hero.level,
+        hero.race.name(),
+        hero.profession.name(),
+        hero.xp,
+        hero.next_level_xp()
+    );
+    Ui2dRenderer::push_text_shadow(draws, &assets.font_large, 34.0, 72.0, 1.0, COL_CREAM, &title);
+    let pts = format!(
+        "Unspent Attribute Pts: {}   |   Unspent Skill Pts: {}   |   School: {}",
+        hero.bonus_points,
+        hero.skill_points,
+        hero.profession.spell_school().label()
+    );
+    Ui2dRenderer::push_text_shadow(
+        draws,
+        &assets.font_small,
+        34.0,
+        98.0,
+        1.0,
+        if hero.bonus_points > 0 || hero.skill_points > 0 {
+            COL_GREEN
+        } else {
+            COL_CYAN
+        },
+        &pts,
+    );
+
+    // Left panel: Attributes (rows 0..7)
+    ui.push_panel(draws, 24.0, 128.0, 224.0, 294.0, COL_PANEL_BG, COL_BORDER);
+    Ui2dRenderer::push_text_shadow(
+        draws,
+        &assets.font_small,
+        34.0,
+        136.0,
+        1.0,
+        COL_GOLD,
+        "ATTRIBUTES (+1 per pt)",
+    );
+    for (i, &kind) in AttributeKind::ALL.iter().enumerate() {
+        let y = 160.0 + (i as f32) * 26.0;
+        let sel = selected_row == i;
+        if sel {
+            draws.push(ui.rect(28.0, y - 3.0, 216.0, 21.0, COL_HIGHLIGHT));
+        }
+        let val = hero.attributes.get(kind);
+        let mark = if sel { ">" } else { " " };
+        let line = format!("{mark} {:<13} {:>3}", kind.label(), val);
+        Ui2dRenderer::push_text_shadow(
+            draws,
+            &assets.font_small,
+            32.0,
+            y,
+            1.0,
+            if sel { COL_GOLD } else { COL_CREAM },
+            &line,
+        );
+    }
+
+    // Right panel: Skills (rows 7..15)
+    ui.push_panel(draws, 256.0, 128.0, 264.0, 294.0, COL_PANEL_BG, COL_BORDER);
+    Ui2dRenderer::push_text_shadow(
+        draws,
+        &assets.font_small,
+        266.0,
+        136.0,
+        1.0,
+        COL_GOLD,
+        "SKILLS (Practice + Level-Up)",
+    );
+    for (i, &kind) in SkillKind::ALL.iter().enumerate() {
+        let row_idx = 7 + i;
+        let y = 160.0 + (i as f32) * 26.0;
+        let sel = selected_row == row_idx;
+        if sel {
+            draws.push(ui.rect(260.0, y - 3.0, 256.0, 21.0, COL_HIGHLIGHT));
+        }
+        let val = hero.skills.get(kind);
+        let mark = if sel { ">" } else { " " };
+        let line = format!("{mark} {:<15} {:>3}/100", kind.label(), val);
+        Ui2dRenderer::push_text_shadow(
+            draws,
+            &assets.font_small,
+            264.0,
+            y,
+            1.0,
+            if sel { COL_GREEN } else { COL_CREAM },
+            &line,
+        );
+    }
+
+    Ui2dRenderer::push_text_shadow(
+        draws,
+        &assets.font_small,
+        26.0,
+        434.0,
+        1.0,
+        COL_MUTED,
+        "Tip: Combat hits, spells, and lockpicking also raise skills automatically!",
+    );
 }

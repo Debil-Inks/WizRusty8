@@ -1,5 +1,5 @@
 ====================================================================
-  WizRusty8 — Controls & Launch Guide (Milestone 7)
+  WizRusty8 — Controls & Launch Guide (Milestone 8)
 ====================================================================
 
 LAUNCH COMMANDS (PowerShell in d:\AntigravityFolder\Wizardry8Redo)
@@ -62,8 +62,10 @@ PARTY CREATION CONTROLS (6-HERO ROSTER BUILDER)
   M                    Mute / unmute soundtrack & sound effects
   Esc                  Close active overlay / Return to Main Menu
 
-MILESTONE 4–7 GAMEPLAY: QUESTS, LOCKPICKING, RPCs, AUTOMAP, SHOPS & COMBAT
+MILESTONE 4–8 GAMEPLAY: SKILLS, SPELLS PL1-7, QUESTS, LOCKS, RPCs & SHOPS
 --------------------------------------------------------------------
+  Z                    Open Skills & Level-Up Sheet (1-6 Hero, Click or
+                       Up/Down + Enter to spend Attribute & Skill points!)
   L                    Open Quest Journal & FACT.DBS Story Ledger
   Tab                  Toggle Corner Minimap ON / OFF (live .WPT radar)
   V                    Toggle Full-Screen Tactical Automap (+ / - or Wheel Zoom)
@@ -87,15 +89,18 @@ MILESTONE 4–7 GAMEPLAY: QUESTS, LOCKPICKING, RPCs, AUTOMAP, SHOPS & COMBAT
 
 PHASE-BASED COMBAT CONTROLS (WHEN IN COMBAT)
 --------------------------------------------------------------------
-  1 - 6                Select Hero to plan orders
-  Tab                  Cycle targeted enemy
+  1 - 6 (or Click)     Select Hero to plan orders
+  Tab (or Click Foe)   Cycle targeted enemy
   A                    Order Hero: Melee / Weapon Attack
-  S                    Order Hero: Cast Offensive Spell (Energy Blast/Frost/Fireball)
-  D                    Order Hero: Cast Support Spell (Heal Wounds / Bless)
+  S                    Cycle Offensive/Control Spells (Energy Blast, Frost,
+                       Acid Splash [Poison], Magic Missiles, Fireball,
+                       Sleep, Paralyze)
+  D                    Cycle Support Spells (Heal Wounds, Bless, Cure Poison)
+  + / - (Left / Right) Adjust Spell Power Level 1..7 (scales SP & potency!)
   V                    Order Hero: Defend (+6 AC for the round)
   Q                    Order Hero: Drink Healing Potion from backpack
   L                    Order Hero: Attempt to Flee combat
-  Enter / Space        Execute Initiative-Ordered Round (or finish after victory)
+  Enter / Space        Execute Initiative-Ordered Round (launches 3D spell orbs!)
 
 PARTY & DATABASE BROWSER OVERLAYS
 --------------------------------------------------------------------

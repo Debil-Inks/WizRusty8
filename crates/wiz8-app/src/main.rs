@@ -5,7 +5,7 @@ mod rpg_ui;
 use clap::Parser;
 use gameplay_ui::{
     build_combat_modal, build_dialogue_modal, build_inventory_modal, build_lockpick_modal,
-    build_quest_journal_modal, push_world_prompts, DialogueSession,
+    build_quest_journal_modal, build_skills_levelup_modal, push_world_prompts, DialogueSession,
 };
 use glam::Vec3;
 use map_shop_ui::{
@@ -46,7 +46,7 @@ use wiz8_render::world3d::{FlyCamera, GpuLevelScene, InteractableKind, World3dRe
 use wiz8_rules::{
     find_rpc_for_nsf, AttributeKind, CombatEnemy, CombatOutcome, CombatSpell, CombatState,
     InventoryItem, LockpickOutcome, LockpickState, Party, PlannedAction, QuestJournal,
-    SaveSnapshot,
+    SaveSnapshot, SkillKind,
 };
 use wiz8_vfs::Wiz8Vfs;
 
@@ -135,6 +135,7 @@ struct Wiz8App {
     shop_state: ShopUiState,
     journal: QuestJournal,
     lockpick: Option<(usize, LockpickState)>,
+    skills_row: usize,
     combat: Option<CombatState>,
     dialogue: Option<DialogueSession>,
     selected_bp_idx: usize,
@@ -184,6 +185,7 @@ impl Wiz8App {
             shop_state: ShopUiState::default(),
             journal: QuestJournal::new(),
             lockpick: None,
+            skills_row: 0,
             combat: None,
             dialogue: None,
             selected_bp_idx: 0,
@@ -877,6 +879,7 @@ impl Wiz8App {
             speed: 35,
             xp_reward: xp,
             gold_reward: gold,
+            status: None,
         }];
         // Add a companion enemy for authentic Wizardry 8 group skirmishes!
         enemies.push(CombatEnemy {
@@ -890,6 +893,7 @@ impl Wiz8App {
             speed: 30,
             xp_reward: xp * 3 / 4,
             gold_reward: gold / 2,
+            status: None,
         });
 
         let loot = self.pick_real_loot_item();
@@ -1182,11 +1186,11 @@ impl Wiz8App {
                 Ui2dRenderer::push_text_shadow(
                     &mut draws,
                     &gpu.rpg_ui.font_small,
-                    78.0,
+                    72.0,
                     456.0,
                     1.0,
                     rpg_ui::COL_GOLD,
-                    "WizRusty8 M7 | PVL Doors, Lockpicking, Quest Journal, RPCs & Dynamic Lights",
+                    "WizRusty8 M8 | Spells PL1-7, Skills, Patrols, 3D VFX, Quests & Locks",
                 );
                 gpu.ui.render(
                     &gpu.device,
@@ -1213,6 +1217,11 @@ impl Wiz8App {
                 let mut level_name = String::from("World");
                 if let Some(scene) = &mut gpu.scene {
                     level_name = scene.name.clone();
+                    if self.ui_state.overlay == WorldOverlay::None
+                        || self.ui_state.overlay == WorldOverlay::Combat
+                    {
+                        scene.update_actors_and_vfx(self.camera.position, dt);
+                    }
                     gpu.world.render(
                         &gpu.queue,
                         &mut encoder,
@@ -1281,6 +1290,16 @@ impl Wiz8App {
                             &gpu.ui,
                             &gpu.rpg_ui,
                             &self.journal,
+                        );
+                    }
+                    WorldOverlay::Skills => {
+                        build_skills_levelup_modal(
+                            &mut overlay_draws,
+                            &gpu.ui,
+                            &gpu.rpg_ui,
+                            &self.party,
+                            self.ui_state.selected_slot,
+                            self.skills_row,
                         );
                     }
                     WorldOverlay::Lockpick => {
@@ -1644,19 +1663,30 @@ impl ApplicationHandler for Wiz8App {
                                             KeyCode::KeyS if fresh => {
                                                 if let Some(c) = &mut self.combat {
                                                     if let Some(h) = self.party.members.get(c.active_hero) {
-                                                        if let Some(mut spell) =
-                                                            CombatSpell::default_offensive_for(
-                                                                h.profession.spell_school(),
-                                                            )
-                                                        {
-                                                            if h.level >= 2 && h.sp >= CombatSpell::Fireball.sp_cost() {
-                                                                spell = CombatSpell::Fireball;
-                                                            }
+                                                        if h.max_sp > 0 {
+                                                            let cur = match c.planned.get(c.active_hero) {
+                                                                Some(PlannedAction::CastSpell { spell, .. })
+                                                                    if spell.is_offensive() =>
+                                                                {
+                                                                    Some(*spell)
+                                                                }
+                                                                _ => None,
+                                                            };
+                                                            let next_sp = match cur {
+                                                                Some(s) => CombatSpell::next_offensive(Some(s)),
+                                                                None => CombatSpell::default_offensive_for(
+                                                                    h.profession.spell_school(),
+                                                                )
+                                                                .unwrap_or(CombatSpell::EnergyBlast),
+                                                            };
                                                             let t = c.selected_target;
-                                                            c.set_hero_action(
-                                                                &self.party,
-                                                                PlannedAction::CastSpell { spell, target: t },
-                                                            );
+                                                            let pl = c.power_level;
+                                                            c.set_hero_spell_stay(PlannedAction::CastSpell {
+                                                                spell: next_sp,
+                                                                power: pl,
+                                                                target: t,
+                                                            });
+                                                            self.audio.play_sfx(&self.vfs, SfxKind::UiClick);
                                                         }
                                                     }
                                                 }
@@ -1664,17 +1694,41 @@ impl ApplicationHandler for Wiz8App {
                                             KeyCode::KeyD if fresh => {
                                                 if let Some(c) = &mut self.combat {
                                                     if let Some(h) = self.party.members.get(c.active_hero) {
-                                                        if let Some(spell) =
-                                                            CombatSpell::default_support_for(
-                                                                h.profession.spell_school(),
-                                                            )
-                                                        {
-                                                            c.set_hero_action(
-                                                                &self.party,
-                                                                PlannedAction::CastSpell { spell, target: 0 },
-                                                            );
+                                                        if h.max_sp > 0 {
+                                                            let cur = match c.planned.get(c.active_hero) {
+                                                                Some(PlannedAction::CastSpell { spell, .. })
+                                                                    if !spell.is_offensive() =>
+                                                                {
+                                                                    Some(*spell)
+                                                                }
+                                                                _ => None,
+                                                            };
+                                                            let next_sp = match cur {
+                                                                Some(s) => CombatSpell::next_support(Some(s)),
+                                                                None => CombatSpell::default_support_for(
+                                                                    h.profession.spell_school(),
+                                                                )
+                                                                .unwrap_or(CombatSpell::HealWounds),
+                                                            };
+                                                            let pl = c.power_level;
+                                                            c.set_hero_spell_stay(PlannedAction::CastSpell {
+                                                                spell: next_sp,
+                                                                power: pl,
+                                                                target: 0,
+                                                            });
+                                                            self.audio.play_sfx(&self.vfs, SfxKind::UiClick);
                                                         }
                                                     }
+                                                }
+                                            }
+                                            KeyCode::Equal | KeyCode::ArrowRight if fresh => {
+                                                if let Some(c) = &mut self.combat {
+                                                    c.adjust_power_level(1);
+                                                }
+                                            }
+                                            KeyCode::Minus | KeyCode::ArrowLeft if fresh => {
+                                                if let Some(c) = &mut self.combat {
+                                                    c.adjust_power_level(-1);
                                                 }
                                             }
                                             KeyCode::KeyV if fresh => {
@@ -1697,13 +1751,33 @@ impl ApplicationHandler for Wiz8App {
                                                 if outcome != Some(CombatOutcome::Ongoing) {
                                                     self.finish_combat_overlay();
                                                 } else if let Some(c) = &mut self.combat {
-                                                    let (wsfx, msfx, lvlup) =
-                                                        c.execute_round(&mut self.party);
-                                                    if lvlup {
+                                                    let fx = c.execute_round(&mut self.party);
+                                                    // Launch glowing 3D spell projectile orb in the live 3D arena!
+                                                    if let Some(vfx_col) = fx.spell_vfx_color {
+                                                        let start = self.camera.position
+                                                            + self.camera.forward() * 220.0
+                                                            - Vec3::new(0.0, 140.0, 0.0);
+                                                        let target_actor = c
+                                                            .enemies
+                                                            .get(c.selected_target)
+                                                            .and_then(|e| e.scene_actor_idx);
+                                                        if let Some(scene) = self
+                                                            .gpu
+                                                            .as_mut()
+                                                            .and_then(|g| g.scene.as_mut())
+                                                        {
+                                                            let end = target_actor
+                                                                .and_then(|ai| scene.monsters.get(ai))
+                                                                .map(|m| m.position + Vec3::new(0.0, 520.0, 0.0))
+                                                                .unwrap_or(start + self.camera.forward() * 2600.0);
+                                                            scene.spawn_spell_projectile(start, end, vfx_col);
+                                                        }
+                                                    }
+                                                    if fx.leveled_up {
                                                         self.audio.play_sfx(&self.vfs, SfxKind::LevelUp);
-                                                    } else if msfx {
+                                                    } else if fx.magic_sfx {
                                                         self.audio.play_sfx(&self.vfs, SfxKind::MagicCast);
-                                                    } else if wsfx {
+                                                    } else if fx.weapon_sfx {
                                                         self.audio.play_sfx(&self.vfs, SfxKind::WeaponHit);
                                                     }
                                                 }
@@ -1907,6 +1981,52 @@ impl ApplicationHandler for Wiz8App {
                                         return;
                                     }
 
+                                    // 2e. Active Skills & Level-Up Sheet
+                                    if self.ui_state.overlay == WorldOverlay::Skills {
+                                        if let Some(slot) = slot_from_digit_key(code) {
+                                            if slot < self.party.members.len() {
+                                                self.ui_state.selected_slot = slot;
+                                            }
+                                            return;
+                                        }
+                                        let total_rows = AttributeKind::ALL.len() + SkillKind::ALL.len();
+                                        match code {
+                                            KeyCode::Escape | KeyCode::KeyZ if fresh => {
+                                                self.ui_state.overlay = WorldOverlay::None;
+                                            }
+                                            KeyCode::ArrowDown => {
+                                                self.skills_row = (self.skills_row + 1) % total_rows;
+                                            }
+                                            KeyCode::ArrowUp => {
+                                                self.skills_row =
+                                                    (self.skills_row + total_rows - 1) % total_rows;
+                                            }
+                                            KeyCode::ArrowRight | KeyCode::Equal | KeyCode::Enter
+                                                if fresh =>
+                                            {
+                                                if let Some(hero) =
+                                                    self.party.members.get_mut(self.ui_state.selected_slot)
+                                                {
+                                                    let ok = if self.skills_row < AttributeKind::ALL.len() {
+                                                        hero.adjust_attribute(
+                                                            AttributeKind::ALL[self.skills_row],
+                                                            1,
+                                                        )
+                                                    } else {
+                                                        hero.spend_skill_point(
+                                                            SkillKind::ALL[self.skills_row - 7],
+                                                        )
+                                                    };
+                                                    if ok {
+                                                        self.audio.play_sfx(&self.vfs, SfxKind::UiClick);
+                                                    }
+                                                }
+                                            }
+                                            _ => {}
+                                        }
+                                        return;
+                                    }
+
                                     // 3. Active Inventory & Equipment modal
                                     if self.ui_state.overlay == WorldOverlay::Inventory {
                                         if let Some(slot) = slot_from_digit_key(code) {
@@ -2023,6 +2143,10 @@ impl ApplicationHandler for Wiz8App {
                                         }
                                         KeyCode::KeyL if fresh => {
                                             self.ui_state.toggle_overlay(WorldOverlay::Quests);
+                                            self.audio.play_sfx(&self.vfs, SfxKind::UiClick);
+                                        }
+                                        KeyCode::KeyZ if fresh => {
+                                            self.ui_state.toggle_overlay(WorldOverlay::Skills);
                                             self.audio.play_sfx(&self.vfs, SfxKind::UiClick);
                                         }
                                         KeyCode::KeyJ if fresh => self.open_zone_shop(),
@@ -2316,6 +2440,46 @@ impl ApplicationHandler for Wiz8App {
                                                     d.ask_selected_topic();
                                                     self.audio
                                                         .play_sfx(&self.vfs, SfxKind::UiClick);
+                                                }
+                                            }
+                                            handled_ui = true;
+                                        }
+                                    }
+                                    WorldOverlay::Skills => {
+                                        if (28.0..=244.0).contains(&vx)
+                                            && (156.0..=342.0).contains(&vy)
+                                        {
+                                            let row = ((vy - 156.0) / 26.0) as usize;
+                                            if row < AttributeKind::ALL.len() {
+                                                self.skills_row = row;
+                                                if let Some(h) = self
+                                                    .party
+                                                    .members
+                                                    .get_mut(self.ui_state.selected_slot)
+                                                {
+                                                    if h.adjust_attribute(AttributeKind::ALL[row], 1)
+                                                    {
+                                                        self.audio
+                                                            .play_sfx(&self.vfs, SfxKind::UiClick);
+                                                    }
+                                                }
+                                            }
+                                            handled_ui = true;
+                                        } else if (260.0..=516.0).contains(&vx)
+                                            && (156.0..=368.0).contains(&vy)
+                                        {
+                                            let row = ((vy - 156.0) / 26.0) as usize;
+                                            if row < SkillKind::ALL.len() {
+                                                self.skills_row = 7 + row;
+                                                if let Some(h) = self
+                                                    .party
+                                                    .members
+                                                    .get_mut(self.ui_state.selected_slot)
+                                                {
+                                                    if h.spend_skill_point(SkillKind::ALL[row]) {
+                                                        self.audio
+                                                            .play_sfx(&self.vfs, SfxKind::UiClick);
+                                                    }
                                                 }
                                             }
                                             handled_ui = true;

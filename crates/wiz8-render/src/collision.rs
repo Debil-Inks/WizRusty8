@@ -34,8 +34,24 @@ impl LevelCollider {
         let mut grid: HashMap<(i32, i32), Vec<u32>> = HashMap::new();
 
         for mesh in &level.meshes {
+            // `flags_low == 1` marks decorative/pass-through meshes (hanging moss `Droopy_a.tga`,
+            // cobwebs `webs_a.tga`, cliff vines, weeds, `Water.ifl`).
+            // `flags_low == 2` marks untextured helper/trigger volumes.
+            // Only `flags_low == 0` meshes are solid architectural walls & floors!
+            if mesh.flags_low != 0 {
+                continue;
+            }
             let nv = mesh.positions.len();
-            for v_idx in &mesh.poly_vert_indices {
+            for (pi, v_idx) in mesh.poly_vert_indices.iter().enumerate() {
+                // Also skip any alpha-cutout foliage/cobweb/water polygons even inside flags_low==0
+                let raw_tex = mesh.poly_tex_indices.get(pi).copied().unwrap_or(mesh.single_tex_idx);
+                if raw_tex >= 0 {
+                    if let Some(mat) = level.materials.get(raw_tex as usize) {
+                        if is_pass_through_material(&mat.name, &mat.texture_name) {
+                            continue;
+                        }
+                    }
+                }
                 if v_idx.iter().any(|&i| i < 0 || (i as usize) >= nv) {
                     continue;
                 }
@@ -230,4 +246,20 @@ fn closest_point_on_triangle(p: Vec3, a: Vec3, b: Vec3, c: Vec3) -> Vec3 {
     let v = vb * denom;
     let w = vc * denom;
     a + ab * v + ac * w
+}
+
+fn is_pass_through_material(mat_name: &str, tex_name: &str) -> bool {
+    let m = mat_name.to_ascii_lowercase();
+    let t = tex_name.to_ascii_lowercase();
+    t.ends_with("_a.tga")
+        || t.contains("droopy")
+        || t.contains("webs")
+        || t.contains("weed")
+        || t.contains("vine")
+        || t.contains("water")
+        || m.contains("moss")
+        || m.contains("web")
+        || m.contains("vine")
+        || m.contains("weed")
+        || m.contains("water")
 }

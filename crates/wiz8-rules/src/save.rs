@@ -8,12 +8,13 @@ use crate::inventory::{Equipment, InventoryItem};
 use crate::party::{Attributes, Character, Party};
 use crate::professions::Profession;
 use crate::races::{Gender, Race};
+use crate::skills::Skills;
 use std::collections::HashSet;
 use std::fs;
 use std::path::Path;
 
 pub const SAVE_MAGIC: &[u8; 4] = b"W8RS";
-pub const SAVE_VERSION: u32 = 2;
+pub const SAVE_VERSION: u32 = 3;
 
 #[derive(Debug, Clone)]
 pub struct SaveSnapshot {
@@ -74,6 +75,8 @@ impl SaveSnapshot {
             put_opt_item(&mut out, c.equipment.weapon.as_ref());
             put_opt_item(&mut out, c.equipment.offhand.as_ref());
             put_opt_item(&mut out, c.equipment.armor.as_ref());
+            out.extend_from_slice(&c.skills.to_array());
+            put_u16(&mut out, c.skill_points);
         }
 
         put_u32(&mut out, self.party.backpack.len() as u32);
@@ -104,7 +107,7 @@ impl SaveSnapshot {
             return Err("Invalid save magic (expected W8RS)".to_string());
         }
         let ver = r.u32()?;
-        if ver != 1 && ver != SAVE_VERSION {
+        if ver < 1 || ver > SAVE_VERSION {
             return Err(format!("Unsupported save version {ver}"));
         }
 
@@ -148,6 +151,14 @@ impl SaveSnapshot {
                 offhand: r.opt_item()?,
                 armor: r.opt_item()?,
             };
+            let (skills, skill_points) = if ver >= 3 {
+                let s = r.take(8)?;
+                let sk = Skills::from_array([s[0], s[1], s[2], s[3], s[4], s[5], s[6], s[7]]);
+                let sp_pts = r.u16()?;
+                (sk, sp_pts)
+            } else {
+                (Skills::for_profession(profession), 6)
+            };
             members.push(Character {
                 name,
                 race,
@@ -157,6 +168,9 @@ impl SaveSnapshot {
                 xp,
                 attributes,
                 bonus_points,
+                skills,
+                skill_points,
+                status: None,
                 portrait_variant,
                 hp,
                 max_hp,

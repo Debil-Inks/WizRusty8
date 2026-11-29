@@ -204,13 +204,14 @@ pub fn best_lockpicker(party: &Party) -> (usize, i32) {
             continue;
         }
         let class_bonus = match h.profession {
-            Profession::Rogue | Profession::Gadgeteer => 22,
-            Profession::Bard | Profession::Ninja | Profession::Ranger => 14,
-            _ => 4,
+            Profession::Rogue | Profession::Gadgeteer => 14,
+            Profession::Bard | Profession::Ninja | Profession::Ranger => 8,
+            _ => 2,
         };
-        let score = (h.attributes.dexterity as i32 + h.attributes.senses as i32) / 3
+        let score = (h.attributes.dexterity as i32 + h.attributes.senses as i32) / 4
+            + h.skills.locks_and_traps as i32
             + class_bonus
-            + (h.level as i32 * 4);
+            + (h.level as i32 * 3);
         if score > best_score {
             best_score = score;
             best_i = i;

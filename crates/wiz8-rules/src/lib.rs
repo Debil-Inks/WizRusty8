@@ -10,8 +10,11 @@ pub mod quests;
 pub mod races;
 pub mod rpc;
 pub mod save;
+pub mod skills;
 
-pub use combat::{CombatEnemy, CombatOutcome, CombatSpell, CombatState, PlannedAction};
+pub use combat::{
+    CombatEnemy, CombatOutcome, CombatSpell, CombatState, PlannedAction, RoundEffects, StatusEffect,
+};
 pub use inventory::{Equipment, EquipmentSlot, InventoryItem};
 pub use lockpick::{LockpickOutcome, LockpickState, TrapKind};
 pub use party::{AttributeKind, Attributes, Character, Party};
@@ -20,3 +23,4 @@ pub use quests::{QuestEntry, QuestJournal, QuestStatus};
 pub use races::{Gender, Race, Resistances};
 pub use rpc::{find_rpc_for_nsf, RpcTemplate, ICONIC_RPCS};
 pub use save::SaveSnapshot;
+pub use skills::{SkillKind, Skills};

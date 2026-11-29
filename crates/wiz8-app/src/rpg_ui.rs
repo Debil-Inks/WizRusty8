@@ -37,6 +37,7 @@ pub enum WorldOverlay {
     Shop,
     Automap,
     Quests,
+    Skills,
     Lockpick,
     Combat,
     Help,
@@ -540,10 +541,10 @@ pub fn build_world_overlay_draws<'a>(
 
     // 1. Compact HUD: top status strip + classic right-edge 6-portrait party sidebar
     if state.show_hud {
-        ui.push_panel(&mut draws, 8.0, 6.0, 520.0, 22.0, [0.04, 0.04, 0.06, 0.72], COL_BORDER);
+        ui.push_panel(&mut draws, 8.0, 6.0, 516.0, 22.0, [0.04, 0.04, 0.06, 0.78], COL_BORDER);
         let mode = if walk_mode { "WALK" } else { "FLY" };
         let bar = format!(
-            "{} [{}] {}g | [F]Act [L]Quests [J]Shop [Tab/V]Map [K]Fight [T]Talk [H]Help",
+            "{} [{}] {}g | F:Act L:Quest J:Shop V:Map K:Fight T:Talk H:Help",
             level_name.rsplit('/').next().unwrap_or(level_name).trim_end_matches(".PVL"),
             mode,
             party.gold
@@ -551,7 +552,7 @@ pub fn build_world_overlay_draws<'a>(
         Ui2dRenderer::push_text_shadow(
             &mut draws,
             &assets.font_small,
-            14.0,
+            13.0,
             11.0,
             1.0,
             COL_GOLD,
@@ -560,61 +561,71 @@ pub fn build_world_overlay_draws<'a>(
 
         // Classic Wizardry 8 right-edge party strip (6 portrait cards)
         for (i, hero) in party.members.iter().enumerate() {
-            let x = 536.0;
+            let x = 530.0;
             let y = 6.0 + (i as f32) * 78.0;
             let sel = i == state.selected_slot;
             ui.push_panel(
                 &mut draws,
                 x,
                 y,
-                96.0,
+                104.0,
                 72.0,
-                [0.04, 0.04, 0.06, 0.80],
+                [0.04, 0.04, 0.06, 0.84],
                 if sel { COL_GOLD } else { [0.42, 0.36, 0.24, 0.85] },
             );
             if let Some(port) = assets.portrait_for(hero) {
-                draws.push(UiDrawCall::sprite(port, x + 4.0, y + 4.0, 38.0, 46.0));
+                draws.push(UiDrawCall::sprite(port, x + 4.0, y + 4.0, 36.0, 44.0));
             }
+            let short_name: String = hero.name.chars().take(9).collect();
             Ui2dRenderer::push_text_shadow(
                 &mut draws,
                 &assets.font_small,
-                x + 46.0,
+                x + 43.0,
                 y + 6.0,
                 1.0,
                 COL_CREAM,
-                &hero.name,
+                &short_name,
             );
+            let short_class: String = hero.profession.name().chars().take(9).collect();
             Ui2dRenderer::push_text_shadow(
                 &mut draws,
                 &assets.font_small,
-                x + 46.0,
+                x + 43.0,
                 y + 20.0,
                 1.0,
                 COL_MUTED,
-                hero.profession.name(),
+                &short_class,
             );
-            let hp_txt = format!("HP {}", hero.hp);
+            let hp_txt = if hero.bonus_points > 0 || hero.skill_points > 0 {
+                format!("HP {} +", hero.hp)
+            } else {
+                format!("HP {}", hero.hp)
+            };
             Ui2dRenderer::push_text_shadow(
                 &mut draws,
                 &assets.font_small,
-                x + 46.0,
+                x + 43.0,
                 y + 34.0,
                 1.0,
-                COL_GREEN,
+                if hero.bonus_points > 0 || hero.skill_points > 0 {
+                    COL_GOLD
+                } else {
+                    COL_GREEN
+                },
                 &hp_txt,
             );
             // HP & SP mini bars
             let hp_frac = (hero.hp as f32 / hero.max_hp.max(1) as f32).clamp(0.0, 1.0);
-            draws.push(ui.rect(x + 4.0, y + 54.0, 88.0, 5.0, [0.18, 0.05, 0.05, 0.9]));
-            draws.push(ui.rect(x + 4.0, y + 54.0, 88.0 * hp_frac, 5.0, [0.22, 0.78, 0.32, 0.95]));
+            draws.push(ui.rect(x + 4.0, y + 54.0, 96.0, 5.0, [0.18, 0.05, 0.05, 0.9]));
+            draws.push(ui.rect(x + 4.0, y + 54.0, 96.0 * hp_frac, 5.0, [0.22, 0.78, 0.32, 0.95]));
             let sp_frac = if hero.max_sp > 0 {
                 (hero.sp as f32 / hero.max_sp as f32).clamp(0.0, 1.0)
             } else {
                 0.0
             };
-            draws.push(ui.rect(x + 4.0, y + 62.0, 88.0, 4.0, [0.06, 0.08, 0.20, 0.9]));
+            draws.push(ui.rect(x + 4.0, y + 62.0, 96.0, 4.0, [0.06, 0.08, 0.20, 0.9]));
             if sp_frac > 0.0 {
-                draws.push(ui.rect(x + 4.0, y + 62.0, 88.0 * sp_frac, 4.0, [0.28, 0.62, 0.96, 0.95]));
+                draws.push(ui.rect(x + 4.0, y + 62.0, 96.0 * sp_frac, 4.0, [0.28, 0.62, 0.96, 0.95]));
             }
         }
     }
@@ -627,6 +638,7 @@ pub fn build_world_overlay_draws<'a>(
         | WorldOverlay::Shop
         | WorldOverlay::Automap
         | WorldOverlay::Quests
+        | WorldOverlay::Skills
         | WorldOverlay::Lockpick
         | WorldOverlay::Combat => {}
         WorldOverlay::Party => {
@@ -931,16 +943,18 @@ fn build_help_modal<'a>(
         "W/A/S/D + Drag      Walk / Strafe / Look (G Walk<->Fly, N Landmark)",
         "[ / ]               Cycle all 34 levels   |   M Mute music/SFX",
         "",
-        "--- MILESTONE 7: PVL DOORS, LOCKPICKING, QUESTS & RPCs ---",
+        "--- MILESTONE 7 & 8: SKILLS, SPELLS PL 1-7, QUESTS, LOCKS & RPCs ---",
+        "Z                   Skills & Level-Up Sheet (Spend Attr/Skill Points)",
         "L                   Quest Journal & FACT.DBS Story Ledger",
-        "F                   Interact (Pick Locked Doors/Chests, Portals, NPCs)",
+        "F                   Interact (Pick Locks, Chests, Portals, NPCs, Foes)",
         "R (in NPC Talk)     Recruit iconic RPCs (Vi, Myles, Madras, Sparkle...)",
+        "K (Combat)          A Atk | S/D Cycle Spells | +/- Power Lvl 1-7 | Enter",
         "",
-        "--- AUTOMAP, SHOPS, COMBAT, INVENTORY & SAVES ---",
+        "--- AUTOMAP, SHOPS, INVENTORY, CAMP & SAVES ---",
         "Tab / V             Toggle Corner Minimap / Full Automap (Wheel Zoom)",
         "J (or S in Talk)    Merchant Buy/Sell Shop (13 NPC.DBS merchants)",
-        "K / T / E / R       Phase Combat / .NSF Talk / Inventory / Camp Rest",
-        "F5 / F9             Quicksave / Quickload (saves/quicksave.w8s)",
+        "T / E / R           .NSF Talk / Inventory & Equip / Camp Rest",
+        "F5 / F9             Quicksave / Quickload (saves/quicksave.w8s v3)",
         "C / P / I / B / O   Party Create / Sheet / Items / Spells / Bestiary",
         "U / H / Esc         Toggle HUD / Toggle Help / Close Overlay",
     ];
