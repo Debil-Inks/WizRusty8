@@ -187,7 +187,7 @@ pub enum InteractableKind {
     ZonePortal { target_level: String },
 }
 
-/// Interactive prop (visible 3D treasure chest or glowing zone exit portal) placed at level waypoints.
+/// Interactive prop (native `.PVL` chest/coffin, textured 3D door, switch, or zone portal).
 #[derive(Debug, Clone)]
 pub struct WorldInteractable {
     pub id: String,
@@ -195,6 +195,10 @@ pub struct WorldInteractable {
     pub kind: InteractableKind,
     pub position: Vec3,
     pub opened: bool,
+    /// True when the `.PVL` level geometry already contains the real 3D chest/coffin mesh.
+    pub has_native_mesh: bool,
+    /// Index into `GpuLevelScene::textures` for textured 3D doors/chests (0 = white fallback).
+    pub tex_idx: usize,
 }
 
 impl AnimatedMonster {
@@ -269,7 +273,7 @@ pub struct GpuLevelScene {
     pub projectiles: Vec<SpellProjectile>,
     vertex_buffer: wgpu::Buffer,
     prop_vb: wgpu::Buffer,
-    prop_vert_count: u32,
+    prop_batches: Vec<DrawBatch>,
     prop_scratch: Vec<WorldVertex>,
     batches: Vec<DrawBatch>,
     textures: Vec<TextureSlot>,
@@ -1013,34 +1017,87 @@ impl World3dRenderer {
             }
         }
 
-        // Place authentic .PVL placed Doors, Safes, Coffins & Switches + Starter Beach Chest + Zone Exit Portal
-        let mut interactables = Vec::new();
-        if is_monastery_start {
-            // Iconic Starter Chest right on the New Game beach ahead of the party!
-            let gy = collider
-                .ground_height_at(69_200.0, 51_500.0, 1200.0)
-                .unwrap_or(280.0);
+        // Helper to resolve an authentic level texture slot for doors, safes, gates & chests
+        let find_level_tex = |keywords: &[&str]| -> usize {
+            for kw in keywords {
+                let kw_low = kw.to_ascii_lowercase();
+                for (mi, mat) in level.materials.iter().enumerate() {
+                    let t = mat.texture_name.to_ascii_lowercase();
+                    let n = mat.name.to_ascii_lowercase();
+                    if (t.contains(&kw_low) || n.contains(&kw_low)) && mat_to_tex.get(mi).copied().unwrap_or(0) != 0 {
+                        return mat_to_tex[mi];
+                    }
+                }
+            }
+            0
+        };
+        let default_chest_tex = find_level_tex(&["treasurechest", "chest", "wood_01", "wood"]);
+        let default_door_tex = find_level_tex(&["door_01", "mon_door", "heavy doors", "front_door", "door"]);
+        let default_gate_tex = find_level_tex(&["wrought_gate", "gate", "prison", "door_01"]);
+        let default_safe_tex = find_level_tex(&["safe_01", "safe_02", "safe", "iron", "door_01"]);
+
+        // 1. Discover REAL modeled treasure chests already inside the .PVL geometry
+        //    (e.g. the iconic wooden Starter Beach Chest in MONASTERY1 at [67970, 550, 52360]!)
+        let mut interactables: Vec<WorldInteractable> = Vec::new();
+        let mut native_chest_centers: Vec<Vec3> = Vec::new();
+        for mesh in &level.meshes {
+            let nv = mesh.positions.len();
+            let mut sum = Vec3::ZERO;
+            let mut cnt = 0usize;
+            for (pi, v_idx) in mesh.poly_vert_indices.iter().enumerate() {
+                let raw_tex = mesh
+                    .poly_tex_indices
+                    .get(pi)
+                    .copied()
+                    .unwrap_or(mesh.single_tex_idx);
+                if raw_tex < 0 {
+                    continue;
+                }
+                let Some(mat) = level.materials.get(raw_tex as usize) else {
+                    continue;
+                };
+                let t = mat.texture_name.to_ascii_lowercase();
+                if t.contains("treasurechest") || t.contains("phoonchest") {
+                    let vi = v_idx[0];
+                    if vi >= 0 && (vi as usize) < nv {
+                        sum += Vec3::from_array(mesh.positions[vi as usize]);
+                        cnt += 1;
+                    }
+                }
+            }
+            if cnt >= 12 {
+                let center = sum / (cnt as f32);
+                // Merge adjacent chest parts (lid + body) within 1400 units into one chest!
+                if !native_chest_centers
+                    .iter()
+                    .any(|p| p.distance(center) < 1400.0)
+                {
+                    native_chest_centers.push(center);
+                }
+            }
+        }
+        for (ci, pos) in native_chest_centers.into_iter().enumerate() {
+            let is_beach_starter =
+                is_monastery_start && pos.x > 64_000.0 && pos.x < 72_000.0 && pos.z > 48_000.0;
+            let name = if is_beach_starter {
+                "Starter Beach Chest".to_string()
+            } else {
+                format!("Treasure Chest #{}", ci + 1)
+            };
             interactables.push(WorldInteractable {
-                id: format!("{pvl_vfs_key}:starter_chest"),
-                name: "Starter Beach Chest".to_string(),
-                kind: InteractableKind::Chest { locked: false },
-                position: Vec3::new(69_200.0, gy, 51_500.0),
+                id: format!("{pvl_vfs_key}:native_chest:{ci}"),
+                name,
+                kind: InteractableKind::Chest {
+                    locked: !is_beach_starter,
+                },
+                position: pos,
                 opened: false,
-            });
-            // Locked Monastery Outer Gate / Relic Lockbox on the beach-to-courtyard path for immediate lockpicking!
-            let gy2 = collider
-                .ground_height_at(69_100.0, 44_200.0, 1500.0)
-                .unwrap_or(520.0);
-            interactables.push(WorldInteractable {
-                id: format!("{pvl_vfs_key}:monastery_gate_lock"),
-                name: "Monastery Gate Lockbox".to_string(),
-                kind: InteractableKind::Chest { locked: true },
-                position: Vec3::new(69_100.0, gy2, 44_200.0),
-                opened: false,
+                has_native_mesh: true,
+                tex_idx: default_chest_tex,
             });
         }
 
-        // Spawn authentic placed .PVL doors, safes, coffins & switches (up to 16 per level)!
+        // 2. Spawn authentic placed .PVL doors, safes, coffins & switches (up to 16 per level)!
         for (pi, prop) in level.props.iter().take(16).enumerate() {
             let gy = collider
                 .ground_height_at(prop.position[0], prop.position[2], prop.position[1] + 600.0)
@@ -1051,10 +1108,26 @@ impl World3dRenderer {
                 || low.contains("prison")
                 || low.contains("coffin")
                 || pi % 2 == 0;
-            let kind = match prop.kind {
-                PvlPropKind::Door => InteractableKind::Door { locked },
-                PvlPropKind::Container => InteractableKind::Chest { locked },
-                PvlPropKind::Switch => InteractableKind::Switch,
+            let (kind, has_native_mesh, tex_idx) = match prop.kind {
+                PvlPropKind::Door => {
+                    let t = if low.contains("wrought") || low.contains("gate") || low.contains("prison") {
+                        default_gate_tex
+                    } else if low.contains("safe") || low.contains("vault") {
+                        default_safe_tex
+                    } else {
+                        default_door_tex
+                    };
+                    (InteractableKind::Door { locked }, false, t)
+                }
+                PvlPropKind::Container => {
+                    let is_coffin_or_safe = low.contains("coffin") || low.contains("safe");
+                    (
+                        InteractableKind::Chest { locked },
+                        is_coffin_or_safe,
+                        if low.contains("safe") { default_safe_tex } else { default_chest_tex },
+                    )
+                }
+                PvlPropKind::Switch => (InteractableKind::Switch, false, default_safe_tex),
             };
             interactables.push(WorldInteractable {
                 id: format!("{pvl_vfs_key}:pvl_prop:{pi}:{}", prop.name),
@@ -1062,12 +1135,14 @@ impl World3dRenderer {
                 kind,
                 position: Vec3::new(prop.position[0], gy, prop.position[2]),
                 opened: false,
+                has_native_mesh,
+                tex_idx,
             });
         }
 
         if let Some(graph) = &wpt {
-            // Also keep 2 waypoint chests if the level had few parsed PVL containers
-            if level.props.len() < 4 {
+            // Only add fallback waypoint chests if the level had zero native chests and few props
+            if interactables.is_empty() {
                 let chest_names = ["Ironbound Supply Chest", "Ancient Relic Coffer"];
                 for (ci, &widx) in [2usize, 5usize].iter().enumerate() {
                     if let Some(node) = graph.nodes.get(widx) {
@@ -1084,6 +1159,8 @@ impl World3dRenderer {
                             kind: InteractableKind::Chest { locked: ci == 1 },
                             position: Vec3::new(node.position[0], gy, node.position[2]),
                             opened: false,
+                            has_native_mesh: false,
+                            tex_idx: default_chest_tex,
                         });
                     }
                 }
@@ -1104,6 +1181,8 @@ impl World3dRenderer {
                     },
                     position: Vec3::new(node.position[0], gy, node.position[2]),
                     opened: false,
+                    has_native_mesh: false,
+                    tex_idx: 0,
                 });
             }
         }
@@ -1159,7 +1238,7 @@ impl World3dRenderer {
             projectiles: Vec::new(),
             vertex_buffer,
             prop_vb,
-            prop_vert_count: 0,
+            prop_batches: Vec::new(),
             prop_scratch: Vec::with_capacity(prop_cap),
             batches,
             textures,
@@ -1292,11 +1371,14 @@ impl World3dRenderer {
             }
         }
 
-        // 3. Visible 3D Treasure Chests & Glowing Zone Portals (uses neutral white fallback tex 0)
-        if scene.prop_vert_count > 0 {
+        // 3. Textured 3D Doors, Subtle Loot Sparkles, Zone Portals & 3D Spell Projectiles
+        if !scene.prop_batches.is_empty() {
             pass.set_vertex_buffer(0, scene.prop_vb.slice(..));
-            pass.set_bind_group(1, scene.textures[0].current_frame(anim_time), &[]);
-            pass.draw(0..scene.prop_vert_count, 0..1);
+            for batch in &scene.prop_batches {
+                let bg = scene.textures[batch.tex_idx].current_frame(anim_time);
+                pass.set_bind_group(1, bg, &[]);
+                pass.draw(batch.vertex_start..batch.vertex_start + batch.vertex_count, 0..1);
+            }
         }
     }
 }
@@ -1393,12 +1475,13 @@ fn push_colored_box(
         ),
     ];
     for (pts, n) in faces {
-        let tris = [pts[0], pts[1], pts[2], pts[0], pts[2], pts[3]];
-        for p in tris {
+        let uvs = [[0.0, 0.0], [1.0, 0.0], [1.0, 1.0], [0.0, 1.0]];
+        let idx_order = [0usize, 1, 2, 0, 2, 3];
+        for idx in idx_order {
             out.push(WorldVertex {
-                pos: p.to_array(),
+                pos: pts[idx].to_array(),
                 normal: n.to_array(),
-                uv: [0.5, 0.5],
+                uv: uvs[idx],
                 color,
             });
         }
@@ -1407,86 +1490,113 @@ fn push_colored_box(
 
 fn rebuild_interactable_props(queue: &wgpu::Queue, scene: &mut GpuLevelScene, anim_time: f32) {
     scene.prop_scratch.clear();
-    let pulse = 0.78 + 0.22 * (anim_time * 3.0).sin();
+    scene.prop_batches.clear();
+    let pulse = 0.80 + 0.20 * (anim_time * 3.0).sin();
+    let bob = (anim_time * 2.6).sin() * 32.0;
+
     for prop in &scene.interactables {
+        let start = scene.prop_scratch.len() as u32;
+        let tex_idx = if prop.tex_idx < scene.textures.len() {
+            prop.tex_idx
+        } else {
+            0
+        };
+        let mut used_tex = tex_idx;
+
         match prop.kind {
             InteractableKind::Chest { locked } => {
-                // Wooden base + golden/amber lid trim (locked chests carry a crimson lock plate)
-                let h = if prop.opened { 120.0 } else { 190.0 };
-                let body_col = if prop.opened {
-                    [0.28, 0.22, 0.16, 1.0]
+                if prop.has_native_mesh {
+                    // Native .PVL chest/coffin is ALREADY modeled & textured in the level!
+                    // Show only a subtle floating golden gem sparkle until looted.
+                    if !prop.opened {
+                        used_tex = 0;
+                        let gem_col = if locked {
+                            [1.0, 0.56 * pulse, 0.20, 1.0]
+                        } else {
+                            [1.0, 0.88 * pulse, 0.35, 1.0]
+                        };
+                        push_colored_box(
+                            &mut scene.prop_scratch,
+                            prop.position + Vec3::new(0.0, 260.0 + bob * 0.5, 0.0),
+                            Vec3::splat(26.0),
+                            gem_col,
+                        );
+                    }
                 } else {
-                    [0.52, 0.34, 0.16, 1.0]
-                };
-                let lid_col = if prop.opened {
-                    [0.36, 0.30, 0.22, 1.0]
-                } else if locked {
-                    [0.95 * pulse, 0.42 * pulse, 0.22, 1.0]
-                } else {
-                    [0.95 * pulse, 0.76 * pulse, 0.24, 1.0]
-                };
-                push_colored_box(
-                    &mut scene.prop_scratch,
-                    prop.position + Vec3::new(0.0, h * 0.5, 0.0),
-                    Vec3::new(220.0, h * 0.5, 145.0),
-                    body_col,
-                );
-                push_colored_box(
-                    &mut scene.prop_scratch,
-                    prop.position + Vec3::new(0.0, h + 30.0, 0.0),
-                    Vec3::new(230.0, 30.0, 155.0),
-                    lid_col,
-                );
+                    // Fallback chest uses authentic level TREASURECHEST / wood TGA texture!
+                    let h = if prop.opened { 120.0 } else { 190.0 };
+                    let tint = if prop.opened {
+                        [0.55, 0.52, 0.48, 1.0]
+                    } else {
+                        [0.95, 0.92, 0.86, 1.0]
+                    };
+                    push_colored_box(
+                        &mut scene.prop_scratch,
+                        prop.position + Vec3::new(0.0, h * 0.5, 0.0),
+                        Vec3::new(220.0, h * 0.5, 145.0),
+                        tint,
+                    );
+                }
             }
             InteractableKind::Door { locked } => {
-                // Tall interactive door/safe marker (shifts open & turns green once unlocked!)
-                let offset = if prop.opened { 240.0 } else { 0.0 };
-                let door_col = if prop.opened {
-                    [0.24, 0.56, 0.32, 1.0]
-                } else if locked {
-                    [0.72 * pulse, 0.26, 0.22, 1.0]
-                } else {
-                    [0.58, 0.44, 0.26, 1.0]
-                };
-                push_colored_box(
-                    &mut scene.prop_scratch,
-                    prop.position + Vec3::new(offset, 420.0, 0.0),
-                    Vec3::new(160.0, 420.0, 45.0),
-                    door_col,
-                );
+                // Closed doors render with authentic Wizardry 8 gate/door/safe TGA texture;
+                // once unlocked/opened, the doorway clears cleanly!
+                if !prop.opened {
+                    let tint = if locked {
+                        [0.88, 0.84, 0.80, 1.0]
+                    } else {
+                        [0.94, 0.92, 0.88, 1.0]
+                    };
+                    push_colored_box(
+                        &mut scene.prop_scratch,
+                        prop.position + Vec3::new(0.0, 480.0, 0.0),
+                        Vec3::new(340.0, 480.0, 28.0),
+                        tint,
+                    );
+                }
             }
             InteractableKind::Switch => {
-                let sw_col = if prop.opened {
-                    [0.30, 0.88, 0.42, 1.0]
+                let tint = if prop.opened {
+                    [0.55, 0.92, 0.62, 1.0]
                 } else {
-                    [0.92 * pulse, 0.68 * pulse, 0.22, 1.0]
+                    [0.95, 0.88, 0.72, 1.0]
                 };
                 push_colored_box(
                     &mut scene.prop_scratch,
-                    prop.position + Vec3::new(0.0, 260.0, 0.0),
-                    Vec3::new(70.0, 260.0, 70.0),
-                    sw_col,
+                    prop.position + Vec3::new(0.0, 220.0, 0.0),
+                    Vec3::new(52.0, 220.0, 52.0),
+                    tint,
                 );
             }
             InteractableKind::ZonePortal { .. } => {
-                // Tall glowing crystalline obelisk + hovering cyan diamond beacon
+                used_tex = 0;
                 push_colored_box(
                     &mut scene.prop_scratch,
                     prop.position + Vec3::new(0.0, 480.0, 0.0),
-                    Vec3::new(110.0, 480.0, 110.0),
+                    Vec3::new(95.0, 480.0, 95.0),
                     [0.22, 0.72 * pulse, 0.96 * pulse, 1.0],
                 );
-                let bob = (anim_time * 2.5).sin() * 45.0;
                 push_colored_box(
                     &mut scene.prop_scratch,
                     prop.position + Vec3::new(0.0, 1120.0 + bob, 0.0),
-                    Vec3::new(140.0, 140.0, 140.0),
+                    Vec3::new(130.0, 130.0, 130.0),
                     [0.65, 0.95 * pulse, 1.0, 1.0],
                 );
             }
         }
+
+        let end = scene.prop_scratch.len() as u32;
+        if end > start {
+            scene.prop_batches.push(DrawBatch {
+                tex_idx: used_tex,
+                vertex_start: start,
+                vertex_count: end - start,
+            });
+        }
     }
-    // Render active 3D spell projectile orbs + trailing spark
+
+    // Active 3D spell projectile orbs + trailing spark (untextured glowing energy)
+    let proj_start = scene.prop_scratch.len() as u32;
     for proj in &scene.projectiles {
         let p = proj.start.lerp(proj.end, proj.progress);
         let trail = proj.start.lerp(proj.end, (proj.progress - 0.10).max(0.0));
@@ -1505,7 +1615,15 @@ fn rebuild_interactable_props(queue: &wgpu::Queue, scene: &mut GpuLevelScene, an
             [c[0] * 0.85, c[1] * 0.85, c[2] * 0.85, 1.0],
         );
     }
-    scene.prop_vert_count = scene.prop_scratch.len() as u32;
+    let proj_end = scene.prop_scratch.len() as u32;
+    if proj_end > proj_start {
+        scene.prop_batches.push(DrawBatch {
+            tex_idx: 0,
+            vertex_start: proj_start,
+            vertex_count: proj_end - proj_start,
+        });
+    }
+
     if !scene.prop_scratch.is_empty() {
         queue.write_buffer(&scene.prop_vb, 0, bytemuck::cast_slice(&scene.prop_scratch));
     }
