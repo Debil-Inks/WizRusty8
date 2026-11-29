@@ -141,6 +141,16 @@ All binary observations below were collected from the shipped GOG Windows instal
   - `bytes[0..2]`: `item_id: u16` (verified across Anna `[55]`, Antone `[85]`, He'Li `[21]`, Braffit `[55]`, Crock `[97]`, Sadok `[94]`, Sgt. Kunar `[103]`, Ferro `[117]`, etc.).
   - `bytes[4]`: stock quantity (`u8`), `bytes[5]`: unlimited/restock flag (`u8 != 0`).
 
+## Verified Findings & Rendering Fixes (Milestone 6)
+
+### 17. `.PVL` `vert_alphas` & 32-bit `.TGA` Alpha Quirk
+- Measured across `MONASTERY1.PVL` (314/314 meshes carry `has_vertex_alpha != 0`): **22,608 / 24,868** vertices have `vert_alphas == 0.0` on opaque walls/floors (`priswal1.tga`, `tunnel_01.tga`, `final_cliff.tga`), while sunlit sand/cliff vertices carry values `0.13..1.49`. Thus `vert_alphas` is **not** vertex opacity; world geometry must use `alpha = 1.0` with opaque Z-buffered rendering (`blend: None`) and hard texture alpha-test (`tex.a < 0.45 -> discard`).
+- Of 407 `.TGA` files in `MONASTERY/BITMAPS/`, 363 are 24-bit and 44 are 32-bit; 3 of the 32-bit TGAs (`BLACK_BLACK.TGA`, `TR1-PINETREE_A.TGA`, `WHEEL_KEYB.TGA`) store all-zero alpha bytes and are promoted to opaque (`a = 255`) on upload.
+
+### 18. Lower Monastery New Game Beach Spawn & `SOUND.SLF` Footsteps
+- Verified `beachsand2.tga` / `beach_grass.tga` beach bounds in `MONASTERY1.PVL` (`X: 52,310..128,093`, `Z: 20,356..67,964`) alongside `WPT #163` (`68306, 151, 55690`), `NP_ViMon` (`71069, 1377, 54214`), and `AStarter Chest`; New Game spawns on the beach shoreline (`[68500, ground + EYE_HEIGHT, 55800]`, facing `-Z`) looking straight toward the Starter Beach Chest and Monastery front gate.
+- Verified 1,186 footstep `.WAV` files in `SOUND.SLF` across 17 surface folders (`SAND`, `STONE`, `GRASS`, `CARPET`, `MARBLE`, `MUD`, etc.), wired into stride-synced walking playback.
+
 ## Open Unknowns for Future Milestones
 - `.PVL` placed triggers/switches/zone-portal geometry & automatic level transitions.
 - `.OCT` octree spatial partitioning & frustum/portal visibility culling.

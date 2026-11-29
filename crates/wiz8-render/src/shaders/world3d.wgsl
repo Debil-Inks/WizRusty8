@@ -3,8 +3,12 @@ struct CameraUniform {
     camera_pos: vec4<f32>,
     sun_dir: vec4<f32>,
     fog_color: vec4<f32>,
-    /// x = fog_start, y = fog_end, z = enabled (1.0 or 0.0), w = unused
+    /// x = fog_start, y = fog_end, z = enabled (1.0 or 0.0), w = active_light_count
     fog_params: vec4<f32>,
+    /// Up to 16 dynamic .PVL point lights nearest to the camera: xyz = world pos, w = radius
+    light_pos_range: array<vec4<f32>, 16>,
+    /// xyz = rgb intensity (with torch flicker pre-applied), w = unused
+    light_color: array<vec4<f32>, 16>,
 };
 
 @group(0) @binding(0)
@@ -44,14 +48,33 @@ fn vs_main(v: WorldVertex) -> WorldVarying {
 @fragment
 fn fs_main(in: WorldVarying) -> @location(0) vec4<f32> {
     let tex = textureSample(t_albedo, s_albedo, in.uv);
-    let alpha = tex.a * in.color.a;
-    if alpha < 0.15 {
+    // Hard alpha-test cutout for foliage, grates, and decals; solid walls always have tex.a == 1.0
+    if tex.a < 0.45 {
         discard;
     }
+
     let n = normalize(in.normal);
     let sun = max(dot(n, normalize(camera.sun_dir.xyz)), 0.0);
-    let baked = max(in.color.rgb, vec3<f32>(0.09, 0.09, 0.11));
-    let lit = baked * (0.85 + 0.25 * sun);
+    // Pre-baked .PVL vertex radiance with a clean ambient floor
+    let baked = max(in.color.rgb, vec3<f32>(0.14, 0.14, 0.16));
+    var lit = baked * (0.82 + 0.28 * sun);
+
+    // Dynamic .PVL point lights (torches, lanterns, glowing runes)
+    let light_count = min(u32(camera.fog_params.w), 16u);
+    for (var i = 0u; i < light_count; i = i + 1u) {
+        let lp = camera.light_pos_range[i];
+        let to_light = lp.xyz - in.world_pos;
+        let dist = length(to_light);
+        let range = max(lp.w, 1.0);
+        if dist < range {
+            let atten = 1.0 - (dist / range);
+            let smooth_atten = atten * atten;
+            let ldir = to_light / max(dist, 0.001);
+            let ndotl = max(dot(n, ldir), 0.35);
+            lit = lit + camera.light_color[i].rgb * (smooth_atten * ndotl * 0.55);
+        }
+    }
+
     var rgb = clamp(tex.rgb * lit, vec3<f32>(0.0), vec3<f32>(1.0));
 
     // Distance atmospheric fog
@@ -60,10 +83,10 @@ fn fs_main(in: WorldVarying) -> @location(0) vec4<f32> {
         let fog_t = clamp(
             (dist - camera.fog_params.x) / max(camera.fog_params.y - camera.fog_params.x, 1.0),
             0.0,
-            0.92
+            0.90
         );
         rgb = mix(rgb, camera.fog_color.rgb, fog_t);
     }
 
-    return vec4<f32>(rgb, alpha);
+    return vec4<f32>(rgb, 1.0);
 }

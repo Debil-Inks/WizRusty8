@@ -22,7 +22,7 @@ use std::sync::Arc;
 use std::time::{Duration, Instant};
 use winit::application::ApplicationHandler;
 use winit::dpi::LogicalSize;
-use winit::event::{ElementState, MouseButton, WindowEvent};
+use winit::event::{ElementState, MouseButton, MouseScrollDelta, WindowEvent};
 use winit::event_loop::{ActiveEventLoop, EventLoop};
 use winit::keyboard::{KeyCode, PhysicalKey};
 use winit::window::{Window, WindowId};
@@ -146,6 +146,8 @@ struct Wiz8App {
     walk_mode: bool,
     gpu: Option<GpuState>,
     camera: FlyCamera,
+    step_dist_accum: f32,
+    step_counter: usize,
     keys_down: HashSet<KeyCode>,
     hovered_btn: Option<usize>,
     pressed_btn: Option<usize>,
@@ -191,6 +193,8 @@ impl Wiz8App {
             walk_mode: true,
             gpu: None,
             camera: FlyCamera::new([0.0, 400.0, 0.0]),
+            step_dist_accum: 0.0,
+            step_counter: 0,
             keys_down: HashSet::new(),
             hovered_btn: Some(0),
             pressed_btn: None,
@@ -288,6 +292,8 @@ impl Wiz8App {
                         }
                     }
                     self.camera = FlyCamera::new(scene.spawn_pos);
+                    self.camera.yaw = scene.spawn_yaw;
+                    self.step_dist_accum = 0.0;
                     gpu.scene = Some(scene);
                 }
                 self.screen = AppScreen::World3d;
@@ -911,7 +917,21 @@ impl Wiz8App {
                     self.camera.grounded = false;
                 }
 
+                let moved_horiz = Vec3::new(resolved.x - feet.x, 0.0, resolved.z - feet.z).length();
                 self.camera.position = Vec3::new(resolved.x, resolved.y + EYE_HEIGHT, resolved.z);
+                if self.camera.grounded && moved_horiz > 1.0 {
+                    self.step_dist_accum += moved_horiz;
+                    if self.step_dist_accum >= 950.0 {
+                        self.step_dist_accum = 0.0;
+                        let lvl_key = self
+                            .level_keys
+                            .get(self.current_level_idx)
+                            .map(|s| s.as_str())
+                            .unwrap_or("");
+                        self.audio.play_footstep(&self.vfs, lvl_key, self.step_counter);
+                        self.step_counter = self.step_counter.wrapping_add(1);
+                    }
+                }
             }
         } else {
             let fwd = self.camera.forward();
@@ -1010,11 +1030,11 @@ impl Wiz8App {
                 Ui2dRenderer::push_text_shadow(
                     &mut draws,
                     &gpu.rpg_ui.font_small,
-                    118.0,
+                    92.0,
                     456.0,
                     1.0,
                     rpg_ui::COL_GOLD,
-                    "WizRusty8 M5 | Automap, Minimap, Shops, Combat, .NSF Talk & Saves",
+                    "WizRusty8 M6 | Dynamic Lights, Footsteps, Automap, Mouse UI & Beach Start",
                 );
                 gpu.ui.render(
                     &gpu.device,
@@ -1889,20 +1909,80 @@ impl ApplicationHandler for Wiz8App {
                         }
                     }
                 } else if self.screen == AppScreen::PartyCreation
-                    && button == MouseButton::Left
+                    && (button == MouseButton::Left || button == MouseButton::Right)
                     && state == ElementState::Pressed
                 {
-                    if let (Some(gpu), Some((mx, my))) = (&self.gpu, self.last_mouse) {
-                        if let Some((vx, vy)) = Ui2dRenderer::window_to_virtual(
-                            mx as f32,
-                            my as f32,
-                            gpu.config.width as f32,
-                            gpu.config.height as f32,
-                        ) {
-                            if (18.0..=194.0).contains(&vx) && vy >= 72.0 {
-                                let slot = ((vy - 72.0) / 58.0) as usize;
-                                if slot < self.party.members.len() {
-                                    self.ui_state.selected_slot = slot;
+                    let virt = self
+                        .gpu
+                        .as_ref()
+                        .zip(self.last_mouse)
+                        .and_then(|(gpu, (mx, my))| {
+                            Ui2dRenderer::window_to_virtual(
+                                mx as f32,
+                                my as f32,
+                                gpu.config.width as f32,
+                                gpu.config.height as f32,
+                            )
+                        });
+                    if let Some((vx, vy)) = virt {
+                        // Left roster cards (1..6)
+                        if (18.0..=194.0).contains(&vx) && vy >= 72.0 && vy <= 420.0 {
+                            let slot = ((vy - 72.0) / 58.0) as usize;
+                            if slot < self.party.members.len() {
+                                self.ui_state.selected_slot = slot;
+                                self.audio.play_sfx(&self.vfs, SfxKind::UiClick);
+                            }
+                        } else if (220.0..=334.0).contains(&vx) && (58.0..=220.0).contains(&vy) {
+                            // Portrait frame click cycles portrait
+                            if let Some(hero) =
+                                self.party.members.get_mut(self.ui_state.selected_slot)
+                            {
+                                hero.portrait_variant = hero.portrait_variant.wrapping_add(1);
+                                self.audio.play_sfx(&self.vfs, SfxKind::UiClick);
+                            }
+                        } else if (346.0..=616.0).contains(&vx) && (80.0..=142.0).contains(&vy) {
+                            // Race / Gender / Profession rows
+                            let row = ((vy - 80.0) / 18.0) as usize;
+                            if let Some(hero) =
+                                self.party.members.get_mut(self.ui_state.selected_slot)
+                            {
+                                match row {
+                                    0 => {
+                                        let r = if button == MouseButton::Right {
+                                            hero.race.prev()
+                                        } else {
+                                            hero.race.next()
+                                        };
+                                        hero.set_race_and_gender(r, hero.gender);
+                                        self.audio.play_sfx(&self.vfs, SfxKind::UiClick);
+                                    }
+                                    1 => {
+                                        let g = hero.gender.toggle();
+                                        hero.set_race_and_gender(hero.race, g);
+                                        self.audio.play_sfx(&self.vfs, SfxKind::UiClick);
+                                    }
+                                    2 => {
+                                        let p = if button == MouseButton::Right {
+                                            hero.profession.prev()
+                                        } else {
+                                            hero.profession.next()
+                                        };
+                                        hero.set_profession(p);
+                                        self.audio.play_sfx(&self.vfs, SfxKind::UiClick);
+                                    }
+                                    _ => {}
+                                }
+                            }
+                        } else if (224.0..=456.0).contains(&vx) && (254.0..=406.0).contains(&vy) {
+                            // Attribute rows: left-click +1, right-click -1
+                            let row = ((vy - 254.0) / 21.0) as usize;
+                            if row < AttributeKind::ALL.len() {
+                                self.ui_state.selected_attr = row;
+                                let delta = if button == MouseButton::Right { -1 } else { 1 };
+                                if let Some(hero) =
+                                    self.party.members.get_mut(self.ui_state.selected_slot)
+                                {
+                                    hero.adjust_attribute(AttributeKind::ALL[row], delta);
                                 }
                             }
                         }
@@ -1910,7 +1990,178 @@ impl ApplicationHandler for Wiz8App {
                 } else if self.screen == AppScreen::World3d
                     && (button == MouseButton::Right || button == MouseButton::Left)
                 {
-                    self.mouse_dragging = state == ElementState::Pressed;
+                    let mut handled_ui = false;
+                    if button == MouseButton::Left && state == ElementState::Pressed {
+                        let virt = self
+                            .gpu
+                            .as_ref()
+                            .zip(self.last_mouse)
+                            .and_then(|(gpu, (mx, my))| {
+                                Ui2dRenderer::window_to_virtual(
+                                    mx as f32,
+                                    my as f32,
+                                    gpu.config.width as f32,
+                                    gpu.config.height as f32,
+                                )
+                            });
+                        if let Some((vx, vy)) = virt {
+                            // 1. Clicking right-edge 6-hero Party Sidebar selects hero
+                            if self.ui_state.show_hud && vx >= 536.0 && vy >= 6.0 && vy <= 474.0 {
+                                let slot = ((vy - 6.0) / 78.0) as usize;
+                                if slot < self.party.members.len() {
+                                    self.ui_state.selected_slot = slot;
+                                    if let Some(c) = &mut self.combat {
+                                        c.active_hero = slot;
+                                    }
+                                    self.audio.play_sfx(&self.vfs, SfxKind::UiClick);
+                                    handled_ui = true;
+                                }
+                            } else {
+                                // 2. Interactive modal row clicks
+                                match self.ui_state.overlay {
+                                    WorldOverlay::Inventory => {
+                                        if (32.0..=512.0).contains(&vx)
+                                            && (210.0..=444.0).contains(&vy)
+                                        {
+                                            let row = ((vy - 210.0) / 21.0) as usize;
+                                            let page = 11usize;
+                                            let scroll =
+                                                self.selected_bp_idx.saturating_sub(page - 1);
+                                            let idx = scroll + row;
+                                            if idx < self.party.backpack.len() {
+                                                self.selected_bp_idx = idx;
+                                                if let Some(msg) = self
+                                                    .party
+                                                    .use_or_equip_backpack_item(
+                                                        self.ui_state.selected_slot,
+                                                        idx,
+                                                    )
+                                                {
+                                                    if !self.party.backpack.is_empty() {
+                                                        self.selected_bp_idx = self
+                                                            .selected_bp_idx
+                                                            .min(self.party.backpack.len() - 1);
+                                                    } else {
+                                                        self.selected_bp_idx = 0;
+                                                    }
+                                                    self.audio
+                                                        .play_sfx(&self.vfs, SfxKind::UiClick);
+                                                    self.show_toast(msg);
+                                                }
+                                            }
+                                            handled_ui = true;
+                                        }
+                                    }
+                                    WorldOverlay::Shop => {
+                                        if (28.0..=516.0).contains(&vx)
+                                            && (108.0..=406.0).contains(&vy)
+                                        {
+                                            let row = ((vy - 108.0) / 21.0) as usize;
+                                            let idx = self.shop_state.scroll + row;
+                                            if idx < self.shop_list_len() {
+                                                self.shop_state.selected_row = idx;
+                                                self.execute_shop_trade();
+                                            }
+                                            handled_ui = true;
+                                        }
+                                    }
+                                    WorldOverlay::Dialogue => {
+                                        if (32.0..=512.0).contains(&vx)
+                                            && (256.0..=444.0).contains(&vy)
+                                        {
+                                            let row = ((vy - 256.0) / 18.5) as usize;
+                                            if let Some(d) = &mut self.dialogue {
+                                                let idx = d.topic_scroll + row;
+                                                if idx < d.script.topics.len() {
+                                                    d.selected_topic = idx;
+                                                    d.ask_selected_topic();
+                                                    self.audio
+                                                        .play_sfx(&self.vfs, SfxKind::UiClick);
+                                                }
+                                            }
+                                            handled_ui = true;
+                                        }
+                                    }
+                                    WorldOverlay::Combat => {
+                                        if (30.0..=514.0).contains(&vx)
+                                            && (84.0..=144.0).contains(&vy)
+                                        {
+                                            let row = ((vy - 84.0) / 19.0) as usize;
+                                            if let Some(c) = &mut self.combat {
+                                                if row < c.enemies.len() && c.enemies[row].is_alive()
+                                                {
+                                                    c.selected_target = row;
+                                                }
+                                            }
+                                            handled_ui = true;
+                                        } else if (30.0..=514.0).contains(&vx)
+                                            && (174.0..=294.0).contains(&vy)
+                                        {
+                                            let row = ((vy - 174.0) / 19.5) as usize;
+                                            if let Some(c) = &mut self.combat {
+                                                if row < self.party.members.len() {
+                                                    c.active_hero = row;
+                                                }
+                                            }
+                                            handled_ui = true;
+                                        }
+                                    }
+                                    _ => {}
+                                }
+                            }
+                        }
+                    }
+                    if !handled_ui {
+                        self.mouse_dragging = state == ElementState::Pressed
+                            && self.ui_state.overlay == WorldOverlay::None;
+                    }
+                }
+            }
+            WindowEvent::MouseWheel { delta, .. } => {
+                if self.screen == AppScreen::World3d {
+                    let dy = match delta {
+                        MouseScrollDelta::LineDelta(_, y) => y,
+                        MouseScrollDelta::PixelDelta(p) => (p.y as f32) / 30.0,
+                    };
+                    let step: isize = if dy > 0.0 {
+                        -2
+                    } else if dy < 0.0 {
+                        2
+                    } else {
+                        0
+                    };
+                    if step != 0 {
+                        match self.ui_state.overlay {
+                            WorldOverlay::Items
+                            | WorldOverlay::Spells
+                            | WorldOverlay::Monsters => {
+                                let total = self.active_browser_total();
+                                self.ui_state.scroll_list(step, total, BROWSER_PAGE_ROWS);
+                            }
+                            WorldOverlay::Shop => {
+                                let total = self.shop_list_len();
+                                self.shop_state.move_selection(step, total);
+                            }
+                            WorldOverlay::Dialogue => {
+                                if let Some(d) = &mut self.dialogue {
+                                    d.move_topic(step);
+                                }
+                            }
+                            WorldOverlay::Inventory => {
+                                if !self.party.backpack.is_empty() {
+                                    let max_i = (self.party.backpack.len() - 1) as isize;
+                                    self.selected_bp_idx =
+                                        (self.selected_bp_idx as isize + step).clamp(0, max_i)
+                                            as usize;
+                                }
+                            }
+                            WorldOverlay::Automap => {
+                                let dz = if dy > 0.0 { 0.25 } else { -0.25 };
+                                self.automap_zoom = (self.automap_zoom + dz).clamp(1.0, 4.0);
+                            }
+                            _ => {}
+                        }
+                    }
                 }
             }
             WindowEvent::RedrawRequested => {

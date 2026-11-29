@@ -111,6 +111,36 @@ impl AudioEngine {
     pub fn play_sfx(&self, vfs: &Wiz8Vfs, kind: SfxKind) {
         self.play_sfx_from_vfs(vfs, kind.vfs_path());
     }
+
+    /// Plays an authentic surface-matched footstep WAV from `SOUND.SLF` at subtle stride volume.
+    pub fn play_footstep(&self, vfs: &Wiz8Vfs, level_key: &str, step_index: usize) {
+        if self.muted {
+            return;
+        }
+        let Some(handle) = &self.handle else {
+            return;
+        };
+        let u = level_key.to_ascii_uppercase();
+        let variant = (step_index % 4) + 1;
+        let path = if u.contains("MONASTERY1") || u.contains("BAYJIN") {
+            format!("Data/Sound/FOOTSTEPS/SAND/STEP_LARGECAVE_SAND_0{variant}.WAV")
+        } else if u.contains("TRYNNIE") || u.contains("SWAMP") || u.contains("CONNECTIVE") {
+            format!("Data/Sound/FOOTSTEPS/GRASS/STEP_LARGECAVE_GRASS_0{variant}.WAV")
+        } else {
+            format!("Data/Sound/FOOTSTEPS/STONE/STEP_LARGECAVE_STONE_0{variant}.WAV")
+        };
+        let Ok(bytes) = vfs.read(&path) else {
+            return;
+        };
+        let Ok(decoder) = Decoder::new(Cursor::new(bytes)) else {
+            return;
+        };
+        if let Ok(sink) = Sink::try_new(handle) {
+            sink.set_volume(self.volume * 0.45);
+            sink.append(decoder);
+            sink.detach();
+        }
+    }
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]

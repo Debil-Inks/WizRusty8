@@ -1,5 +1,5 @@
 ====================================================================
-  WizRusty8 — Controls & Launch Guide (Milestone 5)
+  WizRusty8 — Controls & Launch Guide (Milestone 6)
 ====================================================================
 
 LAUNCH COMMANDS (PowerShell in d:\AntigravityFolder\Wizardry8Redo)
@@ -38,13 +38,13 @@ MAIN MENU CONTROLS
 PARTY CREATION CONTROLS (6-HERO ROSTER BUILDER)
 --------------------------------------------------------------------
   1 - 6 (or Click)     Select party slot (Hero 1..6)
-  R                    Cycle Race (all 11 Wizardry 8 races)
-  X                    Toggle Gender (Male / Female)
-  F                    Cycle Profession (all 15 Wizardry 8 classes)
-  T                    Cycle authentic .STI Portrait for current race/gender
+  R (or Click Race)    Cycle Race (all 11 Wizardry 8 races; Right-Click prev)
+  X (or Click Gender)  Toggle Gender (Male / Female)
+  F (or Click Class)   Cycle Profession (all 15 classes; Right-Click prev)
+  T (or Click Portrait)Cycle authentic .STI Portrait for current race/gender
   Up / Down Arrows     Select Attribute (STR, INT, PIE, VIT, DEX, SPD, SEN)
-  Left / Right (+ / -) Subtract / Add Bonus Points to selected attribute
-  Enter                Start adventure in Lower Monastery with your party
+  Left / Right (+ / -) Subtract / Add Bonus Points (or Left/Right Click row)
+  Enter                Start adventure on Lower Monastery Beach with your party
   M                    Mute / unmute music
   Esc                  Return to Main Menu
 
@@ -105,4 +105,7 @@ PARTY & DATABASE BROWSER OVERLAYS
   O                    Toggle MONSTERS.DBS bestiary (all 595 foes)
   H                    Toggle on-screen Controls Help overlay
   U                    Toggle on-screen HUD & right-edge party portrait sidebar
-  Up / Down / PgUp / PgDn   Scroll rows in DB browsers
+  Up / Down / PgUp / PgDn   Scroll rows in DB browsers (or Mouse Wheel!)
+  Mouse Click          Click party sidebar cards, inventory items, shop items,
+                       dialogue topics, or combat targets directly!
+  Mouse Wheel          Scroll lists/browsers or Zoom Full Automap (V)

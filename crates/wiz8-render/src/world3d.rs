@@ -5,7 +5,7 @@ use std::collections::HashMap;
 use wgpu::util::DeviceExt;
 use wiz8_formats::ifl::parse_ifl;
 use wiz8_formats::mon::{parse_mon, StMesh};
-use wiz8_formats::pvl::{PvlLevel, PvlNamedPosition};
+use wiz8_formats::pvl::{PvlLevel, PvlLight, PvlNamedPosition};
 use wiz8_formats::wpt::WptGraph;
 use wiz8_vfs::Wiz8Vfs;
 
@@ -18,6 +18,8 @@ struct WorldVertex {
     color: [f32; 4],
 }
 
+pub const MAX_DYNAMIC_LIGHTS: usize = 16;
+
 #[repr(C)]
 #[derive(Copy, Clone, Debug, Pod, Zeroable)]
 struct CameraUniform {
@@ -26,6 +28,8 @@ struct CameraUniform {
     sun_dir: [f32; 4],
     fog_color: [f32; 4],
     fog_params: [f32; 4],
+    light_pos_range: [[f32; 4]; MAX_DYNAMIC_LIGHTS],
+    light_color: [[f32; 4]; MAX_DYNAMIC_LIGHTS],
 }
 
 #[derive(Debug, Clone, Copy)]
@@ -240,8 +244,10 @@ pub struct GpuLevelScene {
     pub texture_count: usize,
     pub animated_tex_count: usize,
     pub spawn_pos: [f32; 3],
+    pub spawn_yaw: f32,
     pub landmarks: Vec<(String, [f32; 3])>,
     pub atmosphere: ZoneAtmosphere,
+    pub lights: Vec<PvlLight>,
     pub collider: LevelCollider,
     pub wpt: Option<WptGraph>,
     pub visited_nodes: Vec<bool>,
@@ -379,7 +385,7 @@ impl World3dRenderer {
                 entry_point: Some("fs_main"),
                 targets: &[Some(wgpu::ColorTargetState {
                     format: surface_format,
-                    blend: Some(wgpu::BlendState::ALPHA_BLENDING),
+                    blend: None,
                     write_mask: wgpu::ColorWrites::ALL,
                 })],
                 compilation_options: Default::default(),
@@ -407,6 +413,8 @@ impl World3dRenderer {
             sun_dir: [0.45, 0.85, 0.25, 0.0],
             fog_color: [0.07, 0.09, 0.14, 1.0],
             fog_params: [15_000.0, 110_000.0, 1.0, 0.0],
+            light_pos_range: [[0.0; 4]; MAX_DYNAMIC_LIGHTS],
+            light_color: [[0.0; 4]; MAX_DYNAMIC_LIGHTS],
         };
         let camera_buffer = device.create_buffer_init(&wgpu::util::BufferInitDescriptor {
             label: Some("world3d_cam_buf"),
@@ -520,9 +528,17 @@ impl World3dRenderer {
     ) -> Option<wgpu::BindGroup> {
         let bytes = vfs.read(vfs_key).ok()?;
         let img = image::load_from_memory_with_format(&bytes, image::ImageFormat::Tga).ok()?;
-        let rgba = img.to_rgba8();
+        let mut rgba = img.to_rgba8();
         let (w, h) = rgba.dimensions();
-        Some(self.upload_rgba_texture(device, queue, vfs_key, w, h, rgba.as_raw()))
+        // Several 32-bit Wizardry 8 TGAs (e.g. BLACK_BLACK.TGA, WHEEL_KEYB.TGA) store an
+        // unused all-zero alpha channel on opaque surfaces. Promote them to fully opaque.
+        let raw = rgba.as_mut();
+        if !raw.is_empty() && raw.chunks_exact(4).all(|px| px[3] == 0) {
+            for px in raw.chunks_exact_mut(4) {
+                px[3] = 255;
+            }
+        }
+        Some(self.upload_rgba_texture(device, queue, vfs_key, w, h, raw))
     }
 
     fn build_animated_monster(
@@ -771,12 +787,14 @@ impl World3dRenderer {
                         [0.0, 0.0]
                     };
                     let rgb = mesh.vert_colors.get(vi).copied().unwrap_or([1.0, 1.0, 1.0]);
-                    let alpha = mesh.vert_alphas.get(vi).copied().unwrap_or(1.0);
+                    // NOTE: `.PVL` `vert_alphas` is NOT opacity (91% of solid wall vertices
+                    // carry 0.0, and lit sand/cliff vertices carry >1.0). Keep vertex alpha 1.0
+                    // so solid geometry is never erroneously discarded.
                     bucket.push(WorldVertex {
                         pos,
                         normal,
                         uv: [uv[0], 1.0 - uv[1]],
-                        color: [rgb[0], rgb[1], rgb[2], alpha],
+                        color: [rgb[0], rgb[1], rgb[2], 1.0],
                     });
                 }
                 triangle_count += 1;
@@ -826,8 +844,18 @@ impl World3dRenderer {
             .ok()
             .and_then(|b| WptGraph::parse(&b).ok());
 
-        // Build landmark list (WPT start + PVL Named Position Points)
+        // Build landmark list (authentic New Game Beach Start for MONASTERY1, then WPT + Named Positions)
         let mut landmarks: Vec<(String, [f32; 3])> = Vec::new();
+        let is_monastery_start = pvl_vfs_key.to_ascii_uppercase().contains("MONASTERY1");
+        let spawn_yaw = if is_monastery_start {
+            // Authentic Wizardry 8 New Game crash-site beach shoreline (near WPT #163 & NP_ViMon),
+            // facing north (-Z) straight toward the Starter Chest & Lower Monastery front gate!
+            let beach_eye = snap_eye_to_ground(&collider, [68_500.0, 600.0, 55_800.0]);
+            landmarks.push(("New Game Beach Start".to_string(), beach_eye));
+            -std::f32::consts::FRAC_PI_2
+        } else {
+            0.0
+        };
         if let Some(graph) = &wpt {
             if let Some(first) = graph.first_valid_node() {
                 let p = snap_eye_to_ground(&collider, first.position);
@@ -869,6 +897,19 @@ impl World3dRenderer {
 
         // Place visible 3D chests & a glowing Zone Exit Portal along walkable .WPT nodes
         let mut interactables = Vec::new();
+        if is_monastery_start {
+            // Iconic Starter Chest right on the New Game beach ahead of the party!
+            let gy = collider
+                .ground_height_at(69_200.0, 51_500.0, 1200.0)
+                .unwrap_or(280.0);
+            interactables.push(WorldInteractable {
+                id: format!("{pvl_vfs_key}:starter_chest"),
+                name: "Starter Beach Chest".to_string(),
+                kind: InteractableKind::Chest,
+                position: Vec3::new(69_200.0, gy, 51_500.0),
+                opened: false,
+            });
+        }
         if let Some(graph) = &wpt {
             let chest_names = ["Ironbound Supply Chest", "Ancient Relic Coffer", "Traveler's Cache"];
             for (ci, &widx) in [2usize, 5usize, 9usize].iter().enumerate() {
@@ -924,12 +965,14 @@ impl World3dRenderer {
         let visited_nodes = vec![false; wpt.as_ref().map(|g| g.nodes.len()).unwrap_or(0)];
         let loaded_tex_count = textures.len().saturating_sub(1);
         let atmosphere = ZoneAtmosphere::for_level(pvl_vfs_key);
+        let lights = level.lights.clone();
         log::info!(
-            "Uploaded '{}': {} tris, {} tex ({} animated IFL), {} landmarks, {} animated MON actors, {} props",
+            "Uploaded '{}': {} tris, {} tex ({} animated IFL), {} lights, {} landmarks, {} MON actors, {} props",
             pvl_vfs_key,
             triangle_count,
             loaded_tex_count,
             animated_tex_count,
+            lights.len(),
             landmarks.len(),
             monsters.len(),
             interactables.len()
@@ -942,8 +985,10 @@ impl World3dRenderer {
             texture_count: loaded_tex_count,
             animated_tex_count,
             spawn_pos,
+            spawn_yaw,
             landmarks,
             atmosphere,
+            lights,
             collider,
             wpt,
             visited_nodes,
@@ -981,12 +1026,56 @@ impl World3dRenderer {
 
         let aspect = (self.depth_size.0 as f32) / (self.depth_size.1.max(1) as f32);
         let atmo = scene.atmosphere;
+
+        // Pack up to 16 nearest .PVL dynamic point lights (with organic torch flicker)
+        let mut light_pos_range = [[0.0f32; 4]; MAX_DYNAMIC_LIGHTS];
+        let mut light_color = [[0.0f32; 4]; MAX_DYNAMIC_LIGHTS];
+        let mut active_lights = 0usize;
+
+        if !scene.lights.is_empty() {
+            let cam_p = camera.position;
+            let mut ranked: Vec<(f32, usize)> = scene
+                .lights
+                .iter()
+                .enumerate()
+                .filter(|(_, l)| l.range > 100.0)
+                .map(|(i, l)| {
+                    let d2 = Vec3::from_array(l.position).distance_squared(cam_p);
+                    (d2, i)
+                })
+                .collect();
+            ranked.sort_by(|a, b| a.0.total_cmp(&b.0));
+            for (_, li) in ranked.into_iter().take(MAX_DYNAMIC_LIGHTS) {
+                let l = &scene.lights[li];
+                let flicker = 0.90 + 0.10 * (anim_time * 5.2 + li as f32 * 1.7).sin();
+                light_pos_range[active_lights] =
+                    [l.position[0], l.position[1], l.position[2], l.range.clamp(1500.0, 28_000.0)];
+                light_color[active_lights] = [
+                    l.color[0] * flicker,
+                    l.color[1] * flicker,
+                    l.color[2] * flicker,
+                    1.0,
+                ];
+                active_lights += 1;
+            }
+        }
+        // Always include a subtle warm party lantern light in the last slot for dark interiors
+        if active_lights < MAX_DYNAMIC_LIGHTS {
+            let p = camera.position;
+            let flicker = 0.94 + 0.06 * (anim_time * 4.1).sin();
+            light_pos_range[active_lights] = [p.x, p.y + 120.0, p.z, 6500.0];
+            light_color[active_lights] = [0.42 * flicker, 0.36 * flicker, 0.26 * flicker, 1.0];
+            active_lights += 1;
+        }
+
         let uniform = CameraUniform {
             view_proj: camera.view_proj(aspect).to_cols_array_2d(),
             camera_pos: [camera.position.x, camera.position.y, camera.position.z, 1.0],
             sun_dir: [atmo.sun_dir[0], atmo.sun_dir[1], atmo.sun_dir[2], 0.0],
             fog_color: [atmo.clear_color[0], atmo.clear_color[1], atmo.clear_color[2], 1.0],
-            fog_params: [atmo.fog_start, atmo.fog_end, 1.0, 0.0],
+            fog_params: [atmo.fog_start, atmo.fog_end, 1.0, active_lights as f32],
+            light_pos_range,
+            light_color,
         };
         queue.write_buffer(&self.camera_buffer, 0, bytemuck::bytes_of(&uniform));
 
