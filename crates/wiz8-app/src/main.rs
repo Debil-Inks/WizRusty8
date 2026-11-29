@@ -1,6 +1,11 @@
+mod gameplay_ui;
 mod rpg_ui;
 
 use clap::Parser;
+use gameplay_ui::{
+    build_combat_modal, build_dialogue_modal, build_inventory_modal, push_world_prompts,
+    DialogueSession,
+};
 use glam::Vec3;
 use rpg_ui::{
     build_party_creation_draws, build_world_overlay_draws, RpgDatabases, RpgUiAssets, RpgUiState,
@@ -9,14 +14,14 @@ use rpg_ui::{
 use std::collections::HashSet;
 use std::path::PathBuf;
 use std::sync::Arc;
-use std::time::Instant;
+use std::time::{Duration, Instant};
 use winit::application::ApplicationHandler;
 use winit::dpi::LogicalSize;
 use winit::event::{ElementState, MouseButton, WindowEvent};
 use winit::event_loop::{ActiveEventLoop, EventLoop};
 use winit::keyboard::{KeyCode, PhysicalKey};
 use winit::window::{Window, WindowId};
-use wiz8_audio::{music_for_level, AudioEngine};
+use wiz8_audio::{music_for_level, AudioEngine, SfxKind};
 use wiz8_formats::fact_db::FactDb;
 use wiz8_formats::font::BitmapFont;
 use wiz8_formats::items_db::ItemsDb;
@@ -24,6 +29,7 @@ use wiz8_formats::levels_db::LevelsDb;
 use wiz8_formats::mon::parse_mon;
 use wiz8_formats::monsters_db::MonstersDb;
 use wiz8_formats::npc_db::NpcDb;
+use wiz8_formats::nsf::NsfScript;
 use wiz8_formats::pvl::PvlLevel;
 use wiz8_formats::spells_db::SpellsDb;
 use wiz8_formats::sti::StiImage;
@@ -32,13 +38,16 @@ use wiz8_formats::wpt::WptGraph;
 use wiz8_render::collision::{EYE_HEIGHT, GRAVITY, JUMP_VELOCITY, MAX_STEP_UP, PLAYER_RADIUS};
 use wiz8_render::ui2d::{GpuSprite, Ui2dRenderer, UiDrawCall, VIRTUAL_HEIGHT, VIRTUAL_WIDTH};
 use wiz8_render::world3d::{FlyCamera, GpuLevelScene, World3dRenderer};
-use wiz8_rules::{AttributeKind, Party};
+use wiz8_rules::{
+    AttributeKind, CombatEnemy, CombatOutcome, CombatSpell, CombatState, InventoryItem, Party,
+    PlannedAction, SaveSnapshot,
+};
 use wiz8_vfs::Wiz8Vfs;
 
 #[derive(Parser, Debug)]
 #[command(
     name = "wizardry8-redo",
-    about = "WizRusty8 — Clean-room Rust engine for Wizardry 8 (Milestone 3: .DBS Databases, .STI Fonts, Party Creation & In-World HUD)"
+    about = "WizRusty8 — Clean-room Rust engine for Wizardry 8 (Milestone 4: Combat, Spells, Inventory, .NSF Dialogue, Loot & Save/Load)"
 )]
 struct Cli {
     /// Path to your local Wizardry 8 installation (contains Data/, Levels/, Patches/).
@@ -58,7 +67,7 @@ struct Cli {
     #[arg(long)]
     list_levels: bool,
 
-    /// Verify all core assets, 34 PVL levels, 35 WPT waypoints, .MON models, and .DBS databases headlessly.
+    /// Verify all core assets, 34 PVL levels, 35 WPT waypoints, .MON models, .DBS databases, and .NSF scripts headlessly.
     #[arg(long)]
     headless_check: bool,
 }
@@ -68,6 +77,13 @@ enum AppScreen {
     MainMenu,
     PartyCreation,
     World3d,
+}
+
+#[derive(Debug, Clone)]
+enum NearbyTarget {
+    Chest { idx: usize, name: String },
+    Npc { label: String },
+    Enemy { idx: usize, label: String, mon_key: String },
 }
 
 struct MainMenuAssets {
@@ -83,6 +99,7 @@ const MENU_BTN_Y0: f32 = 186.0;
 const MENU_BTN_STEP_Y: f32 = 38.0;
 const MENU_BTN_W: f32 = 346.0;
 const MENU_BTN_H: f32 = 44.0;
+const QUICKSAVE_PATH: &str = "saves/quicksave.w8s";
 
 struct GpuState {
     window: Arc<Window>,
@@ -101,8 +118,16 @@ struct Wiz8App {
     vfs: Wiz8Vfs,
     audio: AudioEngine,
     dbs: RpgDatabases,
+    nsf_keys: Vec<String>,
     party: Party,
     ui_state: RpgUiState,
+    combat: Option<CombatState>,
+    dialogue: Option<DialogueSession>,
+    selected_bp_idx: usize,
+    defeated_actors: HashSet<String>,
+    opened_chests: HashSet<String>,
+    toast: Option<(String, Instant)>,
+    rng_counter: u64,
     level_keys: Vec<String>,
     current_level_idx: usize,
     current_landmark_idx: usize,
@@ -124,6 +149,7 @@ struct Wiz8App {
 impl Wiz8App {
     fn new(vfs: Wiz8Vfs, initial_level: Option<String>, start_party_creation: bool) -> Self {
         let level_keys = vfs.list("Levels/", Some(".PVL"));
+        let nsf_keys = vfs.list("Data/NPC SCRIPTS/", Some(".NSF"));
         let default_idx = level_keys
             .iter()
             .position(|k| k.contains("MONASTERY1"))
@@ -134,8 +160,16 @@ impl Wiz8App {
             vfs,
             audio: AudioEngine::new(),
             dbs,
+            nsf_keys,
             party: Party::default_starter(),
             ui_state: RpgUiState::default(),
+            combat: None,
+            dialogue: None,
+            selected_bp_idx: 0,
+            defeated_actors: HashSet::new(),
+            opened_chests: HashSet::new(),
+            toast: None,
+            rng_counter: 1,
             level_keys,
             current_level_idx: default_idx,
             current_landmark_idx: 0,
@@ -155,18 +189,33 @@ impl Wiz8App {
         }
     }
 
+    fn show_toast(&mut self, msg: impl Into<String>) {
+        self.toast = Some((msg.into(), Instant::now() + Duration::from_secs(4)));
+    }
+
+    fn active_toast(&self) -> Option<&str> {
+        self.toast.as_ref().and_then(|(msg, until)| {
+            if Instant::now() < *until {
+                Some(msg.as_str())
+            } else {
+                None
+            }
+        })
+    }
+
     fn update_window_title(&self) {
         let Some(gpu) = &self.gpu else {
             return;
         };
         match self.screen {
             AppScreen::MainMenu => {
-                gpu.window
-                    .set_title("WizRusty8 — Main Menu — Click New Game (Party Creation) or press C / Enter");
+                gpu.window.set_title(
+                    "WizRusty8 — Main Menu — New Game (Party Creation) | Load Quicksave | Press C",
+                );
             }
             AppScreen::PartyCreation => {
                 gpu.window.set_title(
-                    "WizRusty8 — Party Creation — 1-6 Hero | R Race | X Gender | F Class | T Portrait | Arrows +/- | Enter Start",
+                    "WizRusty8 — Party Creation — 1-6 Hero | R Race | X Gender | F Class | T Portrait | Enter Start",
                 );
             }
             AppScreen::World3d => {
@@ -178,13 +227,11 @@ impl Wiz8App {
                         .map(|(n, _)| n.as_str())
                         .unwrap_or("Spawn");
                     gpu.window.set_title(&format!(
-                        "WizRusty8 [{mode}] — {} [{}/{}] — {} ({} tris, {} MON) — P Party | I Items | B Spells | O Bestiary | H Help",
+                        "WizRusty8 [{mode}] — {} [{}/{}] — {} — F Act | K Fight | T Talk | E Inv | R Rest | F5/F9 Save",
                         scene.name,
                         self.current_level_idx + 1,
                         self.level_keys.len(),
                         landmark_label,
-                        scene.triangle_count,
-                        scene.monsters.len(),
                     ));
                 }
             }
@@ -213,14 +260,28 @@ impl Wiz8App {
         {
             Ok(pvl) => {
                 if let Some(gpu) = &mut self.gpu {
-                    let scene =
+                    let mut scene =
                         gpu.world
                             .upload_level(&gpu.device, &gpu.queue, &self.vfs, &key, &pvl);
+                    // Re-apply persistent defeated/opened state for this level
+                    for (mi, mon) in scene.monsters.iter_mut().enumerate() {
+                        let aid = format!("{key}:{mi}");
+                        if self.defeated_actors.contains(&aid) {
+                            mon.alive = false;
+                        }
+                    }
+                    for ch in &mut scene.interactables {
+                        if self.opened_chests.contains(&ch.id) {
+                            ch.opened = true;
+                        }
+                    }
                     self.camera = FlyCamera::new(scene.spawn_pos);
                     gpu.scene = Some(scene);
                 }
                 self.screen = AppScreen::World3d;
                 self.ui_state.overlay = WorldOverlay::None;
+                self.combat = None;
+                self.dialogue = None;
                 self.update_window_title();
                 self.audio.play_music_from_vfs(&self.vfs, music_for_level(&key));
             }
@@ -252,6 +313,7 @@ impl Wiz8App {
             self.current_landmark_idx = next_idx;
             self.camera.position = Vec3::from_array(pos);
             self.camera.velocity_y = 0.0;
+            self.audio.play_sfx(&self.vfs, SfxKind::DoorOpen);
             self.update_window_title();
         }
     }
@@ -267,13 +329,21 @@ impl Wiz8App {
     fn enter_party_creation(&mut self) {
         self.screen = AppScreen::PartyCreation;
         self.mouse_dragging = false;
+        self.audio.play_sfx(&self.vfs, SfxKind::UiClick);
         self.update_window_title();
     }
 
     fn activate_menu_button(&mut self, idx: usize, event_loop: &ActiveEventLoop) {
+        self.audio.play_sfx(&self.vfs, SfxKind::UiClick);
         match idx {
             0 => self.enter_party_creation(),
-            1 => self.load_level_matching("ARNIKA2"),
+            1 => {
+                if PathBuf::from(QUICKSAVE_PATH).is_file() {
+                    self.quickload();
+                } else {
+                    self.load_level_matching("ARNIKA2");
+                }
+            }
             2 => self.load_level_matching("TRYNNIE1"),
             3 => {
                 let muted = self.audio.toggle_mute();
@@ -282,6 +352,355 @@ impl Wiz8App {
             4 => self.load_level_matching("ASCENSION"),
             5 => event_loop.exit(),
             _ => {}
+        }
+    }
+
+    fn pick_real_loot_item(&mut self) -> InventoryItem {
+        self.rng_counter = self.rng_counter.wrapping_add(17);
+        // Pick an interesting real weapon/armor/potion from ITEMS.DBS
+        let candidates: Vec<&wiz8_formats::items_db::ItemRecord> = self
+            .dbs
+            .items
+            .items
+            .iter()
+            .filter(|it| {
+                !it.name.is_empty()
+                    && (it.category <= 6 || it.category == 10)
+                    && it.price >= 15
+                    && it.price <= 2500
+            })
+            .collect();
+        if let Some(rec) = candidates.get((self.rng_counter as usize * 31) % candidates.len().max(1))
+        {
+            InventoryItem {
+                item_id: rec.id,
+                name: rec.name.clone(),
+                category: rec.category,
+                min_damage: rec.min_damage,
+                max_damage: rec.max_damage,
+                armor_class: rec.armor_class,
+                price: rec.price,
+                weight_tenths: rec.weight_tenths,
+            }
+        } else {
+            InventoryItem {
+                item_id: 0,
+                name: "Dagger".to_string(),
+                category: 0,
+                min_damage: 1,
+                max_damage: 4,
+                armor_class: 0,
+                price: 15,
+                weight_tenths: 10,
+            }
+        }
+    }
+
+    fn find_nearby_target(&self) -> Option<(NearbyTarget, f32)> {
+        let scene = self.gpu.as_ref()?.scene.as_ref()?;
+        let cam = self.camera.position;
+        let max_dist = 2400.0f32; // ~4.8 meters
+        let mut best: Option<(NearbyTarget, f32)> = None;
+
+        for (i, ch) in scene.interactables.iter().enumerate() {
+            if ch.opened {
+                continue;
+            }
+            let d = cam.distance(ch.position);
+            if d < max_dist && best.as_ref().map(|(_, bd)| d < *bd).unwrap_or(true) {
+                best = Some((
+                    NearbyTarget::Chest {
+                        idx: i,
+                        name: ch.name.clone(),
+                    },
+                    d,
+                ));
+            }
+        }
+        for (i, mon) in scene.monsters.iter().enumerate() {
+            if !mon.alive {
+                continue;
+            }
+            let d = cam.distance(mon.position);
+            if d < max_dist && best.as_ref().map(|(_, bd)| d < *bd).unwrap_or(true) {
+                let target = if mon.is_npc {
+                    NearbyTarget::Npc {
+                        label: mon.label.clone(),
+                    }
+                } else {
+                    NearbyTarget::Enemy {
+                        idx: i,
+                        label: mon.label.clone(),
+                        mon_key: mon.mon_key.clone(),
+                    }
+                };
+                best = Some((target, d));
+            }
+        }
+        best
+    }
+
+    fn proximity_prompt_text(&self) -> Option<String> {
+        if self.ui_state.overlay != WorldOverlay::None {
+            return None;
+        }
+        let (target, dist) = self.find_nearby_target()?;
+        let meters = dist / 500.0;
+        Some(match target {
+            NearbyTarget::Chest { name, .. } => {
+                format!("[F] Open {name} ({meters:.1}m)")
+            }
+            NearbyTarget::Npc { label, .. } => {
+                format!("[F] Talk to NPC ({label}, {meters:.1}m)")
+            }
+            NearbyTarget::Enemy { label, .. } => {
+                format!("[F] Engage Hostile ({label}, {meters:.1}m)")
+            }
+        })
+    }
+
+    fn interact_nearby(&mut self) {
+        let Some((target, _)) = self.find_nearby_target() else {
+            self.show_toast("Nothing nearby to interact with. Press [K] Fight, [T] Talk, or [N] Landmark.");
+            return;
+        };
+        match target {
+            NearbyTarget::Chest { idx, name } => {
+                let loot = self.pick_real_loot_item();
+                let gold_bonus = 35 + ((self.rng_counter as u32 * 19) % 90);
+                if let Some(scene) = self.gpu.as_mut().and_then(|g| g.scene.as_mut()) {
+                    if let Some(ch) = scene.interactables.get_mut(idx) {
+                        ch.opened = true;
+                        self.opened_chests.insert(ch.id.clone());
+                    }
+                }
+                self.party.gold += gold_bonus;
+                let loot_name = loot.name.clone();
+                self.party.backpack.push(loot);
+                self.audio.play_sfx(&self.vfs, SfxKind::ChestOpen);
+                self.show_toast(format!(
+                    "Opened {name}! Found {loot_name} & +{gold_bonus} Gold!"
+                ));
+            }
+            NearbyTarget::Npc { .. } => {
+                self.open_zone_npc_dialogue();
+            }
+            NearbyTarget::Enemy {
+                idx,
+                label,
+                mon_key,
+            } => {
+                self.start_combat_with_actor(Some(idx), &label, &mon_key);
+            }
+        }
+    }
+
+    fn open_dialogue_by_index(&mut self, idx: usize) {
+        if self.nsf_keys.is_empty() {
+            return;
+        }
+        let idx = idx % self.nsf_keys.len();
+        let key = self.nsf_keys[idx].clone();
+        if let Ok(bytes) = self.vfs.read(&key) {
+            if let Ok(script) = NsfScript::parse(&key, &bytes) {
+                self.dialogue = Some(DialogueSession::from_script(script, idx));
+                self.ui_state.overlay = WorldOverlay::Dialogue;
+                self.audio.play_sfx(&self.vfs, SfxKind::UiClick);
+            }
+        }
+    }
+
+    fn open_zone_npc_dialogue(&mut self) {
+        let lvl = self
+            .level_keys
+            .get(self.current_level_idx)
+            .map(|s| s.to_ascii_uppercase())
+            .unwrap_or_default();
+        let preferred = if lvl.contains("MONASTERY") {
+            "NPC_ALETHEIDES.NSF"
+        } else if lvl.contains("ARNIKA") {
+            "NPC_HELI.NSF"
+        } else if lvl.contains("TRYNNIE") {
+            "NPC_BURZ.NSF"
+        } else if lvl.contains("RAPAX") {
+            "NPC_ANTONE.NSF"
+        } else if lvl.contains("CAMP") {
+            "NPC_BALBRAK.NSF"
+        } else {
+            "NPC_MYLES.NSF"
+        };
+        let idx = self
+            .nsf_keys
+            .iter()
+            .position(|k| k.to_ascii_uppercase().ends_with(preferred))
+            .unwrap_or(0);
+        self.open_dialogue_by_index(idx);
+    }
+
+    fn start_nearest_combat(&mut self) {
+        let found = self.gpu.as_ref().and_then(|g| g.scene.as_ref()).and_then(|scene| {
+            let cam = self.camera.position;
+            scene
+                .monsters
+                .iter()
+                .enumerate()
+                .filter(|(_, m)| m.alive && !m.is_npc)
+                .min_by(|(_, a), (_, b)| {
+                    cam.distance(a.position)
+                        .partial_cmp(&cam.distance(b.position))
+                        .unwrap_or(std::cmp::Ordering::Equal)
+                })
+                .map(|(i, m)| (i, m.label.clone(), m.mon_key.clone()))
+        });
+        if let Some((idx, label, mon_key)) = found {
+            self.start_combat_with_actor(Some(idx), &label, &mon_key);
+        } else {
+            // Spawn a roaming zone encounter from MONSTERS.DBS even if all local actors are cleared!
+            let fallback_idx = (self.current_level_idx * 7 + self.rng_counter as usize)
+                % self.dbs.monsters.monsters.len().max(1);
+            let name = self
+                .dbs
+                .monsters
+                .monsters
+                .get(fallback_idx)
+                .map(|m| m.name.clone())
+                .filter(|n| !n.is_empty())
+                .unwrap_or_else(|| "Pustulant Slime".to_string());
+            self.start_combat_with_actor(None, &name, "ROAMING");
+        }
+    }
+
+    fn start_combat_with_actor(&mut self, actor_idx: Option<usize>, label: &str, mon_key: &str) {
+        self.rng_counter = self.rng_counter.wrapping_add(101);
+        let u = mon_key.to_ascii_uppercase();
+        let (base_name, hp, ac, dmin, dmax, xp, gold) = if u.contains("SPIDER") {
+            ("Wolf Spider", 24, 9, 3, 7, 160, 28)
+        } else if u.contains("CRAB") {
+            ("Swarming Roach", 18, 8, 2, 5, 130, 20)
+        } else if u.contains("ACID_VINE") {
+            ("Acid Vine", 30, 10, 4, 8, 210, 35)
+        } else if u.contains("SAVANT") || u.contains("ANDROID") {
+            ("Savant Trooper", 46, 12, 6, 12, 340, 75)
+        } else if u.contains("RAPAX") || u.contains("GDEMON") {
+            ("Rapax Warrior", 58, 13, 7, 14, 420, 95)
+        } else if u.contains("TRANG") {
+            ("T'Rang Scout", 42, 11, 5, 11, 300, 65)
+        } else {
+            (label, 28, 9, 3, 7, 180, 35)
+        };
+
+        let mut enemies = vec![CombatEnemy {
+            name: base_name.to_string(),
+            scene_actor_idx: actor_idx,
+            hp,
+            max_hp: hp,
+            armor_class: ac,
+            min_dmg: dmin,
+            max_dmg: dmax,
+            speed: 35,
+            xp_reward: xp,
+            gold_reward: gold,
+        }];
+        // Add a companion enemy for authentic Wizardry 8 group skirmishes!
+        enemies.push(CombatEnemy {
+            name: format!("{base_name} B"),
+            scene_actor_idx: None,
+            hp: (hp * 3 / 4).max(10),
+            max_hp: (hp * 3 / 4).max(10),
+            armor_class: ac.saturating_sub(1),
+            min_dmg: dmin,
+            max_dmg: dmax.saturating_sub(1).max(dmin),
+            speed: 30,
+            xp_reward: xp * 3 / 4,
+            gold_reward: gold / 2,
+        });
+
+        let loot = self.pick_real_loot_item();
+        let seed = self.rng_counter ^ (self.start_time.elapsed().as_nanos() as u64);
+        self.combat = Some(CombatState::start(&self.party, enemies, Some(loot), seed));
+        self.ui_state.overlay = WorldOverlay::Combat;
+        self.audio.play_sfx(&self.vfs, SfxKind::SwordSwing);
+    }
+
+    fn finish_combat_overlay(&mut self) {
+        if let Some(combat) = self.combat.take() {
+            match combat.outcome {
+                CombatOutcome::Victory { .. } => {
+                    let level_key = self
+                        .level_keys
+                        .get(self.current_level_idx)
+                        .cloned()
+                        .unwrap_or_default();
+                    for e in &combat.enemies {
+                        if let Some(actor_idx) = e.scene_actor_idx {
+                            if let Some(scene) = self.gpu.as_mut().and_then(|g| g.scene.as_mut()) {
+                                if let Some(m) = scene.monsters.get_mut(actor_idx) {
+                                    m.alive = false;
+                                }
+                            }
+                            self.defeated_actors.insert(format!("{level_key}:{actor_idx}"));
+                        }
+                    }
+                    self.show_toast("Victory! Check [E] Inventory for your new loot.");
+                }
+                CombatOutcome::Defeat => {
+                    self.party.rest_party();
+                    self.show_toast("Party rallied and rested back to full health.");
+                }
+                CombatOutcome::Fled => {
+                    self.show_toast("Escaped safely from combat.");
+                }
+                CombatOutcome::Ongoing => {}
+            }
+        }
+        self.ui_state.overlay = WorldOverlay::None;
+    }
+
+    fn quicksave(&mut self) {
+        let level_key = self
+            .level_keys
+            .get(self.current_level_idx)
+            .cloned()
+            .unwrap_or_else(|| "LEVELS/MONASTERY/MONASTERY1.PVL".to_string());
+        let snap = SaveSnapshot {
+            level_key,
+            camera_pos: self.camera.position.to_array(),
+            camera_yaw: self.camera.yaw,
+            camera_pitch: self.camera.pitch,
+            walk_mode: self.walk_mode,
+            party: self.party.clone(),
+            defeated_actors: self.defeated_actors.clone(),
+            opened_chests: self.opened_chests.clone(),
+        };
+        match snap.write_to_file(&PathBuf::from(QUICKSAVE_PATH)) {
+            Ok(()) => {
+                self.audio.play_sfx(&self.vfs, SfxKind::UiClick);
+                self.show_toast(format!("Quicksaved to {QUICKSAVE_PATH}"));
+            }
+            Err(e) => {
+                self.show_toast(format!("Save failed: {e}"));
+            }
+        }
+    }
+
+    fn quickload(&mut self) {
+        match SaveSnapshot::read_from_file(&PathBuf::from(QUICKSAVE_PATH)) {
+            Ok(snap) => {
+                self.party = snap.party;
+                self.defeated_actors = snap.defeated_actors;
+                self.opened_chests = snap.opened_chests;
+                self.walk_mode = snap.walk_mode;
+                self.load_level_matching(&snap.level_key);
+                self.camera.position = Vec3::from_array(snap.camera_pos);
+                self.camera.yaw = snap.camera_yaw;
+                self.camera.pitch = snap.camera_pitch;
+                self.camera.velocity_y = 0.0;
+                self.audio.play_sfx(&self.vfs, SfxKind::UiClick);
+                self.show_toast(format!("Loaded quicksave from {QUICKSAVE_PATH}"));
+            }
+            Err(e) => {
+                self.show_toast(format!("Quickload failed ({QUICKSAVE_PATH}): {e}"));
+            }
         }
     }
 
@@ -388,8 +807,7 @@ impl Wiz8App {
             if self.keys_down.contains(&KeyCode::KeyA) {
                 self.camera.position -= right * speed;
             }
-            if self.keys_down.contains(&KeyCode::KeyE) || self.keys_down.contains(&KeyCode::Space)
-            {
+            if self.keys_down.contains(&KeyCode::Space) {
                 self.camera.position.y += speed;
             }
             if self.keys_down.contains(&KeyCode::KeyQ)
@@ -406,6 +824,9 @@ impl Wiz8App {
         let anim_time = (now - self.start_time).as_secs_f32();
         self.last_frame = now;
         self.update_camera(dt);
+
+        let prompt = self.proximity_prompt_text();
+        let toast_str = self.active_toast().map(|s| s.to_string());
 
         let Some(gpu) = &mut self.gpu else {
             return;
@@ -468,11 +889,11 @@ impl Wiz8App {
                 Ui2dRenderer::push_text_shadow(
                     &mut draws,
                     &gpu.rpg_ui.font_small,
-                    176.0,
+                    148.0,
                     456.0,
                     1.0,
                     rpg_ui::COL_GOLD,
-                    "WizRusty8 M3  |  New Game -> Party Creation  |  [C] Party Builder",
+                    "WizRusty8 M4 | Combat, Spells, Loot, .NSF Dialogue & Quicksave",
                 );
                 gpu.ui.render(
                     &gpu.device,
@@ -508,7 +929,7 @@ impl Wiz8App {
                         anim_time,
                     );
                 }
-                let overlay_draws = build_world_overlay_draws(
+                let mut overlay_draws = build_world_overlay_draws(
                     &gpu.ui,
                     &gpu.rpg_ui,
                     &self.dbs,
@@ -516,6 +937,48 @@ impl Wiz8App {
                     &self.ui_state,
                     &level_name,
                     self.walk_mode,
+                );
+                match self.ui_state.overlay {
+                    WorldOverlay::Inventory => {
+                        build_inventory_modal(
+                            &mut overlay_draws,
+                            &gpu.ui,
+                            &gpu.rpg_ui,
+                            &self.party,
+                            &self.ui_state,
+                            self.selected_bp_idx,
+                        );
+                    }
+                    WorldOverlay::Dialogue => {
+                        if let Some(dlg) = &self.dialogue {
+                            build_dialogue_modal(
+                                &mut overlay_draws,
+                                &gpu.ui,
+                                &gpu.rpg_ui,
+                                dlg,
+                                self.nsf_keys.len(),
+                            );
+                        }
+                    }
+                    WorldOverlay::Combat => {
+                        if let Some(combat) = &self.combat {
+                            build_combat_modal(
+                                &mut overlay_draws,
+                                &gpu.ui,
+                                &gpu.rpg_ui,
+                                &self.party,
+                                combat,
+                            );
+                        }
+                    }
+                    _ => {}
+                }
+                push_world_prompts(
+                    &mut overlay_draws,
+                    &gpu.ui,
+                    &gpu.rpg_ui,
+                    prompt.as_deref(),
+                    toast_str.as_deref(),
                 );
                 gpu.ui.render_overlay(
                     &gpu.device,
@@ -729,6 +1192,7 @@ impl ApplicationHandler for Wiz8App {
                                     if let Some(slot) = slot_from_digit_key(code) {
                                         if slot < self.party.members.len() {
                                             self.ui_state.selected_slot = slot;
+                                            self.audio.play_sfx(&self.vfs, SfxKind::UiClick);
                                         }
                                         return;
                                     }
@@ -771,6 +1235,7 @@ impl ApplicationHandler for Wiz8App {
                                             {
                                                 let next_race = hero.race.next();
                                                 hero.set_race_and_gender(next_race, hero.gender);
+                                                self.audio.play_sfx(&self.vfs, SfxKind::UiClick);
                                             }
                                         }
                                         KeyCode::KeyX if fresh => {
@@ -779,6 +1244,7 @@ impl ApplicationHandler for Wiz8App {
                                             {
                                                 let next_gender = hero.gender.toggle();
                                                 hero.set_race_and_gender(hero.race, next_gender);
+                                                self.audio.play_sfx(&self.vfs, SfxKind::UiClick);
                                             }
                                         }
                                         KeyCode::KeyF if fresh => {
@@ -787,6 +1253,7 @@ impl ApplicationHandler for Wiz8App {
                                             {
                                                 let next_prof = hero.profession.next();
                                                 hero.set_profession(next_prof);
+                                                self.audio.play_sfx(&self.vfs, SfxKind::UiClick);
                                             }
                                         }
                                         KeyCode::KeyT if fresh => {
@@ -795,19 +1262,214 @@ impl ApplicationHandler for Wiz8App {
                                             {
                                                 hero.portrait_variant =
                                                     hero.portrait_variant.wrapping_add(1);
+                                                self.audio.play_sfx(&self.vfs, SfxKind::UiClick);
                                             }
                                         }
                                         _ => {}
                                     }
                                 }
                                 AppScreen::World3d => {
+                                    // 1. Active Combat modal captures input
+                                    if self.ui_state.overlay == WorldOverlay::Combat {
+                                        if let Some(slot) = slot_from_digit_key(code) {
+                                            if let Some(c) = &mut self.combat {
+                                                if slot < self.party.members.len() {
+                                                    c.active_hero = slot;
+                                                }
+                                            }
+                                            return;
+                                        }
+                                        match code {
+                                            KeyCode::Tab if fresh => {
+                                                if let Some(c) = &mut self.combat {
+                                                    c.cycle_target();
+                                                }
+                                            }
+                                            KeyCode::KeyA if fresh => {
+                                                if let Some(c) = &mut self.combat {
+                                                    let t = c.selected_target;
+                                                    c.set_hero_action(
+                                                        &self.party,
+                                                        PlannedAction::Attack { target: t },
+                                                    );
+                                                }
+                                            }
+                                            KeyCode::KeyS if fresh => {
+                                                if let Some(c) = &mut self.combat {
+                                                    if let Some(h) = self.party.members.get(c.active_hero) {
+                                                        if let Some(mut spell) =
+                                                            CombatSpell::default_offensive_for(
+                                                                h.profession.spell_school(),
+                                                            )
+                                                        {
+                                                            if h.level >= 2 && h.sp >= CombatSpell::Fireball.sp_cost() {
+                                                                spell = CombatSpell::Fireball;
+                                                            }
+                                                            let t = c.selected_target;
+                                                            c.set_hero_action(
+                                                                &self.party,
+                                                                PlannedAction::CastSpell { spell, target: t },
+                                                            );
+                                                        }
+                                                    }
+                                                }
+                                            }
+                                            KeyCode::KeyD if fresh => {
+                                                if let Some(c) = &mut self.combat {
+                                                    if let Some(h) = self.party.members.get(c.active_hero) {
+                                                        if let Some(spell) =
+                                                            CombatSpell::default_support_for(
+                                                                h.profession.spell_school(),
+                                                            )
+                                                        {
+                                                            c.set_hero_action(
+                                                                &self.party,
+                                                                PlannedAction::CastSpell { spell, target: 0 },
+                                                            );
+                                                        }
+                                                    }
+                                                }
+                                            }
+                                            KeyCode::KeyV if fresh => {
+                                                if let Some(c) = &mut self.combat {
+                                                    c.set_hero_action(&self.party, PlannedAction::Defend);
+                                                }
+                                            }
+                                            KeyCode::KeyQ if fresh => {
+                                                if let Some(c) = &mut self.combat {
+                                                    c.set_hero_action(&self.party, PlannedAction::UsePotion);
+                                                }
+                                            }
+                                            KeyCode::KeyL if fresh => {
+                                                if let Some(c) = &mut self.combat {
+                                                    c.set_hero_action(&self.party, PlannedAction::Flee);
+                                                }
+                                            }
+                                            KeyCode::Enter | KeyCode::Space if fresh => {
+                                                let outcome = self.combat.as_ref().map(|c| c.outcome);
+                                                if outcome != Some(CombatOutcome::Ongoing) {
+                                                    self.finish_combat_overlay();
+                                                } else if let Some(c) = &mut self.combat {
+                                                    let (wsfx, msfx, lvlup) =
+                                                        c.execute_round(&mut self.party);
+                                                    if lvlup {
+                                                        self.audio.play_sfx(&self.vfs, SfxKind::LevelUp);
+                                                    } else if msfx {
+                                                        self.audio.play_sfx(&self.vfs, SfxKind::MagicCast);
+                                                    } else if wsfx {
+                                                        self.audio.play_sfx(&self.vfs, SfxKind::WeaponHit);
+                                                    }
+                                                }
+                                            }
+                                            KeyCode::Escape if fresh => {
+                                                let done = self
+                                                    .combat
+                                                    .as_ref()
+                                                    .map(|c| c.outcome != CombatOutcome::Ongoing)
+                                                    .unwrap_or(true);
+                                                if done {
+                                                    self.finish_combat_overlay();
+                                                }
+                                            }
+                                            _ => {}
+                                        }
+                                        return;
+                                    }
+
+                                    // 2. Active NPC Dialogue modal
+                                    if self.ui_state.overlay == WorldOverlay::Dialogue {
+                                        match code {
+                                            KeyCode::Escape | KeyCode::KeyT if fresh => {
+                                                self.ui_state.overlay = WorldOverlay::None;
+                                            }
+                                            KeyCode::ArrowUp => {
+                                                if let Some(d) = &mut self.dialogue {
+                                                    d.move_topic(-1);
+                                                }
+                                            }
+                                            KeyCode::ArrowDown => {
+                                                if let Some(d) = &mut self.dialogue {
+                                                    d.move_topic(1);
+                                                }
+                                            }
+                                            KeyCode::Enter | KeyCode::Space if fresh => {
+                                                if let Some(d) = &mut self.dialogue {
+                                                    d.ask_selected_topic();
+                                                    self.audio.play_sfx(&self.vfs, SfxKind::UiClick);
+                                                }
+                                            }
+                                            KeyCode::ArrowRight if fresh => {
+                                                if let Some(d) = &self.dialogue {
+                                                    let next = d.npc_list_idx + 1;
+                                                    self.open_dialogue_by_index(next);
+                                                }
+                                            }
+                                            KeyCode::ArrowLeft if fresh => {
+                                                if let Some(d) = &self.dialogue {
+                                                    let len = self.nsf_keys.len().max(1);
+                                                    let prev = (d.npc_list_idx + len - 1) % len;
+                                                    self.open_dialogue_by_index(prev);
+                                                }
+                                            }
+                                            _ => {}
+                                        }
+                                        return;
+                                    }
+
+                                    // 3. Active Inventory & Equipment modal
+                                    if self.ui_state.overlay == WorldOverlay::Inventory {
+                                        if let Some(slot) = slot_from_digit_key(code) {
+                                            if slot < self.party.members.len() {
+                                                self.ui_state.selected_slot = slot;
+                                            }
+                                            return;
+                                        }
+                                        match code {
+                                            KeyCode::Escape | KeyCode::KeyE if fresh => {
+                                                self.ui_state.overlay = WorldOverlay::None;
+                                            }
+                                            KeyCode::ArrowDown => {
+                                                if !self.party.backpack.is_empty() {
+                                                    self.selected_bp_idx = (self.selected_bp_idx + 1)
+                                                        .min(self.party.backpack.len() - 1);
+                                                }
+                                            }
+                                            KeyCode::ArrowUp => {
+                                                self.selected_bp_idx =
+                                                    self.selected_bp_idx.saturating_sub(1);
+                                            }
+                                            KeyCode::Enter if fresh => {
+                                                if let Some(msg) = self
+                                                    .party
+                                                    .use_or_equip_backpack_item(
+                                                        self.ui_state.selected_slot,
+                                                        self.selected_bp_idx,
+                                                    )
+                                                {
+                                                    if !self.party.backpack.is_empty() {
+                                                        self.selected_bp_idx = self
+                                                            .selected_bp_idx
+                                                            .min(self.party.backpack.len() - 1);
+                                                    } else {
+                                                        self.selected_bp_idx = 0;
+                                                    }
+                                                    self.audio.play_sfx(&self.vfs, SfxKind::UiClick);
+                                                    self.show_toast(msg);
+                                                }
+                                            }
+                                            _ => {}
+                                        }
+                                        return;
+                                    }
+
                                     if let Some(slot) = slot_from_digit_key(code) {
                                         if slot < self.party.members.len() {
                                             self.ui_state.selected_slot = slot;
                                         }
                                         return;
                                     }
-                                    // Modal scroll handling when a DB browser is open
+
+                                    // 4. DB browser scroll keys
                                     if matches!(
                                         self.ui_state.overlay,
                                         WorldOverlay::Items
@@ -844,6 +1506,7 @@ impl ApplicationHandler for Wiz8App {
                                         }
                                     }
 
+                                    // 5. General 3D world hotkeys
                                     match code {
                                         KeyCode::Escape if fresh => {
                                             if self.ui_state.overlay != WorldOverlay::None {
@@ -851,6 +1514,23 @@ impl ApplicationHandler for Wiz8App {
                                             } else {
                                                 self.enter_main_menu();
                                             }
+                                        }
+                                        KeyCode::F5 if fresh => self.quicksave(),
+                                        KeyCode::F9 if fresh => self.quickload(),
+                                        KeyCode::KeyF if fresh => self.interact_nearby(),
+                                        KeyCode::KeyK if fresh => self.start_nearest_combat(),
+                                        KeyCode::KeyT if fresh => self.open_zone_npc_dialogue(),
+                                        KeyCode::KeyE if fresh => {
+                                            self.selected_bp_idx = 0;
+                                            self.ui_state.toggle_overlay(WorldOverlay::Inventory);
+                                            self.audio.play_sfx(&self.vfs, SfxKind::UiClick);
+                                        }
+                                        KeyCode::KeyR if fresh => {
+                                            self.party.rest_party();
+                                            self.audio.play_sfx(&self.vfs, SfxKind::MagicCast);
+                                            self.show_toast(
+                                                "Party camped and rested: HP, Stamina & SP fully restored!",
+                                            );
                                         }
                                         KeyCode::KeyC if fresh => self.enter_party_creation(),
                                         KeyCode::KeyP if fresh => {
@@ -969,7 +1649,6 @@ impl ApplicationHandler for Wiz8App {
                             gpu.config.width as f32,
                             gpu.config.height as f32,
                         ) {
-                            // Clicking a party roster card on the left selects that hero
                             if (18.0..=194.0).contains(&vx) && vy >= 72.0 {
                                 let slot = ((vy - 72.0) / 58.0) as usize;
                                 if slot < self.party.members.len() {
@@ -1050,6 +1729,23 @@ fn run_headless_check(vfs: &Wiz8Vfs) {
         facts_db.facts.len(),
         facts_db.facts.first().map(|f| &f.name)
     );
+    let nsfs = vfs.list("Data/NPC SCRIPTS/", Some(".NSF"));
+    let mut nsf_ok = 0usize;
+    let mut total_topics = 0usize;
+    for key in &nsfs {
+        if let Ok(bytes) = vfs.read(key) {
+            if let Ok(script) = NsfScript::parse(key, &bytes) {
+                nsf_ok += 1;
+                total_topics += script.topics.len();
+            }
+        }
+    }
+    println!(
+        "NSF NPC Dialogue Scripts verified: {}/{} ({} extracted keyword topics)",
+        nsf_ok,
+        nsfs.len(),
+        total_topics
+    );
     let large_font = BitmapFont::parse(&vfs.read("Data/Fonts/LARGEFONT.STI").unwrap()).unwrap();
     let text_font =
         BitmapFont::parse(&vfs.read("Data/Fonts/WIZ_TEXT_FONT.STI").unwrap()).unwrap();
@@ -1059,14 +1755,6 @@ fn run_headless_check(vfs: &Wiz8Vfs) {
         large_font.line_height,
         text_font.glyphs.len(),
         text_font.line_height
-    );
-    let bg = StiImage::parse(&vfs.read("Data/Options/INTRO_BG_MENU.STI").unwrap()).unwrap();
-    println!(
-        "INTRO_BG_MENU.STI: {}x{} ({} bpp, {} frame)",
-        bg.width,
-        bg.height,
-        bg.bpp,
-        bg.frames.len()
     );
     let pvls = vfs.list("Levels/", Some(".PVL"));
     let mut total_tris = 0usize;
@@ -1112,11 +1800,11 @@ fn run_headless_check(vfs: &Wiz8Vfs) {
         }
     }
     println!("MON 3D Models verified: {mon_ok}/{mon_non_empty}");
-    let party = Party::default_starter();
     println!(
-        "Default Party verified: {} heroes (all eligible: {})",
-        party.members.len(),
-        party.members.iter().all(|h| h.is_profession_valid())
+        "SFX WAVs verified: GAINLEVEL={}, SWORD={}, CHEST={}",
+        vfs.exists(SfxKind::LevelUp.vfs_path()),
+        vfs.exists(SfxKind::SwordSwing.vfs_path()),
+        vfs.exists(SfxKind::ChestOpen.vfs_path())
     );
 }
 

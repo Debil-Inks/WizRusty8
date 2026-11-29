@@ -6,6 +6,7 @@ pub mod levels_db;
 pub mod mon;
 pub mod monsters_db;
 pub mod npc_db;
+pub mod nsf;
 pub mod pvl;
 pub mod spells_db;
 pub mod sti;
@@ -146,5 +147,24 @@ mod tests {
             font::BitmapFont::parse(&vfs.read("Data/Fonts/WIZ_TEXT_FONT.STI").unwrap()).unwrap();
         assert!(text_font.glyphs.len() >= 93);
         assert!(text_font.measure_width("Wizardry 8") > 30.0);
+
+        // 9. Milestone 4 NPC dialogue scripts (.NSF) & SOUND.SLF SFX
+        let nsfs = vfs.list("Data/NPC SCRIPTS/", Some(".NSF"));
+        assert_eq!(nsfs.len(), 165);
+        let burz_bytes = vfs.read("Data/NPC SCRIPTS/NPC_BURZ.NSF").unwrap();
+        let burz = nsf::NsfScript::parse("NPC_BURZ", &burz_bytes).unwrap();
+        assert!(!burz.greetings.is_empty());
+        let arnika = burz
+            .topics
+            .iter()
+            .find(|t| t.keyword == "ARNIKA")
+            .expect("ARNIKA topic in NPC_BURZ.NSF");
+        assert!(
+            arnika.reply.contains("Higardi"),
+            "ARNIKA reply mismatch: {}",
+            arnika.reply
+        );
+        assert!(vfs.exists("Data/Sound/MISC/GAINLEVEL.WAV"));
+        assert!(vfs.exists("Data/Sound/COMBAT/ATTACK_SWORD_LARGE.WAV"));
     }
 }

@@ -107,6 +107,35 @@ impl AudioEngine {
     pub fn is_muted(&self) -> bool {
         self.muted
     }
+
+    pub fn play_sfx(&self, vfs: &Wiz8Vfs, kind: SfxKind) {
+        self.play_sfx_from_vfs(vfs, kind.vfs_path());
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum SfxKind {
+    UiClick,
+    SwordSwing,
+    WeaponHit,
+    MagicCast,
+    ChestOpen,
+    DoorOpen,
+    LevelUp,
+}
+
+impl SfxKind {
+    pub fn vfs_path(self) -> &'static str {
+        match self {
+            Self::UiClick => "Data/Sound/MISC/INTERFACE CLICK 01.WAV",
+            Self::SwordSwing => "Data/Sound/COMBAT/ATTACK_SWORD_LARGE.WAV",
+            Self::WeaponHit => "Data/Sound/COMBAT/ANIMAL_SHELL_HIT_BLADE_LARGE.WAV",
+            Self::MagicCast => "Data/Sound/COMBAT/MAGIC_HIT_SOUND.WAV",
+            Self::ChestOpen => "Data/Sound/AMBIENTS/CHEST OPEN 01.WAV",
+            Self::DoorOpen => "Data/Sound/AMBIENTS/DOOR STONE OPEN.WAV",
+            Self::LevelUp => "Data/Sound/MISC/GAINLEVEL.WAV",
+        }
+    }
 }
 
 impl Default for AudioEngine {

@@ -1,5 +1,6 @@
-# Rust build artifacts
+# Rust build artifacts & local runtime quicksaves
 /target/
+/saves/
 **/*.rs.bk
 
 # OS / IDE clutter

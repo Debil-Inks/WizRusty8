@@ -53,6 +53,7 @@ impl Wiz8Vfs {
             root.join("Data").join("DATA.SLF"),
             root.join("Levels").join("LEVELS.SLF"),
             root.join("Data").join("MONSTERS").join("MONSTERS.SLF"),
+            root.join("Data").join("Sound").join("SOUND.SLF"),
         ];
         for path in &base_archives {
             if path.is_file() {

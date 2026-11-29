@@ -145,9 +145,12 @@ impl TextureSlot {
     }
 }
 
-/// Live morph-target animated `.MON` creature placed in the 3D level.
+/// Live morph-target animated `.MON` creature or NPC placed in the 3D level.
 pub struct AnimatedMonster {
     pub label: String,
+    pub mon_key: String,
+    pub is_npc: bool,
+    pub alive: bool,
     pub mesh: StMesh,
     pub position: Vec3,
     pub yaw: f32,
@@ -159,6 +162,15 @@ pub struct AnimatedMonster {
     /// Order of polygon indices grouped by GPU texture index so dynamic updates match `batches`.
     poly_order: Vec<usize>,
     scratch: Vec<WorldVertex>,
+}
+
+/// Interactive prop (treasure chest, relic shrine, or portal door) placed at level waypoints.
+#[derive(Debug, Clone)]
+pub struct WorldInteractable {
+    pub id: String,
+    pub name: String,
+    pub position: Vec3,
+    pub opened: bool,
 }
 
 impl AnimatedMonster {
@@ -225,6 +237,7 @@ pub struct GpuLevelScene {
     pub atmosphere: ZoneAtmosphere,
     pub collider: LevelCollider,
     pub monsters: Vec<AnimatedMonster>,
+    pub interactables: Vec<WorldInteractable>,
     vertex_buffer: wgpu::Buffer,
     batches: Vec<DrawBatch>,
     textures: Vec<TextureSlot>,
@@ -580,8 +593,19 @@ impl World3dRenderer {
             usage: wgpu::BufferUsages::VERTEX | wgpu::BufferUsages::COPY_DST,
         });
 
+        let u_mon = mon_vfs_key.to_ascii_uppercase();
+        let u_lbl = label.to_ascii_uppercase();
+        let is_npc = u_mon.contains("HIGARDI")
+            || u_mon.contains("TRYNNIE_NPC")
+            || u_mon.contains("UMPANI")
+            || u_lbl.contains("NP_")
+            || u_lbl.contains("GUARD");
+
         let mut actor = AnimatedMonster {
             label,
+            mon_key: mon_vfs_key.to_string(),
+            is_npc,
+            alive: true,
             mesh,
             position: grounded_pos,
             yaw,
@@ -810,16 +834,36 @@ impl World3dRenderer {
             }
         }
 
+        // Place interactive chests/shrines along waypoints so players can loot real ITEMS.DBS gear
+        let mut interactables = Vec::new();
+        if let Some(graph) = &wpt {
+            let chest_names = ["Ironbound Supply Chest", "Ancient Relic Coffer", "Traveler's Cache"];
+            for (ci, &widx) in [1usize, 4usize, 8usize].iter().enumerate() {
+                if let Some(node) = graph.nodes.get(widx) {
+                    let gy = collider
+                        .ground_height_at(node.position[0], node.position[2], node.position[1] + 600.0)
+                        .unwrap_or(node.position[1]);
+                    interactables.push(WorldInteractable {
+                        id: format!("{pvl_vfs_key}:chest{ci}"),
+                        name: chest_names[ci % chest_names.len()].to_string(),
+                        position: Vec3::new(node.position[0], gy, node.position[2]),
+                        opened: false,
+                    });
+                }
+            }
+        }
+
         let loaded_tex_count = textures.len().saturating_sub(1);
         let atmosphere = ZoneAtmosphere::for_level(pvl_vfs_key);
         log::info!(
-            "Uploaded '{}': {} tris, {} tex ({} animated IFL), {} landmarks, {} animated MON actors",
+            "Uploaded '{}': {} tris, {} tex ({} animated IFL), {} landmarks, {} animated MON actors, {} chests",
             pvl_vfs_key,
             triangle_count,
             loaded_tex_count,
             animated_tex_count,
             landmarks.len(),
-            monsters.len()
+            monsters.len(),
+            interactables.len()
         );
 
         GpuLevelScene {
@@ -833,6 +877,7 @@ impl World3dRenderer {
             atmosphere,
             collider,
             monsters,
+            interactables,
             vertex_buffer,
             batches,
             textures,
@@ -850,7 +895,9 @@ impl World3dRenderer {
     ) {
         // Animate morph-target monster meshes smoothly on CPU -> GPU dynamic VB
         for mon in &mut scene.monsters {
-            mon.update_animation(queue, anim_time);
+            if mon.alive {
+                mon.update_animation(queue, anim_time);
+            }
         }
 
         let aspect = (self.depth_size.0 as f32) / (self.depth_size.1.max(1) as f32);
@@ -904,6 +951,9 @@ impl World3dRenderer {
 
         // 2. Live morph-animated 3D .MON creatures
         for mon in &scene.monsters {
+            if !mon.alive {
+                continue;
+            }
             pass.set_vertex_buffer(0, mon.vertex_buffer.slice(..));
             for batch in &mon.batches {
                 pass.set_bind_group(1, &mon.textures[batch.tex_idx], &[]);

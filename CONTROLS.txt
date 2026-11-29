@@ -1,5 +1,5 @@
 ====================================================================
-  WizRusty8 — Controls & Launch Guide (Milestone 3)
+  WizRusty8 — Controls & Launch Guide (Milestone 4)
 ====================================================================
 
 LAUNCH COMMANDS (PowerShell in d:\AntigravityFolder\Wizardry8Redo)
@@ -18,8 +18,9 @@ LAUNCH COMMANDS (PowerShell in d:\AntigravityFolder\Wizardry8Redo)
       Print all 34 playable levels discovered in LEVELS.SLF.
 
   .\target\release\wizardry8-redo.exe --headless-check
-      Verify VFS, all 5 RPG .DBS databases, .STI fonts, 34 levels,
-      35 waypoint graphs & 1,087 .MON models.
+      Verify VFS (5 archives, 37,200+ files), all 5 RPG .DBS databases,
+      all 165 .NSF dialogue scripts, .STI fonts, 34 levels, 35 waypoint
+      graphs, 1,087 .MON models, and SOUND.SLF WAV effects.
 
   .\target\release\wizardry8-redo.exe --data-dir "E:\GOG Games\Wizardry 8"
       Override your local Wizardry 8 installation folder (or set WIZ8_DATA_DIR).
@@ -27,11 +28,11 @@ LAUNCH COMMANDS (PowerShell in d:\AntigravityFolder\Wizardry8Redo)
 MAIN MENU CONTROLS
 --------------------------------------------------------------------
   Left Click           Activate hovered menu button
-                       (New Game opens Party Creation!)
+                       (New Game -> Party Creation; Load -> Quicksave or Arnika)
   Up / Down Arrows     Highlight menu button
   Enter / Space        Activate highlighted button
   C                    Open Party Creation screen directly
-  M                    Mute / unmute music
+  M                    Mute / unmute music & SFX
   Esc                  Quit
 
 PARTY CREATION CONTROLS (6-HERO ROSTER BUILDER)
@@ -51,25 +52,51 @@ PARTY CREATION CONTROLS (6-HERO ROSTER BUILDER)
 --------------------------------------------------------------------
   W / A / S / D        Walk / Strafe (floor & wall collision in Walk Mode)
   Left or Right Drag   Mouse look around
-  Arrow Keys           Turn / pitch camera (or scroll active DB browser)
+  Arrow Keys           Turn / pitch camera (or scroll active overlay)
   Space                Jump (Walk Mode) / Ascend (Free-Fly Mode)
   Q or Left Ctrl       Descend (Free-Fly Mode)
   Shift                Sprint (Walk Mode) / 4x speed (Free-Fly Mode)
   G                    Toggle Walk Mode (gravity + collision) <-> Free-Fly Mode
   N                    Teleport to next Named Position Point / Landmark
-                       (e.g. NP_ViMon, spiderman, location_roach01 in Monastery)
   [ / ]                Cycle through all 34 Wizardry 8 levels live
-  M                    Mute / unmute zone soundtrack
+  M                    Mute / unmute soundtrack & sound effects
   Esc                  Close active overlay / Return to Main Menu
 
-IN-WORLD RPG OVERLAYS & DATABASE BROWSERS (MILESTONE 3)
+MILESTONE 4 GAMEPLAY: COMBAT, INVENTORY, LOOT, DIALOGUE & SAVES
+--------------------------------------------------------------------
+  F                    Context Interact with nearest target:
+                         - Open nearby Supply Chest (loot from ITEMS.DBS + Gold)
+                         - Talk to nearby NPC (.NSF dialogue script)
+                         - Engage nearby 3D monster in Phase Combat
+  K                    Engage nearest hostile monster in Phase Combat
+  T                    Talk to Zone NPC (.NSF Dialogue: Up/Dn topic, Enter ask,
+                       Left/Right switch among all 165 Wizardry 8 NPCs)
+  E                    Open Party Inventory & Equipment (1-6 Hero, Up/Dn item,
+                       Enter equip weapon/shield/armor or drink potion)
+  R                    Camp & Rest (restore full Party HP, Stamina & SP)
+  F5                   Quicksave (saves/quicksave.w8s)
+  F9                   Quickload (restores level, pose, party, gear & world flags)
+
+PHASE-BASED COMBAT CONTROLS (WHEN IN COMBAT)
+--------------------------------------------------------------------
+  1 - 6                Select Hero to plan orders
+  Tab                  Cycle targeted enemy
+  A                    Order Hero: Melee / Weapon Attack
+  S                    Order Hero: Cast Offensive Spell (Energy Blast/Frost/Fireball)
+  D                    Order Hero: Cast Support Spell (Heal Wounds / Bless)
+  V                    Order Hero: Defend (+6 AC for the round)
+  Q                    Order Hero: Drink Healing Potion from backpack
+  L                    Order Hero: Attempt to Flee combat
+  Enter / Space        Execute Initiative-Ordered Round (or finish after victory)
+
+PARTY & DATABASE BROWSER OVERLAYS
 --------------------------------------------------------------------
   1 - 6                Select active hero in sidebar / Party Sheet
   C                    Open Party Creation screen to edit party
   P                    Toggle Party Sheet modal (stats, resistances, starter kit)
   I                    Toggle ITEMS.DBS browser (all 819 items)
   B                    Toggle SPELLTABLES.DBS browser (all 150 spells)
-  O                    Toggle MONSTERS.DBS bestiary (all 595 foes + NPC/Fact totals)
+  O                    Toggle MONSTERS.DBS bestiary (all 595 foes)
   H                    Toggle on-screen Controls Help overlay
   U                    Toggle on-screen HUD & right-edge party portrait sidebar
-  Up / Down / PgUp / PgDn   Scroll rows in Items, Spells, or Bestiary modals
+  Up / Down / PgUp / PgDn   Scroll rows in DB browsers

@@ -1,5 +1,6 @@
 //! Character & 6-slot Party model for clean-room Wizardry 8 gameplay.
 
+use crate::inventory::{Equipment, EquipmentSlot, InventoryItem};
 use crate::professions::Profession;
 use crate::races::{Gender, Race};
 
@@ -117,6 +118,7 @@ pub struct Character {
     pub gender: Gender,
     pub profession: Profession,
     pub level: u16,
+    pub xp: u32,
     pub attributes: Attributes,
     pub bonus_points: u16,
     pub portrait_variant: usize,
@@ -126,6 +128,7 @@ pub struct Character {
     pub max_stamina: i32,
     pub sp: i32,
     pub max_sp: i32,
+    pub equipment: Equipment,
 }
 
 impl Character {
@@ -142,6 +145,7 @@ impl Character {
             gender,
             profession,
             level: 1,
+            xp: 0,
             attributes: race.base_attributes(gender),
             bonus_points: STARTING_BONUS_POINTS,
             portrait_variant,
@@ -151,14 +155,41 @@ impl Character {
             max_stamina: 1,
             sp: 0,
             max_sp: 0,
+            equipment: default_equipment_for(profession),
         };
         c.auto_spend_for_profession(profession);
         c.recalculate_vitals();
         c
     }
 
-    /// Resets bonus allocation to race+gender base and auto-assigns minimum points
-    /// needed for the chosen profession (if affordable).
+    pub fn armor_class(&self) -> i32 {
+        8 + (self.attributes.speed as i32 / 15) + self.equipment.armor_bonus()
+    }
+
+    pub fn next_level_xp(&self) -> u32 {
+        let lvl = self.level as u32;
+        lvl * lvl * 120
+    }
+
+    /// Awards XP and levels up automatically if the threshold is reached. Returns `true` on level-up.
+    pub fn award_xp(&mut self, amount: u32) -> bool {
+        self.xp = self.xp.saturating_add(amount);
+        let mut leveled = false;
+        while self.xp >= self.next_level_xp() {
+            self.level += 1;
+            self.bonus_points += 6;
+            self.recalculate_vitals();
+            leveled = true;
+        }
+        leveled
+    }
+
+    pub fn rest_full(&mut self) {
+        self.hp = self.max_hp;
+        self.stamina = self.max_stamina;
+        self.sp = self.max_sp;
+    }
+
     pub fn set_race_and_gender(&mut self, race: Race, gender: Gender) {
         self.race = race;
         self.gender = gender;
@@ -171,7 +202,6 @@ impl Character {
         self.recalculate_vitals();
     }
 
-    /// Attempts to spend bonus points to meet `profession`'s minimums.
     pub fn auto_spend_for_profession(&mut self, profession: Profession) {
         let min = profession.min_attributes();
         for kind in AttributeKind::ALL {
@@ -193,11 +223,11 @@ impl Character {
             self.attributes = self.race.base_attributes(self.gender);
             self.bonus_points = STARTING_BONUS_POINTS;
         }
+        self.equipment = default_equipment_for(profession);
         self.auto_spend_for_profession(profession);
         self.recalculate_vitals();
     }
 
-    /// Adjust an attribute by `+1` or `-1` (bounded by race base floor and 100 ceiling).
     pub fn adjust_attribute(&mut self, kind: AttributeKind, delta: i8) -> bool {
         let base = self.race.base_attributes(self.gender).get(kind);
         let cur = self.attributes.get(kind);
@@ -248,14 +278,148 @@ impl Character {
     }
 }
 
+fn default_equipment_for(profession: Profession) -> Equipment {
+    let weapon = match profession {
+        Profession::Fighter | Profession::Lord => InventoryItem {
+            item_id: 7,
+            name: "Longsword".to_string(),
+            category: 0,
+            min_damage: 3,
+            max_damage: 9,
+            armor_class: 0,
+            price: 60,
+            weight_tenths: 50,
+        },
+        Profession::Valkyrie => InventoryItem {
+            item_id: 20,
+            name: "Spear".to_string(),
+            category: 1,
+            min_damage: 3,
+            max_damage: 8,
+            armor_class: 0,
+            price: 55,
+            weight_tenths: 55,
+        },
+        Profession::Ranger => InventoryItem {
+            item_id: 30,
+            name: "Short Bow".to_string(),
+            category: 3,
+            min_damage: 3,
+            max_damage: 8,
+            armor_class: 0,
+            price: 250,
+            weight_tenths: 35,
+        },
+        Profession::Samurai => InventoryItem {
+            item_id: 14,
+            name: "Katana".to_string(),
+            category: 0,
+            min_damage: 4,
+            max_damage: 10,
+            armor_class: 0,
+            price: 180,
+            weight_tenths: 45,
+        },
+        Profession::Priest => InventoryItem {
+            item_id: 16,
+            name: "Mace".to_string(),
+            category: 0,
+            min_damage: 2,
+            max_damage: 7,
+            armor_class: 0,
+            price: 45,
+            weight_tenths: 60,
+        },
+        Profession::Mage | Profession::Psionic | Profession::Bishop | Profession::Monk => {
+            InventoryItem {
+                item_id: 24,
+                name: "Quarterstaff".to_string(),
+                category: 1,
+                min_damage: 2,
+                max_damage: 6,
+                armor_class: 0,
+                price: 25,
+                weight_tenths: 40,
+            }
+        }
+        _ => InventoryItem {
+            item_id: 0,
+            name: "Dagger".to_string(),
+            category: 0,
+            min_damage: 2,
+            max_damage: 6,
+            armor_class: 0,
+            price: 15,
+            weight_tenths: 10,
+        },
+    };
+
+    let offhand = match profession {
+        Profession::Fighter | Profession::Valkyrie | Profession::Lord => Some(InventoryItem {
+            item_id: 95,
+            name: "Round Shield".to_string(),
+            category: 5,
+            min_damage: 0,
+            max_damage: 0,
+            armor_class: 3,
+            price: 75,
+            weight_tenths: 60,
+        }),
+        _ => None,
+    };
+
+    let armor = Some(match profession {
+        Profession::Fighter | Profession::Valkyrie | Profession::Lord | Profession::Priest => {
+            InventoryItem {
+                item_id: 120,
+                name: "Chain Hauberk".to_string(),
+                category: 6,
+                min_damage: 0,
+                max_damage: 0,
+                armor_class: 6,
+                price: 380,
+                weight_tenths: 190,
+            }
+        }
+        Profession::Mage | Profession::Psionic | Profession::Bishop | Profession::Alchemist => {
+            InventoryItem {
+                item_id: 112,
+                name: "Traveler's Robe".to_string(),
+                category: 6,
+                min_damage: 0,
+                max_damage: 0,
+                armor_class: 2,
+                price: 65,
+                weight_tenths: 40,
+            }
+        }
+        _ => InventoryItem {
+            item_id: 115,
+            name: "Leather Cuirass".to_string(),
+            category: 6,
+            min_damage: 0,
+            max_damage: 0,
+            armor_class: 4,
+            price: 285,
+            weight_tenths: 140,
+        },
+    });
+
+    Equipment {
+        weapon: Some(weapon),
+        offhand,
+        armor,
+    }
+}
+
 #[derive(Debug, Clone)]
 pub struct Party {
     pub members: Vec<Character>,
     pub gold: u32,
+    pub backpack: Vec<InventoryItem>,
 }
 
 impl Party {
-    /// Creates an iconic, balanced 6-member Wizardry 8 starter party ready for the Monastery.
     pub fn default_starter() -> Self {
         Self {
             members: vec![
@@ -273,31 +437,102 @@ impl Party {
                 Character::new("Lyra", Race::Faerie, Gender::Female, Profession::Mage, 0),
             ],
             gold: 250,
+            backpack: vec![
+                InventoryItem {
+                    item_id: 200,
+                    name: "Light Heal Potion".to_string(),
+                    category: 10,
+                    min_damage: 0,
+                    max_damage: 0,
+                    armor_class: 0,
+                    price: 50,
+                    weight_tenths: 5,
+                },
+                InventoryItem {
+                    item_id: 200,
+                    name: "Light Heal Potion".to_string(),
+                    category: 10,
+                    min_damage: 0,
+                    max_damage: 0,
+                    armor_class: 0,
+                    price: 50,
+                    weight_tenths: 5,
+                },
+                InventoryItem {
+                    item_id: 9,
+                    name: "Broad Sword".to_string(),
+                    category: 0,
+                    min_damage: 4,
+                    max_damage: 11,
+                    armor_class: 0,
+                    price: 165,
+                    weight_tenths: 65,
+                },
+                InventoryItem {
+                    item_id: 124,
+                    name: "Plate Cuirass".to_string(),
+                    category: 6,
+                    min_damage: 0,
+                    max_damage: 0,
+                    armor_class: 9,
+                    price: 850,
+                    weight_tenths: 240,
+                },
+            ],
         }
+    }
+
+    pub fn rest_party(&mut self) {
+        for m in &mut self.members {
+            m.rest_full();
+        }
+    }
+
+    /// Equips `backpack[bp_idx]` onto `members[hero_idx]` (or drinks potion), swapping prior item back.
+    pub fn use_or_equip_backpack_item(&mut self, hero_idx: usize, bp_idx: usize) -> Option<String> {
+        if hero_idx >= self.members.len() || bp_idx >= self.backpack.len() {
+            return None;
+        }
+        if self.backpack[bp_idx].is_consumable_heal() {
+            let item = self.backpack.remove(bp_idx);
+            let h = &mut self.members[hero_idx];
+            let gained = 25.min(h.max_hp - h.hp);
+            h.hp += gained;
+            return Some(format!("{} used {} (+{gained} HP)", h.name, item.name));
+        }
+        let slot: EquipmentSlot = self.backpack[bp_idx].target_slot()?;
+        let item = self.backpack.remove(bp_idx);
+        let item_name = item.name.clone();
+        let prev = self.members[hero_idx].equipment.set(slot, Some(item));
+        if let Some(old) = prev {
+            self.backpack.push(old);
+        }
+        Some(format!(
+            "{} equipped {} ({})",
+            self.members[hero_idx].name,
+            item_name,
+            slot.label()
+        ))
     }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::combat::{CombatEnemy, CombatOutcome, CombatState};
+    use crate::save::SaveSnapshot;
+    use std::collections::HashSet;
 
     #[test]
     fn default_party_has_six_valid_heroes() {
         let party = Party::default_starter();
         assert_eq!(party.members.len(), MAX_PARTY_SIZE);
         for hero in &party.members {
-            assert!(
-                hero.is_profession_valid(),
-                "{} ({:?} {:?}) should qualify for {:?}",
-                hero.name,
-                hero.race,
-                hero.gender,
-                hero.profession
-            );
+            assert!(hero.is_profession_valid());
             assert!(hero.max_hp > 10);
             assert!(hero.max_stamina > 50);
+            assert!(hero.equipment.weapon.is_some());
         }
-        // Mage & Priest start with spell points; Fighter does not
         assert_eq!(party.members[0].max_sp, 0);
         assert!(party.members[4].max_sp > 0);
         assert!(party.members[5].max_sp > 0);
@@ -320,5 +555,57 @@ mod tests {
     fn valkyrie_is_female_only() {
         assert!(!Profession::Valkyrie.gender_allowed(Gender::Male));
         assert!(Profession::Valkyrie.gender_allowed(Gender::Female));
+    }
+
+    #[test]
+    fn combat_round_resolves_to_victory_and_awards_xp() {
+        let mut party = Party::default_starter();
+        let foes = vec![CombatEnemy {
+            name: "Swarming Roach".to_string(),
+            scene_actor_idx: Some(0),
+            hp: 12,
+            max_hp: 12,
+            armor_class: 6,
+            min_dmg: 1,
+            max_dmg: 3,
+            speed: 25,
+            xp_reward: 600,
+            gold_reward: 45,
+        }];
+        let mut combat = CombatState::start(&party, foes, None, 12345);
+        for _ in 0..10 {
+            combat.execute_round(&mut party);
+            if combat.outcome != CombatOutcome::Ongoing {
+                break;
+            }
+        }
+        assert!(matches!(combat.outcome, CombatOutcome::Victory { .. }));
+        assert!(party.gold >= 295);
+        assert!(party.members[0].xp > 0);
+    }
+
+    #[test]
+    fn save_snapshot_roundtrips_cleanly() {
+        let mut party = Party::default_starter();
+        party.gold = 777;
+        party.members[0].award_xp(250);
+        let snap = SaveSnapshot {
+            level_key: "LEVELS/MONASTERY/MONASTERY1.PVL".to_string(),
+            camera_pos: [100.0, 825.0, -450.0],
+            camera_yaw: 1.25,
+            camera_pitch: -0.1,
+            walk_mode: true,
+            party,
+            defeated_actors: HashSet::from(["MONASTERY1:0".to_string()]),
+            opened_chests: HashSet::from(["MONASTERY1:chest0".to_string()]),
+        };
+        let bytes = snap.to_bytes();
+        let loaded = SaveSnapshot::from_bytes(&bytes).expect("decode snapshot");
+        assert_eq!(loaded.level_key, snap.level_key);
+        assert_eq!(loaded.party.gold, 777);
+        assert_eq!(loaded.party.members.len(), 6);
+        assert_eq!(loaded.party.members[0].level, 2);
+        assert!(loaded.defeated_actors.contains("MONASTERY1:0"));
+        assert!(loaded.opened_chests.contains("MONASTERY1:chest0"));
     }
 }

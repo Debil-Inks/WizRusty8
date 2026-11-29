@@ -113,9 +113,23 @@ All binary observations below were collected from the shipped GOG Windows instal
 ### 11. Clean-Room Design Boundaries (Milestone 3)
 - `crates/wiz8-rules` implements clean-room Wizardry 8 racial base attributes, gender adjustments, profession eligibility minimums, resistances, and Level 1 HP/Stamina/SP formulas (not copied from `Wiz8.exe` tables).
 
+## Verified File Formats (Milestone 4)
+
+### 12. Sound Effects Archive (`Data\Sound\SOUND.SLF`)
+- Standard Sir-Tech `.SLF` archive (`path_to_library = "Data\\Sound\\"`), containing **25,334** `.WAV` audio assets across `AMBIENTS/`, `COMBAT/`, `FOOTSTEPS/`, `MISC/`, `NPCS/`, and `PCS/` (e.g. `COMBAT/ATTACK_SWORD_LARGE.WAV`, `COMBAT/MAGIC_HIT_SOUND.WAV`, `AMBIENTS/CHEST OPEN 01.WAV`, `AMBIENTS/DOOR STONE OPEN.WAV`, `MISC/GAINLEVEL.WAV`, `MISC/INTERFACE CLICK 01.WAV`).
+
+### 13. NPC Dialogue Scripts (`Data\NPC SCRIPTS\*.NSF`)
+- **Verified against:** All **165/165** `.NSF` files in `DATA.SLF` (e.g. `NPC_BURZ.NSF`, `NPC_MYLES.NSF`, `NPC_HELI.NSF`, `NPC_ANTONE.NSF`, `NPC_ALETHEIDES.NSF`).
+- **Observed binary structure:**
+  - Header: `0xFFFFFFFF` sentinel + `node_count: u32`.
+  - Dialogue strings: `[0x01, char_len: u16, utf16le_chars[char_len]]`.
+  - Topic keywords (e.g. `ARNIKA`, `BAYJIN`, `TRYNTON`, `RAPAX CASTLE`): `[len: u16, ascii_bytes[len]]` serialized immediately after their reply body and inline link words (confirmed against `NPC_BURZ.NSF`: `"Oh, Arnika's the city of the Higardi..."` -> `ARNIKA`, `"It's too far from here to worry about."` -> `BAYJIN`, `"You just look for the biggest tree in the forest south of Arnika..."` -> `TRYNTON`).
+
+### 14. Clean-Room Design Boundaries (Milestone 4)
+- `crates/wiz8-rules/src/combat.rs`, `inventory.rs`, and `save.rs` implement clean-room phase-based combat resolution, spell effects, equipment/backpack swapping, and `W8RS` binary quicksave snapshots (`saves/quicksave.w8s`) rather than reimplementing the original `Wiz8.exe` `.SAV` memory dump format.
+
 ## Open Unknowns for Future Milestones
-- `.PVL` placed props/triggers/automap full runtime interaction (doors, chests, switches, zone transitions).
-- `.OCT` octree spatial partitioning & ray/visibility culling.
-- Remaining `.DBS` tables (`ENCOUNTERTABLES.DBS`, `SKILLS.DBS`, spell effect formulas) and combat/hit resolution.
-- `.NSF` NPC script bytecode & dialogue/quest state machine.
-- Save-game binary format (`Saves\*.SAV`).
+- `.PVL` placed triggers/switches/zone-portal geometry & automatic level transitions.
+- `.OCT` octree spatial partitioning & frustum/portal visibility culling.
+- Full `.NSF` bytecode condition/action opcodes (quest fact flags, merchant buy/sell UI, RPC recruitment).
+- Original `Wiz8.exe` `.SAV` save-game importer.
