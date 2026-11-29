@@ -2,6 +2,7 @@
 //! Inventory/Equipment, Phase-Based Combat, Save/Load, and 6-member Party management.
 
 pub mod combat;
+pub mod formation;
 pub mod inventory;
 pub mod lockpick;
 pub mod party;
@@ -13,8 +14,10 @@ pub mod save;
 pub mod skills;
 
 pub use combat::{
-    CombatEnemy, CombatOutcome, CombatSpell, CombatState, PlannedAction, RoundEffects, StatusEffect,
+    CombatEnemy, CombatOutcome, CombatSpell, CombatState, EnemyAbility, PlannedAction,
+    RoundEffects, StatusEffect,
 };
+pub use formation::{EnemyRange, FormationZone, WeaponRange};
 pub use inventory::{Equipment, EquipmentSlot, InventoryItem};
 pub use lockpick::{LockpickOutcome, LockpickState, TrapKind};
 pub use party::{AttributeKind, Attributes, Character, Party};

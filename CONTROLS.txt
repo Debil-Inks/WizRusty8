@@ -1,5 +1,5 @@
 ====================================================================
-  WizRusty8 — Controls & Launch Guide (Milestone 9)
+  WizRusty8 — Controls & Launch Guide (Milestone 10)
 ====================================================================
 
 LAUNCH COMMANDS (PowerShell in d:\AntigravityFolder\Wizardry8Redo)
@@ -62,8 +62,10 @@ PARTY CREATION CONTROLS (6-HERO ROSTER BUILDER)
   M                    Mute / unmute soundtrack & sound effects
   Esc                  Close active overlay / Return to Main Menu
 
-MILESTONE 4–8 GAMEPLAY: SKILLS, SPELLS PL1-7, QUESTS, LOCKS, RPCs & SHOPS
+MILESTONE 4–10 GAMEPLAY: FORMATION, 3D COMBAT, SKILLS, QUESTS, LOCKS & SHOPS
 --------------------------------------------------------------------
+  Y                    Open 5-Zone Party Formation Wheel (1-6 Hero, Click
+                       Zone or W:Front A:Left D:Right S:Center X:Rear)
   Z                    Open Skills & Level-Up Sheet (1-6 Hero, Click or
                        Up/Down + Enter to spend Attribute & Skill points!)
   L                    Open Quest Journal & FACT.DBS Story Ledger
@@ -71,36 +73,39 @@ MILESTONE 4–8 GAMEPLAY: SKILLS, SPELLS PL1-7, QUESTS, LOCKS, RPCs & SHOPS
   V                    Toggle Full-Screen Tactical Automap (+ / - or Wheel Zoom)
   J                    Open Merchant Buy/Sell Shop (all 13 NPC.DBS merchants)
   F                    Context Interact with nearest target:
-                         - Pick Lock / Disarm Trap on locked .PVL Doors & Chests
+                         - Pick Lock / Disarm Trap on locked 3D .PVL Doors & Chests
                            (Keys 1-5 or Click brass pins, D Disarm, X Force)
                          - Open unlocked 3D Supply Chests (ITEMS.DBS loot + Gold)
                          - Pull .PVL Switches / Levers
-                         - Enter glowing 3D Zone Exit Portal (next connected zone)
+                         - Enter floor doorway Zone Exit Rune (next connected zone)
                          - Talk to nearby NPC (.NSF dialogue; S Shop, R Recruit RPC)
-                         - Engage nearby 3D monster in Phase Combat
-  K                    Engage nearest hostile monster in Phase Combat
+                         - Engage nearby 3D monster in Live 3D Combat
+  K (or walk close)    Engage nearest hostile monster in Live 3D Combat
   T                    Talk to Zone NPC (.NSF Dialogue: Up/Dn/Click topic,
                        Left/Right switch NPC, S open Shop, R Recruit RPCs like
                        Vi Domina, Myles, Madras, Sparkle, Saxx & RFS-81!)
-  E                    Open Party Inventory & Equipment (1-6 Hero, Click/Enter)
+  E                    Open 7-Slot Equipment & Pack (Weapon, Shield/Off, Helm,
+                       Torso, Legs, Hands/Feet, Cloak/Ring — 1-6 Hero, Click/Enter)
   R                    Camp & Rest (restore full Party HP, Stamina & SP)
-  F5                   Quicksave (saves/quicksave.w8s - W8RS v2 incl. Quests!)
-  F9                   Quickload (restores level, pose, party, gear & facts)
+  F5                   Quicksave (saves/quicksave.w8s - W8RS v4 incl. Formation!)
+  F9                   Quickload (restores level, pose, party, 7-slot gear & facts)
 
-PHASE-BASED COMBAT CONTROLS (WHEN IN COMBAT)
+LIVE 3D PHASE-BASED COMBAT CONTROLS (WHEN IN COMBAT)
 --------------------------------------------------------------------
-  1 - 6 (or Click)     Select Hero to plan orders
-  Tab (or Click Foe)   Cycle targeted enemy
-  A                    Order Hero: Melee / Weapon Attack
-  S                    Cycle Offensive/Control Spells (Energy Blast, Frost,
+  1 - 6 (or Click)     Select Hero to plan orders (open center viewport shows 3D foes!)
+  Tab (or Click Card)  Cycle targeted enemy (shows Range: CLOSE/MID/FAR & HP)
+  Y / G (or Click Mini)Open Formation Wheel or click Mini-Wheel zone directly!
+  A (or [A]Atk)        Order Hero: Weapon Attack (respects MEL/EXT/THR/RNG reach!)
+  S (or [S]Spl)        Cycle Offensive/Control Spells (Energy Blast, Frost,
                        Acid Splash [Poison], Magic Missiles, Fireball,
                        Sleep, Paralyze)
-  D                    Cycle Support Spells (Heal Wounds, Bless, Cure Poison)
+  D (or [D]Hel)        Cycle Support Spells (Heal Wounds, Bless, Cure Poison)
   + / - (Left / Right) Adjust Spell Power Level 1..7 (scales SP & potency!)
-  V                    Order Hero: Defend (+6 AC for the round)
-  Q                    Order Hero: Drink Healing Potion from backpack
-  L                    Order Hero: Attempt to Flee combat
-  Enter / Space        Execute Initiative-Ordered Round (launches 3D spell orbs!)
+  V (or [V]Def)        Order Hero: Defend (+6 AC for the round)
+  Q (or [Q]Pot)        Order Hero: Drink Healing Potion from backpack
+  L                    Order Hero: Attempt to Flee combat (4s grace cooldown)
+  Enter / Space / GO   Execute Initiative-Ordered Round (launches 3D spell orbs!)
+  T / Enter / Click    Claim Battle Spoils & Loot on Victory screen!
 
 PARTY & DATABASE BROWSER OVERLAYS
 --------------------------------------------------------------------

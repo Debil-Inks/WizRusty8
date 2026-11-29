@@ -1,6 +1,7 @@
 //! Character & 6-slot Party model for clean-room Wizardry 8 gameplay.
 
 use crate::combat::StatusEffect;
+use crate::formation::FormationZone;
 use crate::inventory::{Equipment, EquipmentSlot, InventoryItem};
 use crate::professions::Profession;
 use crate::races::{Gender, Race};
@@ -134,6 +135,7 @@ pub struct Character {
     pub sp: i32,
     pub max_sp: i32,
     pub equipment: Equipment,
+    pub formation: FormationZone,
 }
 
 impl Character {
@@ -164,6 +166,7 @@ impl Character {
             sp: 0,
             max_sp: 0,
             equipment: default_equipment_for(profession),
+            formation: FormationZone::default_for_profession(profession),
         };
         c.auto_spend_for_profession(profession);
         c.recalculate_vitals();
@@ -248,6 +251,7 @@ impl Character {
         }
         self.equipment = default_equipment_for(profession);
         self.skills = Skills::for_profession(profession);
+        self.formation = FormationZone::default_for_profession(profession);
         self.auto_spend_for_profession(profession);
         self.recalculate_vitals();
     }
@@ -308,6 +312,9 @@ fn default_equipment_for(profession: Profession) -> Equipment {
             item_id: 7,
             name: "Longsword".to_string(),
             category: 0,
+            range: 0,
+            initiative: 0,
+            to_hit: 1,
             min_damage: 3,
             max_damage: 9,
             armor_class: 0,
@@ -318,6 +325,9 @@ fn default_equipment_for(profession: Profession) -> Equipment {
             item_id: 20,
             name: "Spear".to_string(),
             category: 1,
+            range: 1,
+            initiative: 0,
+            to_hit: 1,
             min_damage: 3,
             max_damage: 8,
             armor_class: 0,
@@ -325,11 +335,14 @@ fn default_equipment_for(profession: Profession) -> Equipment {
             weight_tenths: 55,
         },
         Profession::Ranger => InventoryItem {
-            item_id: 30,
+            item_id: 110,
             name: "Short Bow".to_string(),
             category: 3,
+            range: 3,
+            initiative: -1,
+            to_hit: 1,
             min_damage: 3,
-            max_damage: 8,
+            max_damage: 9,
             armor_class: 0,
             price: 250,
             weight_tenths: 35,
@@ -338,6 +351,9 @@ fn default_equipment_for(profession: Profession) -> Equipment {
             item_id: 14,
             name: "Katana".to_string(),
             category: 0,
+            range: 0,
+            initiative: 2,
+            to_hit: 1,
             min_damage: 4,
             max_damage: 10,
             armor_class: 0,
@@ -348,6 +364,9 @@ fn default_equipment_for(profession: Profession) -> Equipment {
             item_id: 16,
             name: "Mace".to_string(),
             category: 0,
+            range: 0,
+            initiative: -1,
+            to_hit: 0,
             min_damage: 2,
             max_damage: 7,
             armor_class: 0,
@@ -359,6 +378,9 @@ fn default_equipment_for(profession: Profession) -> Equipment {
                 item_id: 24,
                 name: "Quarterstaff".to_string(),
                 category: 1,
+                range: 1,
+                initiative: 1,
+                to_hit: 0,
                 min_damage: 2,
                 max_damage: 6,
                 armor_class: 0,
@@ -370,6 +392,9 @@ fn default_equipment_for(profession: Profession) -> Equipment {
             item_id: 0,
             name: "Dagger".to_string(),
             category: 0,
+            range: 0,
+            initiative: 4,
+            to_hit: 0,
             min_damage: 2,
             max_damage: 6,
             armor_class: 0,
@@ -380,24 +405,30 @@ fn default_equipment_for(profession: Profession) -> Equipment {
 
     let offhand = match profession {
         Profession::Fighter | Profession::Valkyrie | Profession::Lord => Some(InventoryItem {
-            item_id: 95,
+            item_id: 144,
             name: "Round Shield".to_string(),
             category: 5,
+            range: 0,
+            initiative: 0,
+            to_hit: 0,
             min_damage: 0,
             max_damage: 0,
-            armor_class: 3,
+            armor_class: 2,
             price: 75,
             weight_tenths: 60,
         }),
         _ => None,
     };
 
-    let armor = Some(match profession {
+    let torso = Some(match profession {
         Profession::Fighter | Profession::Valkyrie | Profession::Lord | Profession::Priest => {
             InventoryItem {
                 item_id: 120,
                 name: "Chain Hauberk".to_string(),
                 category: 6,
+                range: 0,
+                initiative: 0,
+                to_hit: 0,
                 min_damage: 0,
                 max_damage: 0,
                 armor_class: 6,
@@ -410,6 +441,9 @@ fn default_equipment_for(profession: Profession) -> Equipment {
                 item_id: 112,
                 name: "Traveler's Robe".to_string(),
                 category: 6,
+                range: 0,
+                initiative: 0,
+                to_hit: 0,
                 min_damage: 0,
                 max_damage: 0,
                 armor_class: 2,
@@ -421,6 +455,9 @@ fn default_equipment_for(profession: Profession) -> Equipment {
             item_id: 115,
             name: "Leather Cuirass".to_string(),
             category: 6,
+            range: 0,
+            initiative: 0,
+            to_hit: 0,
             min_damage: 0,
             max_damage: 0,
             armor_class: 4,
@@ -432,7 +469,11 @@ fn default_equipment_for(profession: Profession) -> Equipment {
     Equipment {
         weapon: Some(weapon),
         offhand,
-        armor,
+        head: None,
+        torso,
+        legs: None,
+        hands_feet: None,
+        accessory: None,
     }
 }
 
@@ -463,44 +504,56 @@ impl Party {
             gold: 250,
             backpack: vec![
                 InventoryItem {
-                    item_id: 200,
-                    name: "Light Heal Potion".to_string(),
-                    category: 10,
+                    item_id: 335,
+                    name: "Potion of Light Heal".to_string(),
+                    category: 16,
+                    range: 2,
+                    initiative: 0,
+                    to_hit: 0,
                     min_damage: 0,
                     max_damage: 0,
                     armor_class: 0,
-                    price: 50,
+                    price: 100,
                     weight_tenths: 5,
                 },
                 InventoryItem {
-                    item_id: 200,
-                    name: "Light Heal Potion".to_string(),
-                    category: 10,
+                    item_id: 335,
+                    name: "Potion of Light Heal".to_string(),
+                    category: 16,
+                    range: 2,
+                    initiative: 0,
+                    to_hit: 0,
                     min_damage: 0,
                     max_damage: 0,
                     armor_class: 0,
-                    price: 50,
+                    price: 100,
                     weight_tenths: 5,
                 },
                 InventoryItem {
-                    item_id: 9,
-                    name: "Broad Sword".to_string(),
-                    category: 0,
-                    min_damage: 4,
-                    max_damage: 11,
-                    armor_class: 0,
-                    price: 165,
-                    weight_tenths: 65,
-                },
-                InventoryItem {
-                    item_id: 124,
-                    name: "Plate Cuirass".to_string(),
-                    category: 6,
+                    item_id: 210,
+                    name: "Steel Helm".to_string(),
+                    category: 8,
+                    range: 0,
+                    initiative: 0,
+                    to_hit: 0,
                     min_damage: 0,
                     max_damage: 0,
-                    armor_class: 9,
-                    price: 850,
-                    weight_tenths: 240,
+                    armor_class: 4,
+                    price: 350,
+                    weight_tenths: 40,
+                },
+                InventoryItem {
+                    item_id: 316,
+                    name: "Forest Cape".to_string(),
+                    category: 12,
+                    range: 0,
+                    initiative: 0,
+                    to_hit: 0,
+                    min_damage: 0,
+                    max_damage: 0,
+                    armor_class: 3,
+                    price: 450,
+                    weight_tenths: 20,
                 },
             ],
         }
@@ -583,21 +636,40 @@ mod tests {
 
     #[test]
     fn combat_round_resolves_to_victory_and_awards_xp() {
+        use crate::formation::EnemyRange;
         let mut party = Party::default_starter();
         let foes = vec![CombatEnemy {
             name: "Swarming Roach".to_string(),
             scene_actor_idx: Some(0),
+            level: 3,
             hp: 12,
             max_hp: 12,
             armor_class: 6,
             min_dmg: 1,
             max_dmg: 3,
+            attack_rating: 7,
+            swings: 1,
             speed: 25,
             xp_reward: 600,
             gold_reward: 45,
+            range: EnemyRange::Close,
+            ability: None,
             status: None,
         }];
-        let mut combat = CombatState::start(&party, foes, None, 12345);
+        let loot = vec![InventoryItem {
+            item_id: 210,
+            name: "Steel Helm".to_string(),
+            category: 8,
+            range: 0,
+            initiative: 0,
+            to_hit: 0,
+            min_damage: 0,
+            max_damage: 0,
+            armor_class: 4,
+            price: 350,
+            weight_tenths: 40,
+        }];
+        let mut combat = CombatState::start(&party, foes, loot, 12345);
         for _ in 0..10 {
             combat.execute_round(&mut party);
             if combat.outcome != CombatOutcome::Ongoing {
@@ -607,6 +679,32 @@ mod tests {
         assert!(matches!(combat.outcome, CombatOutcome::Victory { .. }));
         assert!(party.gold >= 295);
         assert!(party.members[0].xp > 0);
+        assert_eq!(combat.loot_pool.len(), 1);
+        assert_eq!(combat.take_all_loot(&mut party), 1);
+        assert!(combat.loot_pool.is_empty());
+    }
+
+    #[test]
+    fn formation_reach_and_seven_slot_equipment_work() {
+        use crate::formation::{EnemyRange, FormationZone, WeaponRange};
+        let mut party = Party::default_starter();
+        // Starter formation: Borin (Front), Freya (Front), Kaelen (Left, Bow), Lyra (Rear, Staff)
+        assert_eq!(party.members[0].formation, FormationZone::Front);
+        assert_eq!(party.members[2].formation, FormationZone::Left);
+        assert_eq!(party.members[5].formation, FormationZone::Rear);
+        // Short melee in Rear cannot reach Close enemies, while Extended reaches Center and Long reaches Far!
+        assert!(!EnemyRange::Close.can_hero_strike(FormationZone::Rear, WeaponRange::Short));
+        assert!(EnemyRange::Close.can_hero_strike(FormationZone::Center, WeaponRange::Extended));
+        assert!(EnemyRange::Far.can_hero_strike(FormationZone::Rear, WeaponRange::Long));
+        // Equipping Steel Helm (cat 8) and Forest Cape (cat 12) populates Head & Accessory slots and raises AC!
+        let ac_before = party.members[0].armor_class();
+        let helm_idx = party.backpack.iter().position(|i| i.category == 8).unwrap();
+        party.use_or_equip_backpack_item(0, helm_idx);
+        let cloak_idx = party.backpack.iter().position(|i| i.category == 12).unwrap();
+        party.use_or_equip_backpack_item(0, cloak_idx);
+        assert!(party.members[0].equipment.head.is_some());
+        assert!(party.members[0].equipment.accessory.is_some());
+        assert_eq!(party.members[0].armor_class(), ac_before + 7);
     }
 
     #[test]

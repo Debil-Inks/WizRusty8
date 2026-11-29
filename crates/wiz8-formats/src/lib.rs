@@ -114,13 +114,19 @@ mod tests {
             "expected >=1080 parsed MON files, got {parsed_mons}"
         );
 
-        // 7. Milestone 3 core RPG databases (.DBS)
+        // 7. Milestone 3 & 10 core RPG databases (.DBS)
         let items = items_db::ItemsDb::parse(&vfs.read("Data/Databases/ITEMS.DBS").unwrap()).unwrap();
         assert_eq!(items.items.len(), 819);
         assert_eq!(items.items[0].name, "Dagger");
         assert_eq!(items.items[0].price, 15);
         assert_eq!(items.items[0].min_damage, 1);
         assert_eq!(items.items[0].max_damage, 4);
+        assert_eq!(items.items[0].initiative, 4);
+        assert_eq!(items.items[110].name, "Short Bow");
+        assert_eq!(items.items[110].category, 3);
+        assert_eq!(items.items[110].range, 3);
+        assert_eq!(items.items[210].category, 8); // Steel Helm
+        assert_eq!(items.items[335].category, 16); // Potion of Light Heal
 
         let spells =
             spells_db::SpellsDb::parse(&vfs.read("Data/Databases/SPELLTABLES.DBS").unwrap())
@@ -141,6 +147,14 @@ mod tests {
         assert_eq!(monsters.monsters.len(), 595);
         assert_eq!(monsters.monsters[0].name, "Lay Brother");
         assert_eq!(monsters.monsters[0].model_stem, "higardi_monk");
+        assert_eq!(monsters.monsters[0].level, 8);
+        assert_eq!(monsters.monsters[0].xp_value, 3619);
+        assert_eq!(monsters.monsters[4].name, "Swarming Roach");
+        assert_eq!(monsters.monsters[4].xp_value, 390);
+        assert_eq!(monsters.monsters[414].name, "Gregor");
+        assert_eq!(monsters.monsters[414].xp_value, 8061);
+        assert_eq!(monsters.monsters[414].swings, 3);
+        assert!(monsters.find_by_model_stem("Data/Monsters/SPIDER_SMALL_IDLE.MON").is_some());
 
         let npc_bytes = vfs.read("Data/Databases/NPC.DBS").unwrap();
         let npcs = npc_db::NpcDb::parse(&npc_bytes).unwrap();

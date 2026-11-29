@@ -4,8 +4,9 @@ mod rpg_ui;
 
 use clap::Parser;
 use gameplay_ui::{
-    build_combat_modal, build_dialogue_modal, build_inventory_modal, build_lockpick_modal,
-    build_quest_journal_modal, build_skills_levelup_modal, push_world_prompts, DialogueSession,
+    build_combat_modal, build_dialogue_modal, build_formation_modal, build_inventory_modal,
+    build_lockpick_modal, build_quest_journal_modal, build_skills_levelup_modal,
+    push_world_prompts, DialogueSession,
 };
 use glam::Vec3;
 use map_shop_ui::{
@@ -45,8 +46,8 @@ use wiz8_render::ui2d::{GpuSprite, Ui2dRenderer, UiDrawCall, VIRTUAL_HEIGHT, VIR
 use wiz8_render::world3d::{FlyCamera, GpuLevelScene, InteractableKind, World3dRenderer};
 use wiz8_rules::{
     find_rpc_for_nsf, AttributeKind, CombatEnemy, CombatOutcome, CombatSpell, CombatState,
-    InventoryItem, LockpickOutcome, LockpickState, Party, PlannedAction, QuestJournal,
-    SaveSnapshot, SkillKind,
+    EnemyAbility, EnemyRange, FormationZone, InventoryItem, LockpickOutcome, LockpickState, Party,
+    PlannedAction, QuestJournal, SaveSnapshot, SkillKind,
 };
 use wiz8_vfs::Wiz8Vfs;
 
@@ -137,6 +138,8 @@ struct Wiz8App {
     lockpick: Option<(usize, LockpickState)>,
     skills_row: usize,
     combat: Option<CombatState>,
+    combat_camera_target: Option<Vec3>,
+    combat_cooldown_until: Instant,
     dialogue: Option<DialogueSession>,
     selected_bp_idx: usize,
     defeated_actors: HashSet<String>,
@@ -187,6 +190,8 @@ impl Wiz8App {
             lockpick: None,
             skills_row: 0,
             combat: None,
+            combat_camera_target: None,
+            combat_cooldown_until: now,
             dialogue: None,
             selected_bp_idx: 0,
             defeated_actors: HashSet::new(),
@@ -389,7 +394,7 @@ impl Wiz8App {
 
     fn pick_real_loot_item(&mut self) -> InventoryItem {
         self.rng_counter = self.rng_counter.wrapping_add(17);
-        // Pick an interesting real weapon/armor/potion from ITEMS.DBS
+        // Pick an authentic weapon, shield, armor, helm, cloak, ring, boots, or potion from ITEMS.DBS
         let candidates: Vec<&wiz8_formats::items_db::ItemRecord> = self
             .dbs
             .items
@@ -397,9 +402,12 @@ impl Wiz8App {
             .iter()
             .filter(|it| {
                 !it.name.is_empty()
-                    && (it.category <= 6 || it.category == 10)
+                    && (it.category <= 3
+                        || (5..=12).contains(&it.category)
+                        || it.category == 16)
+                    && it.armor_class >= 0
                     && it.price >= 15
-                    && it.price <= 2500
+                    && it.price <= 2800
             })
             .collect();
         if let Some(rec) = candidates.get((self.rng_counter as usize * 31) % candidates.len().max(1))
@@ -408,6 +416,9 @@ impl Wiz8App {
                 item_id: rec.id,
                 name: rec.name.clone(),
                 category: rec.category,
+                range: rec.range,
+                initiative: rec.initiative,
+                to_hit: rec.to_hit,
                 min_damage: rec.min_damage,
                 max_damage: rec.max_damage,
                 armor_class: rec.armor_class,
@@ -416,14 +427,17 @@ impl Wiz8App {
             }
         } else {
             InventoryItem {
-                item_id: 0,
-                name: "Dagger".to_string(),
-                category: 0,
-                min_damage: 1,
-                max_damage: 4,
+                item_id: 335,
+                name: "Potion of Light Heal".to_string(),
+                category: 16,
+                range: 2,
+                initiative: 0,
+                to_hit: 0,
+                min_damage: 0,
+                max_damage: 0,
                 armor_class: 0,
-                price: 15,
-                weight_tenths: 10,
+                price: 100,
+                weight_tenths: 5,
             }
         }
     }
@@ -766,6 +780,9 @@ impl Wiz8App {
                     item_id: rec.id,
                     name: rec.name.clone(),
                     category: rec.category,
+                    range: rec.range,
+                    initiative: rec.initiative,
+                    to_hit: rec.to_hit,
                     min_damage: rec.min_damage,
                     max_damage: rec.max_damage,
                     armor_class: rec.armor_class,
@@ -852,62 +869,176 @@ impl Wiz8App {
 
     fn start_combat_with_actor(&mut self, actor_idx: Option<usize>, label: &str, mon_key: &str) {
         self.rng_counter = self.rng_counter.wrapping_add(101);
-        let u = mon_key.to_ascii_uppercase();
-        let (base_name, hp, ac, dmin, dmax, xp, gold) = if u.contains("SPIDER") {
-            ("Wolf Spider", 24, 9, 3, 7, 160, 28)
-        } else if u.contains("CRAB") {
-            ("Swarming Roach", 18, 8, 2, 5, 130, 20)
-        } else if u.contains("ACID_VINE") {
-            ("Acid Vine", 30, 10, 4, 8, 210, 35)
-        } else if u.contains("SAVANT") || u.contains("ANDROID") {
-            ("Savant Trooper", 46, 12, 6, 12, 340, 75)
-        } else if u.contains("RAPAX") || u.contains("GDEMON") {
-            ("Rapax Warrior", 58, 13, 7, 14, 420, 95)
-        } else if u.contains("TRANG") {
-            ("T'Rang Scout", 42, 11, 5, 11, 300, 65)
-        } else {
-            (label, 28, 9, 3, 7, 180, 35)
-        };
+
+        // Compute real 3D distance to actor so distant engages start at MID / FAR range!
+        let (actor_pos, start_range) = actor_idx
+            .and_then(|ai| {
+                self.gpu
+                    .as_ref()
+                    .and_then(|g| g.scene.as_ref())
+                    .and_then(|s| s.monsters.get(ai))
+                    .map(|m| m.position)
+            })
+            .map(|pos| {
+                let d = self.camera.position.distance(pos);
+                let rng = if d < 1200.0 {
+                    EnemyRange::Close
+                } else if d < 2500.0 {
+                    EnemyRange::Mid
+                } else {
+                    EnemyRange::Far
+                };
+                (Some(pos), rng)
+            })
+            .unwrap_or((None, EnemyRange::Close));
+
+        // Frame the live 3D enemy right in the open center viewport!
+        self.combat_camera_target = actor_pos.map(|p| p + Vec3::new(0.0, 440.0, 0.0));
+
+        // Look up authentic MONSTERS.DBS stats by model stem!
+        let db_rec = self.dbs.monsters.find_by_model_stem(mon_key).cloned();
+        let (base_name, level, hp, ac, dmin, dmax, atk_rating, swings, speed, xp, gold, ability) =
+            if let Some(m) = db_rec {
+                // Blend authentic MONSTERS.DBS HP + bonus dice so early roaches/spiders feel punchy
+                let eff_hp = (m.hp as i32 + (m.level as i32) * 4).clamp(14, 240);
+                let eff_ac = (m.armor_class as i32).clamp(7, 22);
+                let eff_min = (m.min_damage as i32).clamp(2, 12);
+                let eff_max = (m.max_damage as i32).max(eff_min + 2).min(24);
+                let eff_xp = (m.xp_value / 2).clamp(120, 4500);
+                let eff_gold = (m.level as u32 * 12 + 15).min(220);
+                let ab = EnemyAbility::infer(&m.name, &m.model_stem);
+                (
+                    m.name,
+                    m.level,
+                    eff_hp,
+                    eff_ac,
+                    eff_min,
+                    eff_max,
+                    m.attack_rating as i32,
+                    m.swings.clamp(1, 3),
+                    m.speed.clamp(25, 85) as i32,
+                    eff_xp,
+                    eff_gold,
+                    ab,
+                )
+            } else {
+                let ab = EnemyAbility::infer(label, mon_key);
+                (
+                    label.to_string(),
+                    3,
+                    28,
+                    10,
+                    3,
+                    7,
+                    12,
+                    1,
+                    40,
+                    220,
+                    35,
+                    ab,
+                )
+            };
 
         let mut enemies = vec![CombatEnemy {
-            name: base_name.to_string(),
+            name: base_name.clone(),
             scene_actor_idx: actor_idx,
+            level,
             hp,
             max_hp: hp,
             armor_class: ac,
             min_dmg: dmin,
             max_dmg: dmax,
-            speed: 35,
+            attack_rating: atk_rating,
+            swings,
+            speed,
             xp_reward: xp,
             gold_reward: gold,
+            range: start_range,
+            ability,
             status: None,
         }];
-        // Add a companion enemy for authentic Wizardry 8 group skirmishes!
-        enemies.push(CombatEnemy {
-            name: format!("{base_name} B"),
-            scene_actor_idx: None,
-            hp: (hp * 3 / 4).max(10),
-            max_hp: (hp * 3 / 4).max(10),
-            armor_class: ac.saturating_sub(1),
-            min_dmg: dmin,
-            max_dmg: dmax.saturating_sub(1).max(dmin),
-            speed: 30,
-            xp_reward: xp * 3 / 4,
-            gold_reward: gold / 2,
-            status: None,
-        });
+        // Authentic Wizardry 8 pack skirmish (2–3 foes, staggered range when engaging at distance)
+        let pack_extra = if hp >= 90 { 1 } else { 2 };
+        for k in 0..pack_extra {
+            let suffix = if k == 0 { "B" } else { "C" };
+            let comp_hp = (hp * 3 / 4).max(10);
+            let comp_range = if k == 1 && start_range == EnemyRange::Close {
+                EnemyRange::Mid
+            } else {
+                start_range
+            };
+            enemies.push(CombatEnemy {
+                name: format!("{base_name} {suffix}"),
+                scene_actor_idx: None,
+                level: level.saturating_sub(1).max(1),
+                hp: comp_hp,
+                max_hp: comp_hp,
+                armor_class: ac.saturating_sub(1).max(6),
+                min_dmg: dmin,
+                max_dmg: dmax.saturating_sub(1).max(dmin),
+                attack_rating: atk_rating.saturating_sub(2).max(6),
+                swings: 1,
+                speed: speed.saturating_sub(5).max(20),
+                xp_reward: xp * 3 / 4,
+                gold_reward: gold / 2,
+                range: comp_range,
+                ability,
+                status: None,
+            });
+        }
 
-        let loot = self.pick_real_loot_item();
+        // Generate 2–3 real ITEMS.DBS spoils for the Post-Battle Loot Panel!
+        let mut loot_pool = vec![self.pick_real_loot_item(), self.pick_real_loot_item()];
+        if self.rng_counter % 2 == 0 {
+            loot_pool.push(self.pick_real_loot_item());
+        }
         let seed = self.rng_counter ^ (self.start_time.elapsed().as_nanos() as u64);
-        self.combat = Some(CombatState::start(&self.party, enemies, Some(loot), seed));
+        self.combat = Some(CombatState::start(&self.party, enemies, loot_pool, seed));
         self.ui_state.overlay = WorldOverlay::Combat;
         self.audio.play_sfx(&self.vfs, SfxKind::SwordSwing);
     }
 
+    fn execute_combat_round(&mut self) {
+        let outcome = self.combat.as_ref().map(|c| c.outcome);
+        if outcome != Some(CombatOutcome::Ongoing) {
+            self.finish_combat_overlay();
+            return;
+        }
+        if let Some(c) = &mut self.combat {
+            let fx = c.execute_round(&mut self.party);
+            // Launch glowing 3D spell projectile orb in the live 3D arena!
+            if let Some(vfx_col) = fx.spell_vfx_color {
+                let start = self.camera.position
+                    + self.camera.forward() * 220.0
+                    - Vec3::new(0.0, 140.0, 0.0);
+                let target_actor = c
+                    .enemies
+                    .get(c.selected_target)
+                    .and_then(|e| e.scene_actor_idx);
+                if let Some(scene) = self.gpu.as_mut().and_then(|g| g.scene.as_mut()) {
+                    let end = target_actor
+                        .and_then(|ai| scene.monsters.get(ai))
+                        .map(|m| m.position + Vec3::new(0.0, 480.0, 0.0))
+                        .unwrap_or(start + self.camera.forward() * 2400.0);
+                    scene.spawn_spell_projectile(start, end, vfx_col);
+                }
+            }
+            if fx.leveled_up {
+                self.audio.play_sfx(&self.vfs, SfxKind::LevelUp);
+            } else if fx.magic_sfx {
+                self.audio.play_sfx(&self.vfs, SfxKind::MagicCast);
+            } else if fx.weapon_sfx {
+                self.audio.play_sfx(&self.vfs, SfxKind::WeaponHit);
+            }
+        }
+    }
+
     fn finish_combat_overlay(&mut self) {
-        if let Some(combat) = self.combat.take() {
+        self.combat_camera_target = None;
+        if let Some(mut combat) = self.combat.take() {
             match combat.outcome {
                 CombatOutcome::Victory { .. } => {
+                    let taken = combat.take_all_loot(&mut self.party);
                     let level_key = self
                         .level_keys
                         .get(self.current_level_idx)
@@ -923,14 +1054,23 @@ impl Wiz8App {
                             self.defeated_actors.insert(format!("{level_key}:{actor_idx}"));
                         }
                     }
-                    self.show_toast("Victory! Check [E] Inventory for your new loot.");
+                    if taken > 0 {
+                        self.audio.play_sfx(&self.vfs, SfxKind::ChestOpen);
+                        self.show_toast(format!(
+                            "Victory! Claimed {taken} loot item(s) — open [E] to equip!"
+                        ));
+                    } else {
+                        self.show_toast("Victory! Press [E] to equip spoils or [Z] to level up.");
+                    }
                 }
                 CombatOutcome::Defeat => {
                     self.party.rest_party();
+                    self.combat_cooldown_until = Instant::now() + Duration::from_secs(5);
                     self.show_toast("Party rallied and rested back to full health.");
                 }
                 CombatOutcome::Fled => {
-                    self.show_toast("Escaped safely from combat.");
+                    self.combat_cooldown_until = Instant::now() + Duration::from_secs(4);
+                    self.show_toast("Escaped safely from combat (4s grace to disengage).");
                 }
                 CombatOutcome::Ongoing => {}
             }
@@ -998,7 +1138,31 @@ impl Wiz8App {
     }
 
     fn update_camera(&mut self, dt: f32) {
-        if self.screen != AppScreen::World3d || self.ui_state.overlay != WorldOverlay::None {
+        if self.screen != AppScreen::World3d {
+            return;
+        }
+        // Smooth Live 3D Combat Camera: frame the active 3D monster right in the open center viewport!
+        if self.ui_state.overlay == WorldOverlay::Combat {
+            if let Some(target_pos) = self.combat_camera_target {
+                let to = target_pos - self.camera.position;
+                let horiz = (to.x * to.x + to.z * to.z).sqrt().max(1.0);
+                // FlyCamera forward = (yaw.sin()*pitch.cos(), pitch.sin(), -yaw.cos()*pitch.cos())
+                let desired_yaw = to.x.atan2(-to.z);
+                let desired_pitch = (to.y / horiz).atan().clamp(-0.55, 0.45);
+                let mut dyaw = desired_yaw - self.camera.yaw;
+                while dyaw > std::f32::consts::PI {
+                    dyaw -= std::f32::consts::TAU;
+                }
+                while dyaw < -std::f32::consts::PI {
+                    dyaw += std::f32::consts::TAU;
+                }
+                let blend = (dt * 6.5).min(1.0);
+                self.camera.yaw += dyaw * blend;
+                self.camera.pitch += (desired_pitch - self.camera.pitch) * blend;
+            }
+            return;
+        }
+        if self.ui_state.overlay != WorldOverlay::None {
             return;
         }
         let turn_speed = 1.8 * dt;
@@ -1089,6 +1253,27 @@ impl Wiz8App {
                         self.audio.play_footstep(&self.vfs, lvl_key, self.step_counter);
                         self.step_counter = self.step_counter.wrapping_add(1);
                     }
+                }
+            }
+
+            // Proximity auto-encounter when walking right into a patrolling hostile 3D creature!
+            if Instant::now() >= self.combat_cooldown_until {
+                let aggro = self
+                    .gpu
+                    .as_ref()
+                    .and_then(|g| g.scene.as_ref())
+                    .and_then(|scene| {
+                        let cam = self.camera.position;
+                        scene
+                            .monsters
+                            .iter()
+                            .enumerate()
+                            .filter(|(_, m)| m.alive && !m.is_npc)
+                            .find(|(_, m)| cam.distance(m.position) < 850.0)
+                            .map(|(i, m)| (i, m.label.clone(), m.mon_key.clone()))
+                    });
+                if let Some((idx, label, mon_key)) = aggro {
+                    self.start_combat_with_actor(Some(idx), &label, &mon_key);
                 }
             }
         } else {
@@ -1188,11 +1373,11 @@ impl Wiz8App {
                 Ui2dRenderer::push_text_shadow(
                     &mut draws,
                     &gpu.rpg_ui.font_small,
-                    68.0,
+                    48.0,
                     456.0,
                     1.0,
                     rpg_ui::COL_GOLD,
-                    "WizRusty8 M9 | Real 3D PVL Swinging Doors, Door Collision, Spells & Quests",
+                    "WizRusty8 M10 | Live 3D Combat, 5-Zone Formation, Real DBS Stats & 3D Doors",
                 );
                 gpu.ui.render(
                     &gpu.device,
@@ -1251,6 +1436,15 @@ impl Wiz8App {
                             &self.party,
                             &self.ui_state,
                             self.selected_bp_idx,
+                        );
+                    }
+                    WorldOverlay::Formation => {
+                        build_formation_modal(
+                            &mut overlay_draws,
+                            &gpu.ui,
+                            &gpu.rpg_ui,
+                            &self.party,
+                            self.ui_state.selected_slot,
                         );
                     }
                     WorldOverlay::Dialogue => {
@@ -1748,41 +1942,24 @@ impl ApplicationHandler for Wiz8App {
                                                     c.set_hero_action(&self.party, PlannedAction::Flee);
                                                 }
                                             }
-                                            KeyCode::Enter | KeyCode::Space if fresh => {
-                                                let outcome = self.combat.as_ref().map(|c| c.outcome);
-                                                if outcome != Some(CombatOutcome::Ongoing) {
-                                                    self.finish_combat_overlay();
-                                                } else if let Some(c) = &mut self.combat {
-                                                    let fx = c.execute_round(&mut self.party);
-                                                    // Launch glowing 3D spell projectile orb in the live 3D arena!
-                                                    if let Some(vfx_col) = fx.spell_vfx_color {
-                                                        let start = self.camera.position
-                                                            + self.camera.forward() * 220.0
-                                                            - Vec3::new(0.0, 140.0, 0.0);
-                                                        let target_actor = c
-                                                            .enemies
-                                                            .get(c.selected_target)
-                                                            .and_then(|e| e.scene_actor_idx);
-                                                        if let Some(scene) = self
-                                                            .gpu
-                                                            .as_mut()
-                                                            .and_then(|g| g.scene.as_mut())
-                                                        {
-                                                            let end = target_actor
-                                                                .and_then(|ai| scene.monsters.get(ai))
-                                                                .map(|m| m.position + Vec3::new(0.0, 520.0, 0.0))
-                                                                .unwrap_or(start + self.camera.forward() * 2600.0);
-                                                            scene.spawn_spell_projectile(start, end, vfx_col);
-                                                        }
-                                                    }
-                                                    if fx.leveled_up {
-                                                        self.audio.play_sfx(&self.vfs, SfxKind::LevelUp);
-                                                    } else if fx.magic_sfx {
-                                                        self.audio.play_sfx(&self.vfs, SfxKind::MagicCast);
-                                                    } else if fx.weapon_sfx {
-                                                        self.audio.play_sfx(&self.vfs, SfxKind::WeaponHit);
-                                                    }
+                                            KeyCode::KeyY | KeyCode::KeyG if fresh => {
+                                                if let Some(c) = &self.combat {
+                                                    self.ui_state.selected_slot = c.active_hero;
                                                 }
+                                                self.ui_state.overlay = WorldOverlay::Formation;
+                                                self.audio.play_sfx(&self.vfs, SfxKind::UiClick);
+                                            }
+                                            KeyCode::KeyT if fresh => {
+                                                let is_victory = matches!(
+                                                    self.combat.as_ref().map(|c| c.outcome),
+                                                    Some(CombatOutcome::Victory { .. })
+                                                );
+                                                if is_victory {
+                                                    self.finish_combat_overlay();
+                                                }
+                                            }
+                                            KeyCode::Enter | KeyCode::Space if fresh => {
+                                                self.execute_combat_round();
                                             }
                                             KeyCode::Escape if fresh => {
                                                 let done = self
@@ -1795,6 +1972,44 @@ impl ApplicationHandler for Wiz8App {
                                                 }
                                             }
                                             _ => {}
+                                        }
+                                        return;
+                                    }
+
+                                    // 1b. Active 5-Zone Formation Wheel modal (`Y` or `G` in Combat)
+                                    if self.ui_state.overlay == WorldOverlay::Formation {
+                                        if let Some(slot) = slot_from_digit_key(code) {
+                                            if slot < self.party.members.len() {
+                                                self.ui_state.selected_slot = slot;
+                                                if let Some(c) = &mut self.combat {
+                                                    c.active_hero = slot;
+                                                }
+                                                self.audio.play_sfx(&self.vfs, SfxKind::UiClick);
+                                            }
+                                            return;
+                                        }
+                                        let set_zone = match code {
+                                            KeyCode::KeyW | KeyCode::ArrowUp if fresh => Some(FormationZone::Front),
+                                            KeyCode::KeyA | KeyCode::ArrowLeft if fresh => Some(FormationZone::Left),
+                                            KeyCode::KeyD | KeyCode::ArrowRight if fresh => Some(FormationZone::Right),
+                                            KeyCode::KeyS if fresh => Some(FormationZone::Center),
+                                            KeyCode::KeyX | KeyCode::ArrowDown if fresh => Some(FormationZone::Rear),
+                                            _ => None,
+                                        };
+                                        if let Some(z) = set_zone {
+                                            if let Some(h) = self.party.members.get_mut(self.ui_state.selected_slot) {
+                                                h.formation = z;
+                                                let msg = format!("{} moved to {} zone!", h.name, z.label());
+                                                self.audio.play_sfx(&self.vfs, SfxKind::UiClick);
+                                                self.show_toast(msg);
+                                            }
+                                        } else if matches!(code, KeyCode::Escape | KeyCode::KeyY | KeyCode::KeyG) && fresh {
+                                            self.ui_state.overlay = if self.combat.is_some() {
+                                                WorldOverlay::Combat
+                                            } else {
+                                                WorldOverlay::None
+                                            };
+                                            self.audio.play_sfx(&self.vfs, SfxKind::UiClick);
                                         }
                                         return;
                                     }
@@ -2151,6 +2366,10 @@ impl ApplicationHandler for Wiz8App {
                                             self.ui_state.toggle_overlay(WorldOverlay::Skills);
                                             self.audio.play_sfx(&self.vfs, SfxKind::UiClick);
                                         }
+                                        KeyCode::KeyY if fresh => {
+                                            self.ui_state.toggle_overlay(WorldOverlay::Formation);
+                                            self.audio.play_sfx(&self.vfs, SfxKind::UiClick);
+                                        }
                                         KeyCode::KeyJ if fresh => self.open_zone_shop(),
                                         KeyCode::KeyF if fresh => self.interact_nearby(),
                                         KeyCode::KeyK if fresh => self.start_nearest_combat(),
@@ -2386,10 +2605,10 @@ impl ApplicationHandler for Wiz8App {
                                 match self.ui_state.overlay {
                                     WorldOverlay::Inventory => {
                                         if (32.0..=512.0).contains(&vx)
-                                            && (210.0..=444.0).contains(&vy)
+                                            && (230.0..=442.0).contains(&vy)
                                         {
-                                            let row = ((vy - 210.0) / 21.0) as usize;
-                                            let page = 11usize;
+                                            let row = ((vy - 230.0) / 21.0) as usize;
+                                            let page = 10usize;
                                             let scroll =
                                                 self.selected_bp_idx.saturating_sub(page - 1);
                                             let idx = scroll + row;
@@ -2413,6 +2632,45 @@ impl ApplicationHandler for Wiz8App {
                                                         .play_sfx(&self.vfs, SfxKind::UiClick);
                                                     self.show_toast(msg);
                                                 }
+                                            }
+                                            handled_ui = true;
+                                        }
+                                    }
+                                    WorldOverlay::Formation => {
+                                        let clicked_zone = if (188.0..=356.0).contains(&vx)
+                                            && (88.0..=160.0).contains(&vy)
+                                        {
+                                            Some(FormationZone::Front)
+                                        } else if (26.0..=182.0).contains(&vx)
+                                            && (168.0..=244.0).contains(&vy)
+                                        {
+                                            Some(FormationZone::Left)
+                                        } else if (188.0..=356.0).contains(&vx)
+                                            && (168.0..=244.0).contains(&vy)
+                                        {
+                                            Some(FormationZone::Center)
+                                        } else if (362.0..=518.0).contains(&vx)
+                                            && (168.0..=244.0).contains(&vy)
+                                        {
+                                            Some(FormationZone::Right)
+                                        } else if (188.0..=356.0).contains(&vx)
+                                            && (252.0..=324.0).contains(&vy)
+                                        {
+                                            Some(FormationZone::Rear)
+                                        } else {
+                                            None
+                                        };
+                                        if let Some(z) = clicked_zone {
+                                            if let Some(h) = self
+                                                .party
+                                                .members
+                                                .get_mut(self.ui_state.selected_slot)
+                                            {
+                                                h.formation = z;
+                                                let msg =
+                                                    format!("{} moved to {} zone!", h.name, z.label());
+                                                self.audio.play_sfx(&self.vfs, SfxKind::UiClick);
+                                                self.show_toast(msg);
                                             }
                                             handled_ui = true;
                                         }
@@ -2515,24 +2773,138 @@ impl ApplicationHandler for Wiz8App {
                                         }
                                     }
                                     WorldOverlay::Combat => {
-                                        if (30.0..=514.0).contains(&vx)
-                                            && (84.0..=144.0).contains(&vy)
+                                        let is_victory = matches!(
+                                            self.combat.as_ref().map(|c| c.outcome),
+                                            Some(CombatOutcome::Victory { .. })
+                                        );
+                                        if is_victory
+                                            && (140.0..=392.0).contains(&vx)
+                                            && (226.0..=248.0).contains(&vy)
                                         {
-                                            let row = ((vy - 84.0) / 19.0) as usize;
+                                            self.finish_combat_overlay();
+                                            handled_ui = true;
+                                        } else if is_victory
+                                            && (56.0..=476.0).contains(&vx)
+                                            && (140.0..=220.0).contains(&vy)
+                                        {
+                                            let row = ((vy - 140.0) / 20.0) as usize;
                                             if let Some(c) = &mut self.combat {
-                                                if row < c.enemies.len() && c.enemies[row].is_alive()
-                                                {
-                                                    c.selected_target = row;
+                                                if let Some(name) = c.take_loot_item(row, &mut self.party) {
+                                                    self.audio.play_sfx(&self.vfs, SfxKind::ChestOpen);
+                                                    self.show_toast(format!("Claimed {name} into backpack!"));
                                                 }
                                             }
                                             handled_ui = true;
-                                        } else if (30.0..=514.0).contains(&vx)
-                                            && (174.0..=294.0).contains(&vy)
+                                        } else if (12.0..=522.0).contains(&vx)
+                                            && (47.0..=76.0).contains(&vy)
                                         {
-                                            let row = ((vy - 174.0) / 19.5) as usize;
+                                            // Top 3 Enemy Target Cards
+                                            let card = ((vx - 12.0) / 170.0) as usize;
+                                            if let Some(c) = &mut self.combat {
+                                                if card < c.enemies.len() && c.enemies[card].is_alive() {
+                                                    c.selected_target = card;
+                                                    self.audio.play_sfx(&self.vfs, SfxKind::UiClick);
+                                                }
+                                            }
+                                            handled_ui = true;
+                                        } else if (12.0..=342.0).contains(&vx)
+                                            && (284.0..=434.0).contains(&vy)
+                                        {
+                                            // Left 6 Hero Order Rows
+                                            let row = ((vy - 284.0) / 24.5) as usize;
                                             if let Some(c) = &mut self.combat {
                                                 if row < self.party.members.len() {
                                                     c.active_hero = row;
+                                                    self.ui_state.selected_slot = row;
+                                                    self.audio.play_sfx(&self.vfs, SfxKind::UiClick);
+                                                }
+                                            }
+                                            handled_ui = true;
+                                        } else if (14.0..=342.0).contains(&vx)
+                                            && (442.0..=466.0).contains(&vy)
+                                        {
+                                            // Bottom 6 Clickable Action Buttons
+                                            if vx < 65.0 {
+                                                if let Some(c) = &mut self.combat {
+                                                    let t = c.selected_target;
+                                                    c.set_hero_action(&self.party, PlannedAction::Attack { target: t });
+                                                    self.audio.play_sfx(&self.vfs, SfxKind::UiClick);
+                                                }
+                                            } else if vx < 120.0 {
+                                                if let Some(c) = &mut self.combat {
+                                                    if let Some(h) = self.party.members.get(c.active_hero) {
+                                                        if h.max_sp > 0 {
+                                                            let cur = match c.planned.get(c.active_hero) {
+                                                                Some(PlannedAction::CastSpell { spell, .. }) if spell.is_offensive() => Some(*spell),
+                                                                _ => None,
+                                                            };
+                                                            let next_sp = match cur {
+                                                                Some(s) => CombatSpell::next_offensive(Some(s)),
+                                                                None => CombatSpell::default_offensive_for(h.profession.spell_school()).unwrap_or(CombatSpell::EnergyBlast),
+                                                            };
+                                                            let t = c.selected_target;
+                                                            let pl = c.power_level;
+                                                            c.set_hero_spell_stay(PlannedAction::CastSpell { spell: next_sp, power: pl, target: t });
+                                                            self.audio.play_sfx(&self.vfs, SfxKind::UiClick);
+                                                        }
+                                                    }
+                                                }
+                                            } else if vx < 175.0 {
+                                                if let Some(c) = &mut self.combat {
+                                                    if let Some(h) = self.party.members.get(c.active_hero) {
+                                                        if h.max_sp > 0 {
+                                                            let cur = match c.planned.get(c.active_hero) {
+                                                                Some(PlannedAction::CastSpell { spell, .. }) if !spell.is_offensive() => Some(*spell),
+                                                                _ => None,
+                                                            };
+                                                            let next_sp = match cur {
+                                                                Some(s) => CombatSpell::next_support(Some(s)),
+                                                                None => CombatSpell::default_support_for(h.profession.spell_school()).unwrap_or(CombatSpell::HealWounds),
+                                                            };
+                                                            let pl = c.power_level;
+                                                            c.set_hero_spell_stay(PlannedAction::CastSpell { spell: next_sp, power: pl, target: 0 });
+                                                            self.audio.play_sfx(&self.vfs, SfxKind::UiClick);
+                                                        }
+                                                    }
+                                                }
+                                            } else if vx < 228.0 {
+                                                if let Some(c) = &mut self.combat {
+                                                    c.set_hero_action(&self.party, PlannedAction::Defend);
+                                                    self.audio.play_sfx(&self.vfs, SfxKind::UiClick);
+                                                }
+                                            } else if vx < 281.0 {
+                                                if let Some(c) = &mut self.combat {
+                                                    c.set_hero_action(&self.party, PlannedAction::UsePotion);
+                                                    self.audio.play_sfx(&self.vfs, SfxKind::UiClick);
+                                                }
+                                            } else {
+                                                self.execute_combat_round();
+                                            }
+                                            handled_ui = true;
+                                        } else if (350.0..=516.0).contains(&vx)
+                                            && (285.0..=353.0).contains(&vy)
+                                        {
+                                            // Interactive 5-Zone Formation Mini-Wheel right inside Combat!
+                                            let clicked_z = if (404.0..=462.0).contains(&vx) && (285.0..=306.0).contains(&vy) {
+                                                Some(FormationZone::Front)
+                                            } else if (350.0..=402.0).contains(&vx) && (308.0..=329.0).contains(&vy) {
+                                                Some(FormationZone::Left)
+                                            } else if (404.0..=462.0).contains(&vx) && (308.0..=329.0).contains(&vy) {
+                                                Some(FormationZone::Center)
+                                            } else if (464.0..=516.0).contains(&vx) && (308.0..=329.0).contains(&vy) {
+                                                Some(FormationZone::Right)
+                                            } else if (404.0..=462.0).contains(&vx) && (331.0..=352.0).contains(&vy) {
+                                                Some(FormationZone::Rear)
+                                            } else {
+                                                None
+                                            };
+                                            if let Some(z) = clicked_z {
+                                                let active_h = self.combat.as_ref().map(|c| c.active_hero).unwrap_or(0);
+                                                if let Some(h) = self.party.members.get_mut(active_h) {
+                                                    h.formation = z;
+                                                    let msg = format!("{} shifted to {} zone!", h.name, z.label());
+                                                    self.audio.play_sfx(&self.vfs, SfxKind::UiClick);
+                                                    self.show_toast(msg);
                                                 }
                                             }
                                             handled_ui = true;

@@ -11,8 +11,8 @@ use crate::rpg_ui::{
 use wiz8_formats::nsf::NsfScript;
 use wiz8_render::ui2d::{Ui2dRenderer, UiDrawCall};
 use wiz8_rules::{
-    find_rpc_for_nsf, AttributeKind, CombatOutcome, CombatState, EquipmentSlot, LockpickOutcome,
-    LockpickState, Party, QuestJournal, QuestStatus, SkillKind,
+    find_rpc_for_nsf, AttributeKind, CombatOutcome, CombatState, EquipmentSlot, FormationZone,
+    LockpickOutcome, LockpickState, Party, PlannedAction, QuestJournal, QuestStatus, SkillKind,
 };
 
 /// Active `.NSF` NPC dialogue state.
@@ -136,7 +136,7 @@ pub fn push_world_prompts<'a>(
     }
 }
 
-/// Renders the interactive Party Inventory & Equipment modal (`E` key).
+/// Renders the interactive Party Inventory & 7-Slot Equipment modal (`E` key).
 pub fn build_inventory_modal<'a>(
     draws: &mut Vec<UiDrawCall<'a>>,
     ui: &'a Ui2dRenderer,
@@ -147,69 +147,128 @@ pub fn build_inventory_modal<'a>(
 ) {
     ui.push_panel(draws, 16.0, 36.0, 512.0, 428.0, COL_PANEL_DARK, COL_GOLD);
     let title = format!(
-        "INVENTORY & EQUIPMENT - Gold: {}g   [1-6 Hero | Up/Dn | Enter Equip/Use | E close]",
+        "7-SLOT EQUIPMENT & PACK - Gold: {}g   [1-6 Hero | Enter Equip/Use | E close]",
         party.gold
     );
     Ui2dRenderer::push_text_shadow(draws, &assets.font_small, 26.0, 46.0, 1.0, COL_GOLD, &title);
 
     if let Some(hero) = party.members.get(state.selected_slot) {
-        ui.push_panel(draws, 26.0, 66.0, 492.0, 108.0, COL_PANEL_BG, COL_BORDER);
+        ui.push_panel(draws, 26.0, 64.0, 492.0, 134.0, COL_PANEL_BG, COL_BORDER);
         if let Some(port) = assets.portrait_for(hero) {
-            draws.push(UiDrawCall::sprite(port, 34.0, 74.0, 74.0, 92.0));
+            draws.push(UiDrawCall::sprite(port, 34.0, 72.0, 68.0, 86.0));
         }
         let (dmin, dmax) = hero.equipment.weapon_damage();
         let hdr = format!(
-            "{} (Lvl {} {})  AC: {}   ATK: {}-{}   XP: {}/{}",
+            "{} [{}] (Lvl {} {})  AC:{}  ATK:{}-{} ({})",
             hero.name,
+            hero.formation.badge(),
             hero.level,
             hero.profession.name(),
             hero.armor_class(),
             dmin,
             dmax,
-            hero.xp,
-            hero.next_level_xp()
+            hero.equipment.weapon_range().tag()
         );
-        Ui2dRenderer::push_text_shadow(draws, &assets.font_small, 118.0, 74.0, 1.0, COL_GOLD, &hdr);
+        Ui2dRenderer::push_text_shadow(draws, &assets.font_small, 110.0, 70.0, 1.0, COL_GOLD, &hdr);
 
-        for (i, slot) in [
+        // Two-column 7-slot equipment grid
+        let left_slots = [
             EquipmentSlot::Weapon,
             EquipmentSlot::Offhand,
-            EquipmentSlot::Armor,
-        ]
-        .iter()
-        .enumerate()
-        {
-            let y = 96.0 + (i as f32) * 22.0;
-            let desc = match hero.equipment.get(*slot) {
-                Some(it) => format!("{:<10}: {:<22} ({})", slot.label(), it.name, it.stat_summary()),
-                None => format!("{:<10}: [Empty]", slot.label()),
+            EquipmentSlot::Head,
+            EquipmentSlot::Torso,
+        ];
+        let right_slots = [
+            EquipmentSlot::Legs,
+            EquipmentSlot::HandsFeet,
+            EquipmentSlot::Accessory,
+        ];
+        for (i, &slot) in left_slots.iter().enumerate() {
+            let y = 90.0 + (i as f32) * 24.0;
+            let desc = match hero.equipment.get(slot) {
+                Some(it) => format!(
+                    "{:<7}: {}",
+                    slot.label().chars().take(7).collect::<String>(),
+                    it.name.chars().take(16).collect::<String>()
+                ),
+                None => format!(
+                    "{:<7}: [Empty]",
+                    slot.label().chars().take(7).collect::<String>()
+                ),
             };
-            Ui2dRenderer::push_text_shadow(draws, &assets.font_small, 118.0, y, 1.0, COL_CREAM, &desc);
+            Ui2dRenderer::push_text_shadow(draws, &assets.font_small, 110.0, y, 1.0, COL_CREAM, &desc);
+            if let Some(it) = hero.equipment.get(slot) {
+                Ui2dRenderer::push_text_shadow(
+                    draws,
+                    &assets.font_small,
+                    118.0,
+                    y + 11.0,
+                    1.0,
+                    COL_CYAN,
+                    &it.stat_summary(),
+                );
+            }
         }
+        for (i, &slot) in right_slots.iter().enumerate() {
+            let y = 90.0 + (i as f32) * 24.0;
+            let desc = match hero.equipment.get(slot) {
+                Some(it) => format!(
+                    "{:<7}: {}",
+                    slot.label().chars().take(7).collect::<String>(),
+                    it.name.chars().take(16).collect::<String>()
+                ),
+                None => format!(
+                    "{:<7}: [Empty]",
+                    slot.label().chars().take(7).collect::<String>()
+                ),
+            };
+            Ui2dRenderer::push_text_shadow(draws, &assets.font_small, 316.0, y, 1.0, COL_CREAM, &desc);
+            if let Some(it) = hero.equipment.get(slot) {
+                Ui2dRenderer::push_text_shadow(
+                    draws,
+                    &assets.font_small,
+                    324.0,
+                    y + 11.0,
+                    1.0,
+                    COL_CYAN,
+                    &it.stat_summary(),
+                );
+            }
+        }
+        let xp_line = format!(
+            "XP: {}/{}  Zone Cover AC: +{}",
+            hero.xp,
+            hero.next_level_xp(),
+            hero.formation.cover_ac_bonus()
+        );
+        Ui2dRenderer::push_text_shadow(draws, &assets.font_small, 316.0, 168.0, 1.0, COL_GREEN, &xp_line);
     }
 
     // Party backpack list
-    ui.push_panel(draws, 26.0, 182.0, 492.0, 270.0, COL_PANEL_BG, COL_BORDER);
-    let bp_hdr = format!("PARTY BACKPACK ({} items) - Press Enter to Equip or Drink", party.backpack.len());
-    Ui2dRenderer::push_text_shadow(draws, &assets.font_small, 36.0, 190.0, 1.0, COL_CYAN, &bp_hdr);
+    ui.push_panel(draws, 26.0, 204.0, 492.0, 248.0, COL_PANEL_BG, COL_BORDER);
+    let bp_hdr = format!(
+        "PARTY BACKPACK ({} items) - Click or Press Enter to Equip/Drink",
+        party.backpack.len()
+    );
+    Ui2dRenderer::push_text_shadow(draws, &assets.font_small, 36.0, 212.0, 1.0, COL_CYAN, &bp_hdr);
 
     if party.backpack.is_empty() {
         Ui2dRenderer::push_text_shadow(
             draws,
             &assets.font_small,
             36.0,
-            218.0,
+            238.0,
             1.0,
             COL_MUTED,
             "(Backpack is empty - open chests or defeat monsters for loot!)",
         );
     } else {
-        let page = 11usize;
+        let page = 10usize;
         let scroll = selected_bp_idx.saturating_sub(page - 1);
         let end = (scroll + page).min(party.backpack.len());
         for (row, idx) in (scroll..end).enumerate() {
             let it = &party.backpack[idx];
-            let y = 212.0 + (row as f32) * 21.0;
+            let y = 232.0 + (row as f32) * 21.0;
             let sel = idx == selected_bp_idx;
             if sel {
                 draws.push(ui.rect(32.0, y - 2.0, 480.0, 18.0, COL_HIGHLIGHT));
@@ -217,15 +276,23 @@ pub fn build_inventory_modal<'a>(
             let prefix = if sel { ">" } else { " " };
             let action_hint = if it.is_consumable_heal() {
                 "USE"
-            } else if it.target_slot().is_some() {
-                "EQUIP"
+            } else if let Some(slot) = it.target_slot() {
+                match slot {
+                    EquipmentSlot::Weapon => "WPN",
+                    EquipmentSlot::Offhand => "SHD",
+                    EquipmentSlot::Head => "HLM",
+                    EquipmentSlot::Torso => "TRS",
+                    EquipmentSlot::Legs => "LEG",
+                    EquipmentSlot::HandsFeet => "H/F",
+                    EquipmentSlot::Accessory => "ACC",
+                }
             } else {
-                "ITEM"
+                "ITM"
             };
             let line = format!(
-                "{prefix} {:<26} {:<14} {:>5}g   [{}]",
-                it.name.chars().take(25).collect::<String>(),
-                it.stat_summary(),
+                "{prefix} {:<24} {:<16} {:>5}g [{}]",
+                it.name.chars().take(23).collect::<String>(),
+                it.stat_summary().chars().take(15).collect::<String>(),
                 it.price,
                 action_hint
             );
@@ -332,7 +399,11 @@ pub fn build_dialogue_modal<'a>(
     }
 }
 
-/// Renders the Phase-Based Turn Combat overlay over the live 3D arena!
+/// Renders the **Live 3D Combat Viewport HUD** (Milestone 10):
+/// - Leaves the center 3D viewport (`y = 82..262`) completely OPEN so you watch live animated `.MON` foes!
+/// - Top compact Enemy Target Cards with Range (`CLOSE`/`MID`/`FAR`), Ability & HP bars
+/// - Bottom Tactical Combat Deck with 6-hero Orders, Clickable Action Bar, Interactive 5-Zone Formation Mini-Wheel & Log
+/// - Center Post-Battle Spoils & Loot Panel upon Victory
 pub fn build_combat_modal<'a>(
     draws: &mut Vec<UiDrawCall<'a>>,
     ui: &'a Ui2dRenderer,
@@ -340,11 +411,20 @@ pub fn build_combat_modal<'a>(
     party: &Party,
     combat: &CombatState,
 ) {
-    ui.push_panel(draws, 14.0, 34.0, 516.0, 434.0, [0.05, 0.03, 0.04, 0.90], COL_RED);
+    // 1. Top compact Enemy Target Strip (y = 30..80) — center 3D view stays wide open below!
+    ui.push_panel(
+        draws,
+        8.0,
+        30.0,
+        516.0,
+        50.0,
+        [0.04, 0.02, 0.03, 0.82],
+        COL_RED,
+    );
 
     let hdr = match combat.outcome {
         CombatOutcome::Ongoing => format!(
-            "PHASE COMBAT - RND {} | Spell Power PL{} (+/-)  [Enter: Go | Tab: Target]",
+            "LIVE 3D COMBAT - RND {} | PL{} (+/-)  [Enter: GO | Tab: Target | Y: Form]",
             combat.round, combat.power_level
         ),
         CombatOutcome::Victory {
@@ -352,7 +432,7 @@ pub fn build_combat_modal<'a>(
             gold_found,
             leveled_up,
         } => format!(
-            "VICTORY! +{xp_each} XP each, +{gold_found}g{}  [Press Enter to Continue]",
+            "VICTORY! +{xp_each} XP each, +{gold_found}g{}  [Enter / T: Take All Loot]",
             if leveled_up { " - LEVEL UP!" } else { "" }
         ),
         CombatOutcome::Fled => "RETREATED FROM COMBAT  [Press Enter to Continue]".to_string(),
@@ -361,8 +441,8 @@ pub fn build_combat_modal<'a>(
     Ui2dRenderer::push_text_shadow(
         draws,
         &assets.font_small,
-        24.0,
-        44.0,
+        14.0,
+        34.0,
         1.0,
         if matches!(combat.outcome, CombatOutcome::Victory { .. }) {
             COL_GREEN
@@ -372,108 +452,266 @@ pub fn build_combat_modal<'a>(
         &hdr,
     );
 
-    // 1. Enemies box
-    ui.push_panel(draws, 24.0, 64.0, 496.0, 82.0, COL_PANEL_BG, COL_BORDER);
-    Ui2dRenderer::push_text_shadow(draws, &assets.font_small, 32.0, 70.0, 1.0, COL_RED, "HOSTILES:");
+    // Up to 3 Enemy Target Cards side-by-side (`x = 12 + i * 170`, `y = 47..76`)
     for (i, e) in combat.enemies.iter().take(3).enumerate() {
-        let y = 86.0 + (i as f32) * 19.0;
+        let cx = 12.0 + (i as f32) * 170.0;
         let is_target = i == combat.selected_target && e.is_alive();
-        if is_target {
-            draws.push(ui.rect(30.0, y - 2.0, 484.0, 17.0, [0.45, 0.12, 0.12, 0.65]));
-        }
-        let marker = if is_target { ">" } else { " " };
-        let status = if e.is_alive() {
-            let st_tag = match e.status {
-                Some((eff, _)) => format!(" [{}]", eff.tag()),
-                None => String::new(),
-            };
-            format!("HP {:>3}/{:<3} AC {:>2}{}", e.hp, e.max_hp, e.armor_class, st_tag)
+        let bg = if !e.is_alive() {
+            [0.06, 0.06, 0.07, 0.72]
+        } else if is_target {
+            [0.36, 0.10, 0.10, 0.88]
         } else {
+            [0.08, 0.05, 0.06, 0.82]
+        };
+        let border = if is_target { COL_GOLD } else { COL_BORDER };
+        ui.push_panel(draws, cx, 47.0, 166.0, 29.0, bg, border);
+
+        let short_name: String = e.name.chars().take(13).collect();
+        let badge = if !e.is_alive() {
             "SLAIN".to_string()
-        };
-        let row = format!("{marker} #{}: {:<22} {}", i + 1, e.name, status);
-        Ui2dRenderer::push_text_shadow(
-            draws,
-            &assets.font_small,
-            34.0,
-            y,
-            1.0,
-            if e.is_alive() { COL_CREAM } else { COL_MUTED },
-            &row,
-        );
-        // Enemy HP bar on right
-        if e.is_alive() {
-            let frac = (e.hp as f32 / e.max_hp.max(1) as f32).clamp(0.0, 1.0);
-            draws.push(ui.rect(404.0, y + 3.0, 102.0, 7.0, [0.22, 0.06, 0.06, 0.95]));
-            draws.push(ui.rect(404.0, y + 3.0, 102.0 * frac, 7.0, [0.90, 0.24, 0.24, 0.95]));
-        }
-    }
-
-    // 2. Party Action Planner
-    ui.push_panel(draws, 24.0, 152.0, 496.0, 146.0, COL_PANEL_BG, COL_BORDER);
-    let planner_hdr = if let Some(h) = party.members.get(combat.active_hero) {
-        format!(
-            "PLAN [{}]: A Atk | S Cycle Off-Spell | D Support | +/- PL{} | V Def | Q Pot | L Flee",
-            h.name, combat.power_level
-        )
-    } else {
-        "PARTY ORDERS:".to_string()
-    };
-    Ui2dRenderer::push_text_shadow(draws, &assets.font_small, 32.0, 158.0, 1.0, COL_CYAN, &planner_hdr);
-
-    for (i, hero) in party.members.iter().enumerate() {
-        let y = 176.0 + (i as f32) * 19.5;
-        let sel = i == combat.active_hero && combat.outcome == CombatOutcome::Ongoing;
-        if sel {
-            draws.push(ui.rect(30.0, y - 2.0, 484.0, 17.0, COL_HIGHLIGHT));
-        }
-        let act = if hero.hp <= 0 {
-            "UNCONSCIOUS".to_string()
+        } else if let Some((eff, _)) = e.status {
+            format!("[{}]", eff.tag())
         } else {
-            combat
-                .planned
-                .get(i)
-                .map(|a| a.short_label())
-                .unwrap_or_default()
+            format!("[{}]", e.range.label())
         };
-        let row = format!(
-            "{} {}. {:<10} HP {:>3}/{:<3} SP {:>2}/{:<2} -> {}",
-            if sel { ">" } else { " " },
-            i + 1,
-            hero.name,
-            hero.hp,
-            hero.max_hp,
-            hero.sp,
-            hero.max_sp,
-            act
-        );
+        let top_txt = format!("#{} {} {}", i + 1, short_name, badge);
         Ui2dRenderer::push_text_shadow(
             draws,
             &assets.font_small,
-            32.0,
-            y,
+            cx + 4.0,
+            50.0,
             1.0,
-            if hero.hp <= 0 {
-                COL_RED
-            } else if sel {
+            if !e.is_alive() {
+                COL_MUTED
+            } else if is_target {
                 COL_GOLD
             } else {
                 COL_CREAM
             },
-            &row,
+            &top_txt,
+        );
+
+        // HP bar + stats
+        if e.is_alive() {
+            let frac = (e.hp as f32 / e.max_hp.max(1) as f32).clamp(0.0, 1.0);
+            draws.push(ui.rect(cx + 4.0, 66.0, 102.0, 6.0, [0.22, 0.05, 0.05, 0.95]));
+            draws.push(ui.rect(cx + 4.0, 66.0, 102.0 * frac, 6.0, [0.92, 0.24, 0.24, 0.95]));
+            let hp_s = format!("{}/{}", e.hp, e.max_hp);
+            Ui2dRenderer::push_text_shadow(draws, &assets.font_small, cx + 110.0, 63.0, 1.0, COL_CREAM, &hp_s);
+        }
+    }
+
+    // 2. Post-Battle Spoils & Loot Panel (center viewport overlay ONLY on Victory!)
+    if let CombatOutcome::Victory {
+        xp_each,
+        gold_found,
+        leveled_up,
+    } = combat.outcome
+    {
+        ui.push_panel(draws, 46.0, 92.0, 440.0, 162.0, [0.04, 0.06, 0.05, 0.94], COL_GOLD);
+        Ui2dRenderer::push_text_shadow(
+            draws,
+            &assets.font_large,
+            60.0,
+            100.0,
+            1.0,
+            COL_GREEN,
+            "BATTLE SPOILS & LOOT",
+        );
+        let reward_line = format!(
+            "XP Earned: +{xp_each} each   |   Gold Looted: +{gold_found}g{}",
+            if leveled_up { "   |   LEVEL UP! [Z]" } else { "" }
+        );
+        Ui2dRenderer::push_text_shadow(draws, &assets.font_small, 60.0, 122.0, 1.0, COL_GOLD, &reward_line);
+
+        if combat.loot_pool.is_empty() {
+            Ui2dRenderer::push_text_shadow(
+                draws,
+                &assets.font_small,
+                60.0,
+                150.0,
+                1.0,
+                COL_MUTED,
+                "(All spoils claimed! Press Enter to return to 3D exploration.)",
+            );
+        } else {
+            for (idx, it) in combat.loot_pool.iter().take(4).enumerate() {
+                let y = 142.0 + (idx as f32) * 20.0;
+                draws.push(ui.rect(56.0, y - 2.0, 420.0, 18.0, [0.10, 0.14, 0.10, 0.72]));
+                let row = format!(
+                    "  {}. {:<24} {:<16} {:>4}g  [Click Take]",
+                    idx + 1,
+                    it.name.chars().take(23).collect::<String>(),
+                    it.stat_summary().chars().take(15).collect::<String>(),
+                    it.price
+                );
+                Ui2dRenderer::push_text_shadow(draws, &assets.font_small, 60.0, y, 1.0, COL_CREAM, &row);
+            }
+        }
+        // Take All & Continue button (`x=140..392, y=226..248`)
+        ui.push_panel(draws, 140.0, 226.0, 252.0, 22.0, [0.10, 0.28, 0.14, 0.95], COL_GREEN);
+        Ui2dRenderer::push_text_shadow(
+            draws,
+            &assets.font_small,
+            156.0,
+            231.0,
+            1.0,
+            COL_GREEN,
+            "[Enter / T] TAKE ALL LOOT & CONTINUE",
         );
     }
 
-    // 3. Play-by-play Combat Log (bottom)
-    ui.push_panel(draws, 24.0, 304.0, 496.0, 154.0, COL_PANEL_DARK, COL_BORDER);
-    Ui2dRenderer::push_text_shadow(draws, &assets.font_small, 32.0, 310.0, 1.0, COL_GOLD, "COMBAT LOG:");
-    let tail_start = combat.log.len().saturating_sub(8);
+    // 3. Bottom Tactical Combat Deck (y = 264..474)
+    ui.push_panel(
+        draws,
+        8.0,
+        264.0,
+        516.0,
+        210.0,
+        [0.04, 0.03, 0.05, 0.88],
+        COL_BORDER,
+    );
+
+    // 3a. Left half: 6-Hero Action Planner (x = 12..342)
+    let planner_hdr = if let Some(h) = party.members.get(combat.active_hero) {
+        format!(
+            "PLAN [{} {}]  PL{} (+/-)",
+            h.name,
+            h.formation.badge(),
+            combat.power_level
+        )
+    } else {
+        "PARTY ORDERS:".to_string()
+    };
+    Ui2dRenderer::push_text_shadow(draws, &assets.font_small, 16.0, 270.0, 1.0, COL_CYAN, &planner_hdr);
+
+    for (i, hero) in party.members.iter().enumerate() {
+        let y = 286.0 + (i as f32) * 24.5;
+        let sel = i == combat.active_hero && combat.outcome == CombatOutcome::Ongoing;
+        if sel {
+            draws.push(ui.rect(12.0, y - 2.0, 330.0, 22.0, COL_HIGHLIGHT));
+        } else if i % 2 == 1 {
+            draws.push(ui.rect(12.0, y - 2.0, 330.0, 22.0, [1.0, 1.0, 1.0, 0.025]));
+        }
+        let act_label = if hero.hp <= 0 {
+            "UNCONSCIOUS".to_string()
+        } else {
+            let base = combat
+                .planned
+                .get(i)
+                .map(|a| a.short_label())
+                .unwrap_or_default();
+            if let Some(PlannedAction::Attack { target }) = combat.planned.get(i).copied() {
+                if !combat.hero_can_reach(party, i, target) {
+                    format!("{base} [NO REACH!]")
+                } else {
+                    base
+                }
+            } else {
+                base
+            }
+        };
+        let row = format!(
+            "{}[{}]{}. {:<7} {:<3} -> {}",
+            if sel { ">" } else { " " },
+            hero.formation.short_char(),
+            i + 1,
+            hero.name.chars().take(7).collect::<String>(),
+            hero.equipment.weapon_range().tag(),
+            act_label.chars().take(24).collect::<String>()
+        );
+        let col = if hero.hp <= 0 || act_label.contains("NO REACH") {
+            COL_RED
+        } else if sel {
+            COL_GOLD
+        } else {
+            COL_CREAM
+        };
+        Ui2dRenderer::push_text_shadow(draws, &assets.font_small, 14.0, y + 2.0, 1.0, col, &row);
+    }
+
+    // Clickable Action Button Strip (`y = 442..466`)
+    let btns = [
+        (14.0, 50.0, "[A]Atk", COL_CREAM),
+        (67.0, 52.0, "[S]Spl", COL_CYAN),
+        (122.0, 52.0, "[D]Hel", COL_GREEN),
+        (177.0, 50.0, "[V]Def", COL_CREAM),
+        (230.0, 50.0, "[Q]Pot", COL_GOLD),
+        (283.0, 58.0, "[ENT]GO", COL_GREEN),
+    ];
+    for (bx, bw, lbl, col) in btns {
+        let bg = if lbl.contains("GO") {
+            [0.10, 0.24, 0.12, 0.95]
+        } else {
+            [0.09, 0.08, 0.12, 0.92]
+        };
+        ui.push_panel(draws, bx, 442.0, bw, 24.0, bg, col);
+        Ui2dRenderer::push_text_shadow(draws, &assets.font_small, bx + 4.0, 448.0, 1.0, col, lbl);
+    }
+
+    // 3b. Right Top: Interactive 5-Zone Formation Mini-Wheel (`x = 346..520, y = 268..356`)
+    ui.push_panel(draws, 346.0, 268.0, 174.0, 88.0, COL_PANEL_DARK, COL_BORDER);
+    Ui2dRenderer::push_text_shadow(
+        draws,
+        &assets.font_small,
+        352.0,
+        271.0,
+        1.0,
+        COL_GOLD,
+        "FORMATION (Click Zone)",
+    );
+    let active_zone = party
+        .members
+        .get(combat.active_hero)
+        .map(|h| h.formation);
+    let mini_zones = [
+        (FormationZone::Front, 404.0, 285.0, 58.0, 21.0, "F"),
+        (FormationZone::Left, 350.0, 308.0, 52.0, 21.0, "L"),
+        (FormationZone::Center, 404.0, 308.0, 58.0, 21.0, "C"),
+        (FormationZone::Right, 464.0, 308.0, 52.0, 21.0, "R"),
+        (FormationZone::Rear, 404.0, 331.0, 58.0, 21.0, "B"),
+    ];
+    for (zone, zx, zy, zw, zh, tag) in mini_zones {
+        let is_cur = active_zone == Some(zone);
+        let nums: String = party
+            .members
+            .iter()
+            .enumerate()
+            .filter(|(_, m)| m.formation == zone)
+            .map(|(idx, _)| char::from_digit((idx + 1) as u32, 10).unwrap_or('?'))
+            .collect();
+        let bg = if is_cur {
+            [0.36, 0.28, 0.10, 0.90]
+        } else {
+            [0.08, 0.08, 0.12, 0.85]
+        };
+        let border = if is_cur { COL_GOLD } else { [0.42, 0.36, 0.24, 0.85] };
+        ui.push_panel(draws, zx, zy, zw, zh, bg, border);
+        let txt = if nums.is_empty() {
+            format!("{tag}:-")
+        } else {
+            format!("{tag}:{nums}")
+        };
+        Ui2dRenderer::push_text_shadow(
+            draws,
+            &assets.font_small,
+            zx + 4.0,
+            zy + 5.0,
+            1.0,
+            if is_cur { COL_GOLD } else { COL_CREAM },
+            &txt,
+        );
+    }
+
+    // 3c. Right Bottom: Play-by-play Combat Log (`x = 346..520, y = 360..468`)
+    ui.push_panel(draws, 346.0, 360.0, 174.0, 108.0, COL_PANEL_DARK, COL_BORDER);
+    let tail_start = combat.log.len().saturating_sub(6);
     for (row, line) in combat.log[tail_start..].iter().enumerate() {
         let col = if line.contains("VICTORY") || line.contains("LEVEL UP") {
             COL_GREEN
         } else if line.contains("SLAIN") || line.contains("CRITS") {
             COL_GOLD
-        } else if line.contains("UNCONSCIOUS") || line.contains("strikes") {
+        } else if line.contains("UNCONSCIOUS") || line.contains("strikes") || line.contains("cannot reach") {
             COL_RED
         } else if line.starts_with("---") {
             COL_CYAN
@@ -483,11 +721,181 @@ pub fn build_combat_modal<'a>(
         Ui2dRenderer::push_text_shadow(
             draws,
             &assets.font_small,
-            32.0,
-            328.0 + (row as f32) * 15.5,
+            350.0,
+            364.0 + (row as f32) * 16.5,
             1.0,
             col,
-            &line.chars().take(64).collect::<String>(),
+            &line.chars().take(25).collect::<String>(),
+        );
+    }
+}
+
+/// Renders the dedicated **5-Zone Party Formation Wheel Modal** (`Y` key anytime in 3D).
+pub fn build_formation_modal<'a>(
+    draws: &mut Vec<UiDrawCall<'a>>,
+    ui: &'a Ui2dRenderer,
+    assets: &'a RpgUiAssets,
+    party: &Party,
+    selected_slot: usize,
+) {
+    ui.push_panel(draws, 16.0, 36.0, 512.0, 428.0, COL_PANEL_DARK, COL_GOLD);
+    Ui2dRenderer::push_text_shadow(
+        draws,
+        &assets.font_large,
+        28.0,
+        44.0,
+        1.0,
+        COL_GOLD,
+        "PARTY FORMATION WHEEL (5 ZONES)",
+    );
+    Ui2dRenderer::push_text_shadow(
+        draws,
+        &assets.font_small,
+        28.0,
+        66.0,
+        1.0,
+        COL_CYAN,
+        "1-6 Select Hero | Click Zone or W:Front A:Left D:Right S:Center X:Rear | Y/Esc Close",
+    );
+
+    let active_zone = party.members.get(selected_slot).map(|h| h.formation);
+    let zones = [
+        (
+            FormationZone::Front,
+            188.0,
+            88.0,
+            168.0,
+            72.0,
+            "FRONT [W]  (All Melee, Tank)",
+        ),
+        (
+            FormationZone::Left,
+            26.0,
+            168.0,
+            156.0,
+            76.0,
+            "LEFT [A] (+1 AC)",
+        ),
+        (
+            FormationZone::Center,
+            188.0,
+            168.0,
+            168.0,
+            76.0,
+            "CENTER [S] (+2 AC, Ext/Rng)",
+        ),
+        (
+            FormationZone::Right,
+            362.0,
+            168.0,
+            156.0,
+            76.0,
+            "RIGHT [D] (+1 AC)",
+        ),
+        (
+            FormationZone::Rear,
+            188.0,
+            252.0,
+            168.0,
+            72.0,
+            "REAR [X] (+4 AC, Screened)",
+        ),
+    ];
+
+    for (zone, zx, zy, zw, zh, title) in zones {
+        let is_cur = active_zone == Some(zone);
+        let bg = if is_cur {
+            [0.24, 0.18, 0.06, 0.92]
+        } else {
+            COL_PANEL_BG
+        };
+        let border = if is_cur { COL_GOLD } else { COL_BORDER };
+        ui.push_panel(draws, zx, zy, zw, zh, bg, border);
+        Ui2dRenderer::push_text_shadow(
+            draws,
+            &assets.font_small,
+            zx + 6.0,
+            zy + 5.0,
+            1.0,
+            if is_cur { COL_GOLD } else { COL_CYAN },
+            title,
+        );
+
+        let occupants: Vec<(usize, &wiz8_rules::Character)> = party
+            .members
+            .iter()
+            .enumerate()
+            .filter(|(_, m)| m.formation == zone)
+            .collect();
+        if occupants.is_empty() {
+            Ui2dRenderer::push_text_shadow(
+                draws,
+                &assets.font_small,
+                zx + 8.0,
+                zy + 28.0,
+                1.0,
+                COL_MUTED,
+                "(Empty - Click to move)",
+            );
+        } else {
+            for (row, (idx, hero)) in occupants.iter().take(3).enumerate() {
+                let is_sel = *idx == selected_slot;
+                let line = format!(
+                    "{}{}. {} [{}]",
+                    if is_sel { ">" } else { " " },
+                    idx + 1,
+                    hero.name.chars().take(9).collect::<String>(),
+                    hero.equipment.weapon_range().tag()
+                );
+                Ui2dRenderer::push_text_shadow(
+                    draws,
+                    &assets.font_small,
+                    zx + 6.0,
+                    zy + 22.0 + (row as f32) * 16.0,
+                    1.0,
+                    if is_sel { COL_GOLD } else { COL_CREAM },
+                    &line,
+                );
+            }
+        }
+    }
+
+    // Bottom Tactical Guide & Selected Hero Reach Summary
+    ui.push_panel(draws, 26.0, 334.0, 492.0, 118.0, COL_PANEL_BG, COL_BORDER);
+    if let Some(hero) = party.members.get(selected_slot) {
+        let wname = hero
+            .equipment
+            .weapon
+            .as_ref()
+            .map(|w| w.name.as_str())
+            .unwrap_or("Unarmed");
+        let hline = format!(
+            "SELECTED: {}. {} ({}) | Zone: {} (+{} Cover AC) | Weapon: {} ({})",
+            selected_slot + 1,
+            hero.name,
+            hero.profession.name(),
+            hero.formation.label(),
+            hero.formation.cover_ac_bonus(),
+            wname,
+            hero.equipment.weapon_range().label()
+        );
+        Ui2dRenderer::push_text_shadow(draws, &assets.font_small, 34.0, 344.0, 1.0, COL_GOLD, &hline);
+    }
+    let tips = [
+        "- FRONT / LEFT / RIGHT: Strike Close enemies with Short Melee (MEL) & soak enemy attacks.",
+        "- CENTER: Protected (+2 Cover AC). Extended Reach (EXT: Spears/Staves), Bows & Spells reach!",
+        "- REAR: Screened from melee while Front/Flanks stand (+4 Cover AC). Ideal for Mages & Bows!",
+        "- RANGED (RNG/THR) & SPELLS: Hit enemies at FAR & MID range before they close into melee!",
+    ];
+    for (i, t) in tips.iter().enumerate() {
+        Ui2dRenderer::push_text_shadow(
+            draws,
+            &assets.font_small,
+            34.0,
+            368.0 + (i as f32) * 19.0,
+            1.0,
+            COL_CREAM,
+            t,
         );
     }
 }

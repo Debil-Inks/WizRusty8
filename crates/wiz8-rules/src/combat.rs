@@ -1,6 +1,8 @@
-//! Phase-based Wizardry 8 combat engine (Milestone 8: Power Level 1–7 spells,
-//! status effects, elemental VFX cues, and practice-by-doing skill gains).
+//! Phase-based Wizardry 8 combat engine (Milestone 8–10: 5-Zone Formation targeting,
+//! weapon reach & enemy distance bands, multi-swing attacks, Power Level 1–7 spells,
+//! status effects, elemental VFX cues, practice-by-doing skill gains, and post-battle loot).
 
+use crate::formation::{EnemyRange, FormationZone, WeaponRange};
 use crate::inventory::InventoryItem;
 use crate::party::Party;
 use crate::professions::SpellSchool;
@@ -173,18 +175,61 @@ impl PlannedAction {
     }
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum EnemyAbility {
+    PoisonBite,
+    AcidSpit,
+    WebSnare,
+    RangedBolt,
+}
+
+impl EnemyAbility {
+    pub fn infer(name: &str, model_stem: &str) -> Option<Self> {
+        let s = format!("{} {}", name, model_stem).to_ascii_lowercase();
+        if s.contains("slime") || s.contains("vine") || s.contains("acid") {
+            Some(Self::AcidSpit)
+        } else if s.contains("spider") {
+            Some(Self::WebSnare)
+        } else if s.contains("scorp") || s.contains("roach") || s.contains("rat") || s.contains("snake") {
+            Some(Self::PoisonBite)
+        } else if s.contains("savant") || s.contains("android") || s.contains("archer") || s.contains("trang") || s.contains("drone") {
+            Some(Self::RangedBolt)
+        } else {
+            None
+        }
+    }
+
+    pub fn is_ranged(self) -> bool {
+        matches!(self, Self::AcidSpit | Self::RangedBolt)
+    }
+
+    pub fn tag(self) -> &'static str {
+        match self {
+            Self::PoisonBite => "VENOM",
+            Self::AcidSpit => "ACID",
+            Self::WebSnare => "WEB",
+            Self::RangedBolt => "RANGED",
+        }
+    }
+}
+
 #[derive(Debug, Clone)]
 pub struct CombatEnemy {
     pub name: String,
     pub scene_actor_idx: Option<usize>,
+    pub level: u8,
     pub hp: i32,
     pub max_hp: i32,
     pub armor_class: i32,
     pub min_dmg: i32,
     pub max_dmg: i32,
+    pub attack_rating: i32,
+    pub swings: u8,
     pub speed: i32,
     pub xp_reward: u32,
     pub gold_reward: u32,
+    pub range: EnemyRange,
+    pub ability: Option<EnemyAbility>,
     pub status: Option<(StatusEffect, u8)>,
 }
 
@@ -248,7 +293,8 @@ pub struct CombatState {
     pub blessed_rounds: u8,
     pub log: Vec<String>,
     pub outcome: CombatOutcome,
-    pub loot_drop: Option<InventoryItem>,
+    /// Post-battle loot pool dropped by defeated enemies (claimed in Victory spoils panel).
+    pub loot_pool: Vec<InventoryItem>,
     pub rng: CombatRng,
 }
 
@@ -256,21 +302,37 @@ impl CombatState {
     pub fn start(
         party: &Party,
         enemies: Vec<CombatEnemy>,
-        loot_drop: Option<InventoryItem>,
+        loot_pool: Vec<InventoryItem>,
         seed: u64,
     ) -> Self {
         let n = party.members.len();
         let mut planned = Vec::with_capacity(n);
-        for _ in 0..n {
+        for h in &party.members {
+            // Smart default action: Rear pure casters default to offensive spell if they have SP!
+            if h.formation == FormationZone::Rear
+                && h.max_sp > 0
+                && h.equipment.weapon_range() == WeaponRange::Short
+            {
+                if let Some(sp) = CombatSpell::default_offensive_for(h.profession.spell_school()) {
+                    planned.push(PlannedAction::CastSpell {
+                        spell: sp,
+                        power: 1,
+                        target: 0,
+                    });
+                    continue;
+                }
+            }
             planned.push(PlannedAction::Attack { target: 0 });
         }
         let first_alive = party.members.iter().position(|m| m.hp > 0).unwrap_or(0);
         let mut log = Vec::new();
         if let Some(first) = enemies.first() {
             log.push(format!(
-                "Encounter! {} hostile(s) led by {}!",
+                "Encounter! {} hostile(s) led by {} (Lvl {}, {})!",
                 enemies.len(),
-                first.name
+                first.name,
+                first.level,
+                first.range.label()
             ));
         }
         Self {
@@ -283,9 +345,48 @@ impl CombatState {
             blessed_rounds: 0,
             log,
             outcome: CombatOutcome::Ongoing,
-            loot_drop,
+            loot_pool,
             rng: CombatRng::new(seed),
         }
+    }
+
+    /// Claims one item from the post-battle loot pool into the party backpack.
+    pub fn take_loot_item(&mut self, idx: usize, party: &mut Party) -> Option<String> {
+        if idx >= self.loot_pool.len() {
+            return None;
+        }
+        let item = self.loot_pool.remove(idx);
+        let name = item.name.clone();
+        party.backpack.push(item);
+        Some(name)
+    }
+
+    /// Claims all remaining post-battle loot items into the party backpack.
+    pub fn take_all_loot(&mut self, party: &mut Party) -> usize {
+        let count = self.loot_pool.len();
+        party.backpack.append(&mut self.loot_pool);
+        count
+    }
+
+    /// Returns whether hero `hero_idx` can strike `target_idx` with their equipped weapon from their formation zone.
+    pub fn hero_can_reach(&self, party: &Party, hero_idx: usize, target_idx: usize) -> bool {
+        let Some(hero) = party.members.get(hero_idx) else {
+            return false;
+        };
+        let Some(enemy) = self.enemies.get(target_idx) else {
+            return false;
+        };
+        let has_frontline = party.members.iter().any(|m| {
+            m.hp > 0
+                && matches!(
+                    m.formation,
+                    FormationZone::Front | FormationZone::Left | FormationZone::Right
+                )
+        });
+        if !has_frontline && enemy.range == EnemyRange::Close {
+            return true;
+        }
+        enemy.range.can_hero_strike(hero.formation, hero.equipment.weapon_range())
     }
 
     pub fn push_log(&mut self, msg: String) {
@@ -375,6 +476,7 @@ impl CombatState {
             if hero.hp > 0 {
                 let init = hero.attributes.speed as i32
                     + hero.attributes.dexterity as i32 / 2
+                    + hero.equipment.weapon_initiative() * 2
                     + self.rng.range(1, 20);
                 queue.push((init, true, i));
             }
@@ -583,20 +685,29 @@ impl CombatState {
                         let Some(t_idx) = self.resolve_enemy_target(target) else {
                             continue;
                         };
+                        let in_reach = self.hero_can_reach(party, idx, t_idx);
+                        if !in_reach {
+                            let hname = party.members[idx].name.clone();
+                            let ename = self.enemies[t_idx].name.clone();
+                            let w_rng = party.members[idx].equipment.weapon_range().label();
+                            let e_rng = self.enemies[t_idx].range.label();
+                            self.push_log(format!(
+                                "{hname} ({}, {w_rng}) cannot reach {ename} ({e_rng})!",
+                                party.members[idx].formation.badge()
+                            ));
+                            continue;
+                        }
                         fx.weapon_sfx = true;
                         let h = &mut party.members[idx];
-                        let is_ranged = h
-                            .equipment
-                            .weapon
-                            .as_ref()
-                            .map(|w| w.category == 3)
-                            .unwrap_or(false);
+                        let w_range = h.equipment.weapon_range();
+                        let is_ranged = matches!(w_range, WeaponRange::Thrown | WeaponRange::Long);
                         let atk_skill_kind = if is_ranged {
                             SkillKind::Ranged
                         } else {
                             SkillKind::CloseCombat
                         };
                         let skill_bonus = h.skills.get(atk_skill_kind) as i32 / 8;
+                        let weapon_to_hit = h.equipment.weapon_to_hit();
                         let bless_bonus = if self.blessed_rounds > 0 { 3 } else { 0 };
                         let sleeping_bonus = if matches!(
                             self.enemies[t_idx].status,
@@ -606,40 +717,81 @@ impl CombatState {
                         } else {
                             0
                         };
-                        let atk_roll = self.rng.range(1, 20)
-                            + (h.attributes.dexterity as i32 / 12)
-                            + h.level as i32
-                            + skill_bonus
-                            + bless_bonus
-                            + sleeping_bonus;
+                        let swings = if h.attributes.speed >= 65 || h.skills.weaponry >= 30 || h.level >= 4 {
+                            2
+                        } else {
+                            1
+                        };
                         let target_ac = self.enemies[t_idx].armor_class;
                         let hname = h.name.clone();
                         let ename = self.enemies[t_idx].name.clone();
+                        let (lo, hi) = h.equipment.weapon_damage();
+                        let str_bonus = if is_ranged {
+                            (h.attributes.dexterity as i32 - 40) / 8
+                                + (h.skills.ranged as i32 / 12)
+                        } else {
+                            (h.attributes.strength as i32 - 40) / 8
+                                + (h.skills.weaponry as i32 / 12)
+                        };
 
-                        if atk_roll >= target_ac {
-                            h.skills.practice(atk_skill_kind, 1);
-                            let (lo, hi) = h.equipment.weapon_damage();
-                            let str_bonus = (h.attributes.strength as i32 - 40) / 8
-                                + (h.skills.weaponry as i32 / 12);
-                            let crit = atk_roll >= target_ac + 11;
-                            let mut dmg =
-                                (self.rng.range(lo as i32, hi as i32) + str_bonus).max(1);
-                            if crit {
-                                dmg *= 2;
+                        let mut total_dmg = 0i32;
+                        let mut hits = 0u8;
+                        let mut crits = 0u8;
+                        for _ in 0..swings {
+                            if !self.enemies[t_idx].is_alive() {
+                                break;
                             }
-                            self.enemies[t_idx].hp = (self.enemies[t_idx].hp - dmg).max(0);
-                            // Waking a sleeping enemy on hit
-                            if matches!(self.enemies[t_idx].status, Some((StatusEffect::Asleep, _))) {
-                                self.enemies[t_idx].status = None;
+                            let atk_roll = self.rng.range(1, 20)
+                                + (h.attributes.dexterity as i32 / 10)
+                                + h.level as i32
+                                + skill_bonus
+                                + weapon_to_hit
+                                + bless_bonus
+                                + sleeping_bonus;
+                            if atk_roll >= target_ac {
+                                hits += 1;
+                                h.skills.practice(atk_skill_kind, 1);
+                                let crit = atk_roll >= target_ac + 11;
+                                let mut dmg =
+                                    (self.rng.range(lo as i32, hi as i32) + str_bonus).max(1);
+                                if crit {
+                                    dmg *= 2;
+                                    crits += 1;
+                                }
+                                total_dmg += dmg;
+                                self.enemies[t_idx].hp = (self.enemies[t_idx].hp - dmg).max(0);
+                                if matches!(
+                                    self.enemies[t_idx].status,
+                                    Some((StatusEffect::Asleep, _))
+                                ) {
+                                    self.enemies[t_idx].status = None;
+                                }
                             }
+                        }
+
+                        if hits > 0 {
                             let slain = !self.enemies[t_idx].is_alive();
+                            let verb = if crits > 0 {
+                                "CRITS"
+                            } else if is_ranged {
+                                "shoots"
+                            } else {
+                                "hits"
+                            };
+                            let multi = if hits > 1 {
+                                format!(" ({hits}x)")
+                            } else {
+                                String::new()
+                            };
                             self.push_log(format!(
-                                "{hname} {} {ename} for {dmg} dmg!{}",
-                                if crit { "CRITS" } else { "hits" },
+                                "{hname} {verb} {ename}{multi} for {total_dmg} dmg!{}",
                                 if slain { " SLAIN!" } else { "" }
                             ));
                         } else {
-                            self.push_log(format!("{hname} swings at {ename} and misses."));
+                            self.push_log(format!(
+                                "{hname} {} at {ename} and misses.",
+                                if is_ranged { "fires" } else { "swings" }
+                            ));
                         }
                     }
                 }
@@ -682,35 +834,95 @@ impl CombatState {
                     }
                 }
 
-                let living_heroes: Vec<usize> = party
-                    .members
-                    .iter()
-                    .enumerate()
-                    .filter(|(_, m)| m.hp > 0)
-                    .map(|(i, _)| i)
-                    .collect();
-                if living_heroes.is_empty() {
-                    break;
+                // If enemy is at Far/Mid range and lacks a ranged ability, it advances closer!
+                let enemy_range = self.enemies[idx].range;
+                let enemy_ability = self.enemies[idx].ability;
+                let ranged_attack = enemy_range != EnemyRange::Close
+                    && enemy_ability.map(|a| a.is_ranged()).unwrap_or(false);
+                if enemy_range != EnemyRange::Close && !ranged_attack {
+                    let next_r = enemy_range.advance();
+                    self.enemies[idx].range = next_r;
+                    let ename = self.enemies[idx].name.clone();
+                    self.push_log(format!(
+                        "{ename} charges forward to {} range!",
+                        next_r.label()
+                    ));
+                    continue;
                 }
-                let pick = living_heroes[(self.rng.next_u32() as usize) % living_heroes.len()];
-                let enemy = &self.enemies[idx];
-                let ename = enemy.name.clone();
-                let roll = self.rng.range(1, 20) + 2;
+
+                // Weighted hero targeting by 5-Zone Formation!
+                let Some(pick) = self.pick_formation_target(party, ranged_attack) else {
+                    break;
+                };
+
+                let ename = self.enemies[idx].name.clone();
+                let swings = self.enemies[idx].swings.clamp(1, 3);
+                let atk_bonus = (self.enemies[idx].attack_rating / 6).clamp(1, 8);
+                let d_lo = self.enemies[idx].min_dmg;
+                let d_hi = self.enemies[idx].max_dmg;
                 let hero_ac = party.members[pick].armor_class()
+                    + party.members[pick].formation.cover_ac_bonus()
                     + if defending[pick] { 6 } else { 0 }
                     + if self.blessed_rounds > 0 { 2 } else { 0 };
                 let hname = party.members[pick].name.clone();
+                let hzone = party.members[pick].formation.badge();
                 fx.weapon_sfx = true;
-                if roll >= hero_ac {
-                    let dmg = self.rng.range(enemy.min_dmg, enemy.max_dmg).max(1);
-                    party.members[pick].hp = (party.members[pick].hp - dmg).max(0);
+
+                let mut total_dmg = 0i32;
+                let mut hits = 0u8;
+                for _ in 0..swings {
+                    if party.members[pick].hp <= 0 {
+                        break;
+                    }
+                    let roll = self.rng.range(1, 20) + atk_bonus;
+                    if roll >= hero_ac {
+                        let dmg = self.rng.range(d_lo, d_hi).max(1);
+                        party.members[pick].hp = (party.members[pick].hp - dmg).max(0);
+                        total_dmg += dmg;
+                        hits += 1;
+                    }
+                }
+
+                if hits > 0 {
+                    // Check special monster ability trigger
+                    let mut extra = String::new();
+                    if party.members[pick].hp > 0 {
+                        if let Some(ab) = enemy_ability {
+                            let proc_roll = self.rng.range(1, 100);
+                            match ab {
+                                EnemyAbility::PoisonBite | EnemyAbility::AcidSpit if proc_roll <= 22 => {
+                                    party.members[pick].status = Some((StatusEffect::Poisoned, 3));
+                                    extra = " [POISONED!]".to_string();
+                                }
+                                EnemyAbility::WebSnare if proc_roll <= 18 => {
+                                    party.members[pick].status = Some((StatusEffect::Paralyzed, 1));
+                                    extra = " [WEBBED!]".to_string();
+                                }
+                                _ => {}
+                            }
+                        }
+                    }
                     let ko = party.members[pick].hp == 0;
+                    let multi = if hits > 1 {
+                        format!(" ({hits}x)")
+                    } else {
+                        String::new()
+                    };
+                    let verb = if ranged_attack {
+                        if enemy_ability == Some(EnemyAbility::AcidSpit) {
+                            "spits acid at"
+                        } else {
+                            "fires at"
+                        }
+                    } else {
+                        "strikes"
+                    };
                     self.push_log(format!(
-                        "{ename} strikes {hname} for {dmg} dmg!{}",
+                        "{ename} {verb} {hname}[{hzone}]{multi} for {total_dmg} dmg!{}{extra}",
                         if ko { " UNCONSCIOUS!" } else { "" }
                     ));
                 } else {
-                    self.push_log(format!("{ename} lunges at {hname}, but is deflected!"));
+                    self.push_log(format!("{ename} attacks {hname}[{hzone}], but is deflected!"));
                 }
             }
         }
@@ -732,9 +944,11 @@ impl CombatState {
                     fx.leveled_up = true;
                 }
             }
-            if let Some(loot) = self.loot_drop.take() {
-                self.push_log(format!("Loot found: {}!", loot.name));
-                party.backpack.push(loot);
+            if !self.loot_pool.is_empty() {
+                self.push_log(format!(
+                    "Spoils dropped: {} item(s)! Claim in Victory panel.",
+                    self.loot_pool.len()
+                ));
             }
             self.push_log(format!(
                 "VICTORY! +{xp_each} XP each, +{total_gold} Gold!{}",
@@ -758,6 +972,54 @@ impl CombatState {
         }
 
         fx
+    }
+
+    fn pick_formation_target(&mut self, party: &Party, is_ranged: bool) -> Option<usize> {
+        let mut weighted: Vec<(usize, u32)> = Vec::new();
+        let has_front = party.members.iter().any(|m| {
+            m.hp > 0
+                && matches!(
+                    m.formation,
+                    FormationZone::Front | FormationZone::Left | FormationZone::Right
+                )
+        });
+        for (i, m) in party.members.iter().enumerate() {
+            if m.hp <= 0 {
+                continue;
+            }
+            let w = if is_ranged {
+                // Ranged attacks can reach any zone, though Front still draws slightly more aggro
+                if m.formation == FormationZone::Front { 3 } else { 2 }
+            } else if has_front && m.formation == FormationZone::Rear {
+                // Standing front/flanks screen the Rear almost completely from melee
+                0
+            } else {
+                m.formation.enemy_target_weight()
+            };
+            if w > 0 {
+                weighted.push((i, w));
+            }
+        }
+        if weighted.is_empty() {
+            // Fallback to any living hero
+            for (i, m) in party.members.iter().enumerate() {
+                if m.hp > 0 {
+                    weighted.push((i, 1));
+                }
+            }
+        }
+        if weighted.is_empty() {
+            return None;
+        }
+        let total_w: u32 = weighted.iter().map(|(_, w)| *w).sum();
+        let mut roll = self.rng.next_u32() % total_w;
+        for (idx, w) in weighted {
+            if roll < w {
+                return Some(idx);
+            }
+            roll -= w;
+        }
+        None
     }
 
     fn resolve_enemy_target(&self, preferred: usize) -> Option<usize> {

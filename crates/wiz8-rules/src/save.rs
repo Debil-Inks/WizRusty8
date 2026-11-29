@@ -4,6 +4,7 @@
 //! equipped gear, backpack inventory, gold, active level, 3D camera pose, and
 //! defeated/looted world flags without external serialization crates.
 
+use crate::formation::FormationZone;
 use crate::inventory::{Equipment, InventoryItem};
 use crate::party::{Attributes, Character, Party};
 use crate::professions::Profession;
@@ -14,7 +15,7 @@ use std::fs;
 use std::path::Path;
 
 pub const SAVE_MAGIC: &[u8; 4] = b"W8RS";
-pub const SAVE_VERSION: u32 = 3;
+pub const SAVE_VERSION: u32 = 4;
 
 #[derive(Debug, Clone)]
 pub struct SaveSnapshot {
@@ -74,9 +75,14 @@ impl SaveSnapshot {
             put_i32(&mut out, c.max_sp);
             put_opt_item(&mut out, c.equipment.weapon.as_ref());
             put_opt_item(&mut out, c.equipment.offhand.as_ref());
-            put_opt_item(&mut out, c.equipment.armor.as_ref());
+            put_opt_item(&mut out, c.equipment.torso.as_ref());
+            put_opt_item(&mut out, c.equipment.head.as_ref());
+            put_opt_item(&mut out, c.equipment.legs.as_ref());
+            put_opt_item(&mut out, c.equipment.hands_feet.as_ref());
+            put_opt_item(&mut out, c.equipment.accessory.as_ref());
             out.extend_from_slice(&c.skills.to_array());
             put_u16(&mut out, c.skill_points);
+            out.push(c.formation as u8);
         }
 
         put_u32(&mut out, self.party.backpack.len() as u32);
@@ -146,10 +152,27 @@ impl SaveSnapshot {
             let max_stamina = r.i32()?;
             let sp = r.i32()?;
             let max_sp = r.i32()?;
+            let weapon = r.opt_item(ver)?;
+            let offhand = r.opt_item(ver)?;
+            let torso = r.opt_item(ver)?;
+            let (head, legs, hands_feet, accessory) = if ver >= 4 {
+                (
+                    r.opt_item(ver)?,
+                    r.opt_item(ver)?,
+                    r.opt_item(ver)?,
+                    r.opt_item(ver)?,
+                )
+            } else {
+                (None, None, None, None)
+            };
             let equipment = Equipment {
-                weapon: r.opt_item()?,
-                offhand: r.opt_item()?,
-                armor: r.opt_item()?,
+                weapon,
+                offhand,
+                head,
+                torso,
+                legs,
+                hands_feet,
+                accessory,
             };
             let (skills, skill_points) = if ver >= 3 {
                 let s = r.take(8)?;
@@ -158,6 +181,11 @@ impl SaveSnapshot {
                 (sk, sp_pts)
             } else {
                 (Skills::for_profession(profession), 6)
+            };
+            let formation = if ver >= 4 {
+                FormationZone::from_u8(r.u8()?)
+            } else {
+                FormationZone::default_for_profession(profession)
             };
             members.push(Character {
                 name,
@@ -179,13 +207,14 @@ impl SaveSnapshot {
                 sp,
                 max_sp,
                 equipment,
+                formation,
             });
         }
 
         let bp_count = r.u32()? as usize;
         let mut backpack = Vec::with_capacity(bp_count);
         for _ in 0..bp_count {
-            backpack.push(r.item()?);
+            backpack.push(r.item(ver)?);
         }
 
         let def_count = r.u32()? as usize;
@@ -258,9 +287,12 @@ fn put_item(out: &mut Vec<u8>, it: &InventoryItem) {
     put_u32(out, it.item_id);
     put_str(out, &it.name);
     out.push(it.category);
+    out.push(it.range);
+    out.push(it.initiative as u8);
+    out.push(it.to_hit as u8);
     out.push(it.min_damage);
     out.push(it.max_damage);
-    out.push(it.armor_class);
+    out.push(it.armor_class as u8);
     put_u32(out, it.price);
     put_u16(out, it.weight_tenths);
 }
@@ -307,23 +339,34 @@ impl<'a> Reader<'a> {
         let bytes = self.take(len)?;
         Ok(String::from_utf8_lossy(bytes).into_owned())
     }
-    fn item(&mut self) -> Result<InventoryItem, String> {
+    fn item(&mut self, ver: u32) -> Result<InventoryItem, String> {
+        let item_id = self.u32()?;
+        let name = self.str()?;
+        let category = self.u8()?;
+        let (range, initiative, to_hit) = if ver >= 4 {
+            (self.u8()?, self.u8()? as i8, self.u8()? as i8)
+        } else {
+            (0, 0, 0)
+        };
         Ok(InventoryItem {
-            item_id: self.u32()?,
-            name: self.str()?,
-            category: self.u8()?,
+            item_id,
+            name,
+            category,
+            range,
+            initiative,
+            to_hit,
             min_damage: self.u8()?,
             max_damage: self.u8()?,
-            armor_class: self.u8()?,
+            armor_class: self.u8()? as i8,
             price: self.u32()?,
             weight_tenths: self.u16()?,
         })
     }
-    fn opt_item(&mut self) -> Result<Option<InventoryItem>, String> {
+    fn opt_item(&mut self, ver: u32) -> Result<Option<InventoryItem>, String> {
         if self.u8()? == 0 {
             Ok(None)
         } else {
-            Ok(Some(self.item()?))
+            Ok(Some(self.item(ver)?))
         }
     }
 }

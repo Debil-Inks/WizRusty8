@@ -30,6 +30,7 @@ pub enum WorldOverlay {
     None,
     Party,
     Inventory,
+    Formation,
     Items,
     Spells,
     Monsters,
@@ -544,7 +545,7 @@ pub fn build_world_overlay_draws<'a>(
         ui.push_panel(&mut draws, 8.0, 6.0, 516.0, 22.0, [0.04, 0.04, 0.06, 0.78], COL_BORDER);
         let mode = if walk_mode { "WALK" } else { "FLY" };
         let bar = format!(
-            "{} [{}] {}g | F:Act L:Quest J:Shop V:Map K:Fight T:Talk H:Help",
+            "{} [{}] {}g | F:Act Y:Form L:Quest V:Map K:Fight E:Inv H:Help",
             level_name.rsplit('/').next().unwrap_or(level_name).trim_end_matches(".PVL"),
             mode,
             party.gold
@@ -576,7 +577,11 @@ pub fn build_world_overlay_draws<'a>(
             if let Some(port) = assets.portrait_for(hero) {
                 draws.push(UiDrawCall::sprite(port, x + 4.0, y + 4.0, 36.0, 44.0));
             }
-            let short_name: String = hero.name.chars().take(9).collect();
+            let short_name: String = format!(
+                "{} [{}]",
+                hero.name.chars().take(6).collect::<String>(),
+                hero.formation.short_char()
+            );
             Ui2dRenderer::push_text_shadow(
                 &mut draws,
                 &assets.font_small,
@@ -634,6 +639,7 @@ pub fn build_world_overlay_draws<'a>(
     match state.overlay {
         WorldOverlay::None
         | WorldOverlay::Inventory
+        | WorldOverlay::Formation
         | WorldOverlay::Dialogue
         | WorldOverlay::Shop
         | WorldOverlay::Automap
@@ -806,8 +812,8 @@ fn build_items_modal<'a>(
         }
         let stat = if item.max_damage > 0 {
             format!("{}-{}", item.min_damage, item.max_damage)
-        } else if item.armor_class > 0 {
-            format!("AC {}", item.armor_class)
+        } else if item.armor_class != 0 {
+            format!("AC {:+}", item.armor_class)
         } else {
             "-".to_string()
         };
@@ -906,7 +912,7 @@ fn build_monsters_modal<'a>(
         66.0,
         1.0,
         COL_CYAN,
-        "ID   MONSTER NAME            HP     STM    3D MODEL (.MLS)",
+        "ID  MONSTER NAME         LVL  HP   AC    XP     3D MODEL (.MLS)",
     );
 
     for (row_idx, m) in dbs.monsters.monsters[state.list_scroll..end].iter().enumerate() {
@@ -914,11 +920,11 @@ fn build_monsters_modal<'a>(
         if row_idx % 2 == 1 {
             draws.push(ui.rect(22.0, y - 2.0, 500.0, 18.0, [1.0, 1.0, 1.0, 0.03]));
         }
-        let name_trunc: String = m.name.chars().take(22).collect();
-        let mls_trunc: String = m.model_stem.chars().take(22).collect();
+        let name_trunc: String = m.name.chars().take(19).collect();
+        let mls_trunc: String = m.model_stem.chars().take(16).collect();
         let line = format!(
-            "{:>3}  {:<23} {:>4}   {:>4}   {}",
-            m.id, name_trunc, m.hp, m.stamina, mls_trunc
+            "{:>3} {:<20} {:>2} {:>4}  {:>2} {:>6}  {}",
+            m.id, name_trunc, m.level, m.hp, m.armor_class, m.xp_value, mls_trunc
         );
         Ui2dRenderer::push_text_shadow(draws, &assets.font_small, 26.0, y, 1.0, COL_CREAM, &line);
     }
@@ -943,20 +949,20 @@ fn build_help_modal<'a>(
         "W/A/S/D + Drag      Walk / Strafe / Look (G Walk<->Fly, N Landmark)",
         "[ / ]               Cycle all 34 levels   |   M Mute music/SFX",
         "",
-        "--- MILESTONE 7 & 8: SKILLS, SPELLS PL 1-7, QUESTS, LOCKS & RPCs ---",
-        "Z                   Skills & Level-Up Sheet (Spend Attr/Skill Points)",
-        "L                   Quest Journal & FACT.DBS Story Ledger",
-        "F                   Interact (Pick Locks, Chests, Portals, NPCs, Foes)",
-        "R (in NPC Talk)     Recruit iconic RPCs (Vi, Myles, Madras, Sparkle...)",
-        "K (Combat)          A Atk | S/D Cycle Spells | +/- Power Lvl 1-7 | Enter",
+        "--- MILESTONE 9 & 10: LIVE 3D COMBAT, 5-ZONE FORMATION & 3D DOORS ---",
+        "Y (or G in Combat)  5-Zone Party Formation Wheel (Front/L/R/Ctr/Rear)",
+        "K (or walk close)   Live 3D Combat (A Atk | S/D Spells | +/- PL | Enter)",
+        "E                   7-Slot Equipment (Weapon/Off/Helm/Torso/Legs/Glove/Acc)",
+        "F                   Interact (3D Swinging Doors, Chests, Portals, NPCs)",
+        "Z / L               Skills & Level-Up Sheet / Quest Journal (FACT.DBS)",
         "",
-        "--- AUTOMAP, SHOPS, INVENTORY, CAMP & SAVES ---",
+        "--- AUTOMAP, SHOPS, DIALOGUE, CAMP & SAVES ---",
         "Tab / V             Toggle Corner Minimap / Full Automap (Wheel Zoom)",
         "J (or S in Talk)    Merchant Buy/Sell Shop (13 NPC.DBS merchants)",
-        "T / E / R           .NSF Talk / Inventory & Equip / Camp Rest",
-        "F5 / F9             Quicksave / Quickload (saves/quicksave.w8s v3)",
+        "T / R (in Talk)     .NSF NPC Dialogue / Recruit iconic RPCs",
+        "R (in 3D)           Camp & Rest (restore HP, Stamina & SP)",
+        "F5 / F9             Quicksave / Quickload (saves/quicksave.w8s v4)",
         "C / P / I / B / O   Party Create / Sheet / Items / Spells / Bestiary",
-        "U / H / Esc         Toggle HUD / Toggle Help / Close Overlay",
     ];
     for (i, line) in help_lines.iter().enumerate() {
         let col = if line.starts_with("---") {

@@ -181,6 +181,24 @@ All binary observations below were collected from the shipped GOG Windows instal
   - `floats[7..10]`: `scale` (`[sx, sy, sz]`)
 - Native wooden chests (`TREASURECHEST_1..4.TGA`, e.g. Starter Beach Chest at `[67970, 550, 52360]` in `MONASTERY1.PVL`) are already modeled in static level meshes and bound directly as interactive containers without placeholder boxes.
 
+## Verified Combat & Equipment Database Offsets (Milestone 10)
+
+### 24. `ITEMS.DBS` Weapon Reach, Initiative, To-Hit, Signed AC & Authentic Category Table
+- Verified directly against `Data/Databases/ITEMS.DBS` (819 records × 269 bytes):
+  - `rec[62]` (`category`): `0`=Melee, `1`=Extended, `2`=Thrown, `3`=Ranged, `4`=Ammo, `5`=Shield, `6`=Armor (U), `7`=Armor (L), `8`=Helm (`Steel Helm`), `9`=Gloves (`Steel Gauntlets`), `10`=Boots (`Sollerets`), `11`=Ring/Amulet (`Amulet of Healing`, `Ring of Protection`), `12`=Cloak (`Forest Cape`), `13`=Instrument, `14`=Gadget, `15`=Bomb/Stix, `16`=Potion (`Potion of Light Heal`), `17`=Scroll, `18`=Powder, `19`=Spellbook, `20`=Key, `21`=Quest/Misc.
+  - `rec[71]` = `range` (`0`=Short Melee, `1`=Extended, `2`=Thrown/Medium, `3`=Long Range).
+  - `rec[72]` (`i8`) = `initiative` (`Dagger +4`, `Halberd -4`, `Short Bow -1`).
+  - `rec[73]` (`i8`) = `to_hit` (`Poignard +1`, `Stiletto +2`, `Light Crossbow -1`).
+  - `rec[98]` (`i8`) = signed `armor_class` (cursed items store negative values, e.g. `Deathmail = -8`).
+
+### 25. `MONSTERS.DBS` Level, AC, Attack Rating, Swings, Speed & XP Values
+- Verified directly against `Data/Databases/MONSTERS.DBS` (595 records × 663 bytes):
+  - `rec[195..196]`: pack size hints; `rec[212]`: speed (`45..80`).
+  - `rec[214..216]` (`u16`): base HP; `rec[216..218]`: primary damage/dice bounds; `rec[218..220]` (`u16`): stamina.
+  - `rec[220]` (`u8`): base Armor Class (`7..30`); `rec[221]` (`u8`): monster level (`Swarming Roach = 3`, `Wolf Spider = 3`, `Pustulant Slime = 6`, `Lay Brother = 8`, `Gregor = 8`, `Savant Trooper = 8`, `Steelhide = 20`).
+  - `rec[228]` (`u8`): primary attack rating; `rec[229]` (`u8`): attacks/swings per round (`1..3`).
+  - `rec[385..389]` (`u32`): exact XP value (`Swarming Roach = 390`, `Wolf Spider = 2,050`, `Pustulant Slime = 2,670`, `Lay Brother = 3,619`, `Savant Trooper = 6,263`, `Gregor = 8,061`, `Steelhide = 20,036`, `Nebdar = 466,290`).
+
 ## Open Unknowns for Future Milestones
 - `.PVL` placed triggers/switches/zone-portal geometry & automatic level transitions.
 - `.OCT` octree spatial partitioning & frustum/portal visibility culling.

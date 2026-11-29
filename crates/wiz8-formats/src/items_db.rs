@@ -27,10 +27,17 @@ pub struct ItemRecord {
     pub graphic_id: u16,
     pub category: u8,
     pub subcategory: u8,
+    /// Verified `rec[71]`: `0` = Short/Melee, `1` = Extended, `2` = Thrown/Med, `3` = Long Range.
+    pub range: u8,
+    /// Verified `rec[72]` (`i8`): weapon initiative modifier (`+4` Dagger, `-4` Halberd).
+    pub initiative: i8,
+    /// Verified `rec[73]` (`i8`): weapon to-hit modifier.
+    pub to_hit: i8,
     pub min_damage: u8,
     pub max_damage: u8,
     pub bonus_or_init: i8,
-    pub armor_class: u8,
+    /// Verified `rec[98]` (`i8`): Armor Class modifier (can be negative on cursed gear).
+    pub armor_class: i8,
     pub class_mask: u16,
     pub race_mask: u16,
     pub price: u32,
@@ -43,6 +50,15 @@ impl ItemRecord {
         self.weight_tenths as f32 / 10.0
     }
 
+    pub fn range_label(&self) -> &'static str {
+        match self.range {
+            0 => "Short",
+            1 => "Extended",
+            2 => "Thrown",
+            _ => "Long",
+        }
+    }
+
     pub fn category_label(&self) -> &'static str {
         match self.category {
             0 => "Melee",
@@ -51,15 +67,22 @@ impl ItemRecord {
             3 => "Ranged",
             4 => "Ammo",
             5 => "Shield",
-            6 => "Armor",
-            7 => "Misc Equip",
-            8 => "Instrument",
-            9 => "Gadget",
-            10 => "Potion",
-            11 => "Scroll",
-            12 => "Spellbook",
-            13 => "Key",
-            14 => "Quest/Misc",
+            6 => "Armor (U)",
+            7 => "Armor (L)",
+            8 => "Helm",
+            9 => "Gloves",
+            10 => "Boots",
+            11 => "Ring/Amul",
+            12 => "Cloak",
+            13 => "Instrument",
+            14 => "Gadget",
+            15 => "Bomb/Stix",
+            16 => "Potion",
+            17 => "Scroll",
+            18 => "Powder",
+            19 => "Spellbook",
+            20 => "Key",
+            21 => "Quest/Misc",
             _ => "Other",
         }
     }
@@ -92,10 +115,13 @@ impl ItemsDb {
             let graphic_id = u16::from_le_bytes([rec[60], rec[61]]);
             let category = rec[62];
             let subcategory = rec[63];
+            let range = rec[71];
+            let initiative = rec[72] as i8;
+            let to_hit = rec[73] as i8;
             let min_damage = rec[76];
             let max_damage = rec[77];
             let bonus_or_init = rec[78] as i8;
-            let armor_class = rec[98];
+            let armor_class = rec[98] as i8;
             let class_mask = u16::from_le_bytes([rec[118], rec[119]]);
             let race_mask = u16::from_le_bytes([rec[120], rec[121]]);
             let price = u32::from_le_bytes(rec[134..138].try_into().unwrap());
@@ -107,6 +133,9 @@ impl ItemsDb {
                 graphic_id,
                 category,
                 subcategory,
+                range,
+                initiative,
+                to_hit,
                 min_damage,
                 max_damage,
                 bonus_or_init,
