@@ -1,0 +1,28 @@
+# Rust build artifacts
+/target/
+**/*.rs.bk
+
+# OS / IDE clutter
+.DS_Store
+Thumbs.db
+*.log
+
+# Never commit original copyrighted game assets
+/game-data/
+*.SLF
+*.slf
+*.001
+*.DBS
+*.dbs
+*.STI
+*.sti
+*.PVL
+*.pvl
+*.OCT
+*.oct
+*.MP3
+*.mp3
+*.WAV
+*.wav
+*.BIK
+*.bik

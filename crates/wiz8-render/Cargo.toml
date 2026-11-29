@@ -1,0 +1,15 @@
+[package]
+name = "wiz8-render"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[dependencies]
+bytemuck.workspace = true
+glam.workspace = true
+image.workspace = true
+log.workspace = true
+thiserror.workspace = true
+wgpu.workspace = true
+wiz8-formats.workspace = true
+wiz8-vfs.workspace = true

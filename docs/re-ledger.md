@@ -1,0 +1,85 @@
+# Wizardry 8 Reverse-Engineering Evidence Ledger
+
+All binary observations below were collected from the shipped GOG Windows installation of Wizardry 8 (`E:\GOG Games\Wizardry 8`) using REA `6.10.1` + Ghidra `12.2`.
+
+## Primary Binaries
+
+| Artifact | Size | Architecture | SHA-256 | REA Evidence |
+| --- | --- | --- | --- | --- |
+| `Wiz8.exe` | 3,580,513 B | PE32 x86 (MSVC 6.0, build 219 / `2001/12/24 15:36` = v1.2.4) | `18a74ff61c65b8a2d4cfa11ffce82ad7fef022a94eaf0c2f217e479e981420d2` | `ev_211dfbd419eaff489ff2e42211c6b8c3d8826657d8751868fddf01acc3760d45` |
+| `sr.dll` | 688,191 B | PE32 x86 (Sir-Tech S-Render, 2,059 exports) | `cec1caf85861c34bc4583ef1c69209e96a6930bdfc9af545c429f7470a8b165` | `ev_16bce82bf02823aed6372a4224250ecc1817625be7656a120f4889fc8b1ef1cc` |
+
+`Wiz8.exe` imports only 9 DLLs: `SR.DLL` (461), `MSVCRT.DLL` (85), `MSS32.DLL` (56), `KERNEL32.DLL` (44), `USER32.DLL` (35), `BINKW32.DLL` (12), `MSVCP60.DLL` (4), `DDRAW.DLL` (1), `GDI32.DLL` (1).
+
+## Verified File Formats (Milestone 1)
+
+### 1. Sir-Tech Library File (`.SLF`, `PATCH.001`)
+- **Verified against:** `Data\DATA.SLF` (3,314 entries), `Levels\LEVELS.SLF` (4,956 entries), `Data\MONSTERS\MONSTERS.SLF` (3,612 entries), `Patches\PATCH.001` (4 entries).
+- **Layout:**
+  - Header (532 bytes at offset `0`):
+    - `lib_name: [u8; 256]` (null-terminated ASCII)
+    - `path_to_library: [u8; 256]` (null-terminated ASCII, e.g. `Data\`, `Levels\`, `Data\Monsters\`)
+    - `num_entries: i32` (LE)
+    - `used: i32` (LE)
+    - `sort: u16` (LE)
+    - `version: u16` (LE, observed `512`)
+    - `contains_subdirectories: u8`
+    - `reserved: [u8; 3]`
+  - Payload bytes (`532 .. file_size - num_entries * 280`).
+  - Trailing directory table (`num_entries * 280` bytes at EOF):
+    - `file_name: [u8; 256]` (relative path inside library)
+    - `offset: u32` (LE)
+    - `length: u32` (LE)
+    - `state: u8` (`0` = active/ok; non-zero = deleted/unused)
+    - `reserved1: u8`, `file_time: u64`, `reserved2: u16` (total 280 bytes).
+- **VFS Layering:** `GameInit` (`FUN_004e2f40`, `ev_07af550b...`) mounts `Patches` overlay on top of base data (`PATCH.001` overrides `DATA.SLF` for `DATABASES\ITEMS.DBS`, `DATABASES\SPELLTABLES.DBS`, `MONSTERS\GDEMON_DODGE.MON`, `STRINGS\STRINGDATA.DAT`), alongside loose files under `Data\`.
+
+### 2. Sir-Tech Compressed Image (`.STI` / `STCI`)
+- **Magic:** `"STCI"` (4 bytes), 64-byte header:
+  - `original_size: u32`, `stored_size: u32`, `transparent_value: u32`, `flags: u32`, `height: u16`, `width: u16`
+  - If `flags & 0x04` (RGB): `red_mask: u32` (`0xF800`), `green_mask: u32` (`0x07E0`), `blue_mask: u32` (`0x001F`), `alpha_mask: u32`, `red_depth/green_depth/blue_depth/alpha_depth: u8`, `bpp: u8` (at offset `44`, value `16`) followed by raw uncompressed RGB565 pixels (`width * height * 2` bytes).
+  - If `flags & 0x08` (INDEXED): `palette_colors: u32` (`256`), `num_sub_images: u16`, `r/g/b_depth: u8`, `bpp: u8` (`8`), followed by `palette_colors * 3` RGB888 bytes, `num_sub_images * 16` `STCISubImage` headers (`data_offset: u32`, `data_length: u32`, `x_offset: i16`, `y_offset: i16`, `height: u16`, `width: u16`), and pixel streams (ETRLE-compressed when `flags & 0x20`).
+
+### 3. Localized String Table (`Data\Strings\StringData.DAT`)
+- **Decompiled functions:** `FUN_00518360` (`ev_9e614e85...`) and `FUN_005300e0` (`ev_fd96892a...`).
+- **Layout:** `count: u32` (`2412`), then `count` records of `(byte_len: u32, utf16le_words[byte_len / 2])`.
+- **Decryption:** Each `u16` word is decoded as `(!word).wrapping_add(0x9697)` (equivalently `0x9696u16.wrapping_sub(word)`), yielding null-terminated UTF-16LE strings.
+
+### 4. Level Geometry & Materials (`.PVL`)
+- **Decompiled functions:**
+  - `NewReadMesh` (`FUN_00488240`, `ev_74adf07c67113d32512875538b71b62f3c8ded44e6642bbdaef7fd178a5cd9f7`)
+  - `ReadMaterialList` (`FUN_00487e10`, `ev_d5cb4ff5d139214488ed32b7f3afb340508162511391a4e72d791c8edc789e85`)
+  - `ParseMaterialRecord` (`FUN_004b8a70`, `steps/224`)
+  - `OctMeshModel::Read` (`FUN_0049e9a0`, `ev_be39b386fd165423741c247fea8183c2f5df69d86b9c70a28a9dffbcf6f3904c` + assembly verification `steps/238`)
+  - `GetVertexAlpha` (`FUN_004721e0`, `ev_c7c2bea3c0465d3bb3b46f399fcff13c8dda11d216def1d023772560aafd9583`)
+- **Verified against:** All **34/34** `.PVL` files in `LEVELS.SLF` (1,032,554 triangles total).
+- **Layout (Mesh & Material Prefix):**
+  1. `mesh_count: u32`, `root_instance_count: u32`
+  2. Material table: `mat_count: u16`, followed by `mat_count` fixed records (`298` bytes when `record[0] >= 4`, else `282` bytes). Primary texture filename is null-terminated ASCII at offset `0x29` (fallbacks at `0x51`, `0x79`); material name at offset `0x01`.
+  3. Sentinel `0xFFFFFFFF` (`i32 == -1`).
+  4. `mesh_count` mesh records:
+     - 7 × `i32` header: `flags_word` (`low byte` = flag, `(flags >> 8) & 0xff` = `has_vertex_alpha`), `num_verts`, `num_uvs`, `num_polys`, `single_tex_idx`, `reserved_idx`, `single_mat_idx`
+     - `positions: [[f32; 3]; num_verts]` (Y-up world space)
+     - `uvs: [[f32; 2]; num_uvs]`
+     - Optional `vert_materials: [i32; num_verts]` (present iff `single_mat_idx < 0`)
+     - `poly_uv_indices: [[i32; 3]; num_polys]`
+     - `poly_vert_indices: [[i32; 3]; num_polys]`
+     - `poly_tex_indices: [i32; num_polys]` (indices into material/texture table)
+     - `vert_normals: [[f32; 3]; num_verts]`
+     - `vert_colors: [[f32; 3]; num_verts]` (pre-baked RGB radiance/lighting floats!)
+     - `poly_planes: [[f32; 4]; num_polys]`
+     - Optional `vert_alphas: [f32; num_verts]` (present iff `has_vertex_alpha != 0`)
+     - Per-mesh sentinel `0xFFFFFFFF` (`i32 == -1`)
+  5. Post-mesh sentinel `0xFFFFFFFF` (`i32 == -1`), followed by level metadata sections (lights, monsters, items, missiles, props, bitmaps, cameras, fog, triggers, clipping planes, particles, named positions, automap nodes — to be parsed in Milestone 2+).
+
+### 5. Level Database (`Data\Databases\LEVELS.DBS`) & Animated Textures (`.IFL`)
+- `LEVELS.DBS`: `count: u32` (`60`), followed by `count` fixed 216-byte records beginning with null-terminated UTF-16LE display name (`[u16; 32]` = 64 bytes).
+- `.IFL`: Plain ASCII/Latin-1 newline-separated list of `.tga` texture frames (e.g. `Water.ifl` -> `Water-0010.tga .. Water-0000.tga`).
+
+## Open Unknowns for Future Milestones
+- `.PVL` trailing sections (lights, props, cameras, named spawn points, triggers, fog, automap nodes) — partially located at `FUN_004baff0` (`0x4baff0`).
+- `.OCT` octree spatial partitioning & collision triangles.
+- `.MON` / `.MLS` / `.MSF` animated monster/prop meshes and skeletal/morph animation tracks.
+- `.DBS` full field layouts for `ITEMS.DBS`, `SPELLTABLES.DBS`, `MONSTERS.DBS`, `NPC.DBS`, `FACT.DBS`, `ENCOUNTERTABLES.DBS`.
+- `.NSF` NPC script bytecode & dialogue/quest state machine.
+- Save-game binary format (`Saves\*.SAV`).

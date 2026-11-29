@@ -1,0 +1,11 @@
+[package]
+name = "wiz8-formats"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[dependencies]
+thiserror.workspace = true
+
+[dev-dependencies]
+wiz8-vfs.workspace = true

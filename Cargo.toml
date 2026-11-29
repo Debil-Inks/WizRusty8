@@ -1,0 +1,32 @@
+[workspace]
+resolver = "2"
+members = [
+    "crates/wiz8-vfs",
+    "crates/wiz8-formats",
+    "crates/wiz8-audio",
+    "crates/wiz8-render",
+    "crates/wiz8-app",
+]
+
+[workspace.package]
+version = "0.1.0"
+edition = "2021"
+license = "MIT"
+
+[workspace.dependencies]
+bytemuck = { version = "1.21", features = ["derive"] }
+clap = { version = "4.5", features = ["derive"] }
+env_logger = "0.11"
+glam = "0.29"
+image = { version = "0.25", default-features = false, features = ["tga"] }
+log = "0.4"
+pollster = "0.4"
+rodio = { version = "0.20", default-features = false, features = ["symphonia-mp3", "symphonia-wav"] }
+thiserror = "2.0"
+wgpu = "24.0"
+winit = "0.30"
+
+wiz8-vfs = { path = "crates/wiz8-vfs" }
+wiz8-formats = { path = "crates/wiz8-formats" }
+wiz8-audio = { path = "crates/wiz8-audio" }
+wiz8-render = { path = "crates/wiz8-render" }
