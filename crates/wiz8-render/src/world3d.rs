@@ -424,6 +424,16 @@ pub struct WorldInteractable {
     pub tex_idx: usize,
 }
 
+/// Detected `.PVL` water surface plane for wading footsteps, swimming/wading slowdown & underwater fog.
+#[derive(Debug, Clone, Copy)]
+pub struct WaterSurface {
+    pub min_x: f32,
+    pub max_x: f32,
+    pub min_z: f32,
+    pub max_z: f32,
+    pub surface_y: f32,
+}
+
 pub struct GpuLevelScene {
     pub name: String,
     pub triangle_count: usize,
@@ -439,6 +449,12 @@ pub struct GpuLevelScene {
     pub sky_time_hours: f32,
     /// Boosted lantern intensity & range when party has the `Light` traveling spell active.
     pub party_light_spell: bool,
+    /// Toggleable atmospheric distance fog (controlled from Settings menu).
+    pub fog_enabled: bool,
+    /// Optional index into `interactables` for the currently targeted nearby prop (subtle gold highlight).
+    pub highlighted_prop_idx: Option<usize>,
+    /// Detected translucent water surfaces for underwater tint & wading physics.
+    pub water_surfaces: Vec<WaterSurface>,
     pub lights: Vec<PvlLight>,
     pub collider: LevelCollider,
     pub wpt: Option<WptGraph>,
@@ -453,10 +469,34 @@ pub struct GpuLevelScene {
     prop_batches: Vec<DrawBatch>,
     prop_scratch: Vec<WorldVertex>,
     batches: Vec<DrawBatch>,
+    water_batches: Vec<DrawBatch>,
     textures: Vec<TextureSlot>,
 }
 
 impl GpuLevelScene {
+    /// Returns the highest water surface elevation covering `(x, z)`, if any.
+    pub fn water_surface_at(&self, x: f32, z: f32) -> Option<f32> {
+        let mut best: Option<f32> = None;
+        for w in &self.water_surfaces {
+            if x >= w.min_x && x <= w.max_x && z >= w.min_z && z <= w.max_z {
+                best = Some(best.map_or(w.surface_y, |b| b.max(w.surface_y)));
+            }
+        }
+        best
+    }
+
+    /// True when the player's camera eye is submerged below a `.PVL` water surface.
+    pub fn is_underwater(&self, eye_pos: Vec3) -> bool {
+        self.water_surface_at(eye_pos.x, eye_pos.z)
+            .is_some_and(|wy| eye_pos.y < wy - 12.0)
+    }
+
+    /// True when the player's feet are wading in a `.PVL` water body (at least ankle-deep).
+    pub fn is_wading(&self, feet_pos: Vec3) -> bool {
+        self.water_surface_at(feet_pos.x, feet_pos.z)
+            .is_some_and(|wy| feet_pos.y < wy - 20.0 && feet_pos.y > wy - EYE_HEIGHT * 1.4)
+    }
+
     pub fn time_of_day_label(&self) -> &'static str {
         let h = self.sky_time_hours.rem_euclid(24.0);
         if (5.5..8.5).contains(&h) {
@@ -695,6 +735,7 @@ impl GpuLevelScene {
 
 pub struct World3dRenderer {
     pipeline: wgpu::RenderPipeline,
+    water_pipeline: wgpu::RenderPipeline,
     camera_buffer: wgpu::Buffer,
     camera_bind_group: wgpu::BindGroup,
     tex_bgl: wgpu::BindGroupLayout,
@@ -818,6 +859,67 @@ impl World3dRenderer {
             cache: None,
         });
 
+        let water_pipeline = device.create_render_pipeline(&wgpu::RenderPipelineDescriptor {
+            label: Some("world3d_water_pipeline"),
+            layout: Some(&pipeline_layout),
+            vertex: wgpu::VertexState {
+                module: &shader,
+                entry_point: Some("vs_main"),
+                buffers: &[wgpu::VertexBufferLayout {
+                    array_stride: std::mem::size_of::<WorldVertex>() as u64,
+                    step_mode: wgpu::VertexStepMode::Vertex,
+                    attributes: &[
+                        wgpu::VertexAttribute {
+                            offset: 0,
+                            shader_location: 0,
+                            format: wgpu::VertexFormat::Float32x3,
+                        },
+                        wgpu::VertexAttribute {
+                            offset: 12,
+                            shader_location: 1,
+                            format: wgpu::VertexFormat::Float32x3,
+                        },
+                        wgpu::VertexAttribute {
+                            offset: 24,
+                            shader_location: 2,
+                            format: wgpu::VertexFormat::Float32x2,
+                        },
+                        wgpu::VertexAttribute {
+                            offset: 32,
+                            shader_location: 3,
+                            format: wgpu::VertexFormat::Float32x4,
+                        },
+                    ],
+                }],
+                compilation_options: Default::default(),
+            },
+            fragment: Some(wgpu::FragmentState {
+                module: &shader,
+                entry_point: Some("fs_water"),
+                targets: &[Some(wgpu::ColorTargetState {
+                    format: surface_format,
+                    blend: Some(wgpu::BlendState::ALPHA_BLENDING),
+                    write_mask: wgpu::ColorWrites::ALL,
+                })],
+                compilation_options: Default::default(),
+            }),
+            primitive: wgpu::PrimitiveState {
+                topology: wgpu::PrimitiveTopology::TriangleList,
+                cull_mode: None,
+                ..Default::default()
+            },
+            depth_stencil: Some(wgpu::DepthStencilState {
+                format: wgpu::TextureFormat::Depth32Float,
+                depth_write_enabled: false,
+                depth_compare: wgpu::CompareFunction::Less,
+                stencil: wgpu::StencilState::default(),
+                bias: wgpu::DepthBiasState::default(),
+            }),
+            multisample: wgpu::MultisampleState::default(),
+            multiview: None,
+            cache: None,
+        });
+
         let init_cam = CameraUniform {
             view_proj: Mat4::IDENTITY.to_cols_array_2d(),
             camera_pos: [0.0, 0.0, 0.0, 1.0],
@@ -857,6 +959,7 @@ impl World3dRenderer {
 
         Self {
             pipeline,
+            water_pipeline,
             camera_buffer,
             camera_bind_group,
             tex_bgl,
@@ -1219,14 +1322,36 @@ impl World3dRenderer {
         }
 
         // Group triangles per (mesh, texture) with exact world-space AABB for O(1) 3D Frustum Culling!
+        // Translucent `.PVL` water surface meshes (`flags_low == 1` + water material) are separated into
+        // `water_batches` and recorded in `water_surfaces` for underwater fog & wading footsteps.
         let mut all_verts = Vec::new();
         let mut batches = Vec::new();
+        let mut water_batches = Vec::new();
+        let mut water_surfaces = Vec::new();
         let mut triangle_count = 0usize;
+
+        let is_water_surface_mat = |mat_idx: usize| -> bool {
+            let Some(mat) = level.materials.get(mat_idx) else {
+                return false;
+            };
+            let m = mat.name.to_ascii_lowercase();
+            let t = mat.primary_texture().unwrap_or("").to_ascii_lowercase();
+            if m.contains("underwater") || t.contains("caustic") || t.contains("swampfloor") {
+                return false;
+            }
+            m.contains("water")
+                || t.contains("water")
+                || m.contains("ocean")
+                || m.contains("pond")
+                || m.contains("stream")
+                || m.contains("river")
+        };
 
         for mesh in &level.meshes {
             let n_verts = mesh.positions.len();
             let n_uvs = mesh.uvs.len();
-            let mut mesh_buckets: HashMap<usize, (Vec<WorldVertex>, Vec3, Vec3)> = HashMap::new();
+            let mut mesh_buckets: HashMap<(usize, bool), (Vec<WorldVertex>, Vec3, Vec3)> =
+                HashMap::new();
             for (pi, v_idx) in mesh.poly_vert_indices.iter().enumerate() {
                 let uv_idx = mesh.poly_uv_indices.get(pi).copied().unwrap_or([0, 0, 0]);
                 let raw_tex = mesh.poly_tex_indices.get(pi).copied().unwrap_or(0);
@@ -1240,12 +1365,13 @@ impl World3dRenderer {
                     0
                 };
                 let gpu_tex = mat_to_tex.get(mat_idx).copied().unwrap_or(0);
+                let is_water = mesh.flags_low != 0 && is_water_surface_mat(mat_idx);
 
                 if v_idx.iter().any(|&vi| vi < 0 || (vi as usize) >= n_verts) {
                     continue;
                 }
                 let entry = mesh_buckets
-                    .entry(gpu_tex)
+                    .entry((gpu_tex, is_water))
                     .or_insert_with(|| (Vec::new(), Vec3::splat(f32::INFINITY), Vec3::splat(f32::NEG_INFINITY)));
                 for corner in 0..3 {
                     let vi = v_idx[corner] as usize;
@@ -1271,22 +1397,36 @@ impl World3dRenderer {
                 triangle_count += 1;
             }
 
-            let mut sorted_keys: Vec<usize> = mesh_buckets.keys().copied().collect();
+            let mut sorted_keys: Vec<(usize, bool)> = mesh_buckets.keys().copied().collect();
             sorted_keys.sort();
-            for tex_idx in sorted_keys {
-                if let Some((verts, bmin, bmax)) = mesh_buckets.remove(&tex_idx) {
+            for (tex_idx, is_water) in sorted_keys {
+                if let Some((verts, bmin, bmax)) = mesh_buckets.remove(&(tex_idx, is_water)) {
                     if verts.is_empty() {
                         continue;
                     }
                     let start = all_verts.len() as u32;
                     let count = verts.len() as u32;
                     all_verts.extend(verts);
-                    batches.push(DrawBatch {
+                    let batch = DrawBatch {
                         tex_idx,
                         vertex_start: start,
                         vertex_count: count,
                         bounds: if bmin.x.is_finite() { Some((bmin, bmax)) } else { None },
-                    });
+                    };
+                    if is_water {
+                        if bmin.x.is_finite() && (bmax.y - bmin.y) < 900.0 {
+                            water_surfaces.push(WaterSurface {
+                                min_x: bmin.x,
+                                max_x: bmax.x,
+                                min_z: bmin.z,
+                                max_z: bmax.z,
+                                surface_y: (bmin.y + bmax.y) * 0.5,
+                            });
+                        }
+                        water_batches.push(batch);
+                    } else {
+                        batches.push(batch);
+                    }
                 }
             }
         }
@@ -1693,6 +1833,9 @@ impl World3dRenderer {
             is_outdoor,
             sky_time_hours: 10.5,
             party_light_spell: false,
+            fog_enabled: true,
+            highlighted_prop_idx: None,
+            water_surfaces,
             lights,
             collider,
             wpt,
@@ -1707,6 +1850,7 @@ impl World3dRenderer {
             prop_batches: Vec::new(),
             prop_scratch: Vec::with_capacity(prop_cap),
             batches,
+            water_batches,
             textures,
         };
         scene.mark_explored_near(Vec3::from_array(spawn_pos), 4500.0);
@@ -1796,12 +1940,20 @@ impl World3dRenderer {
             active_lights += 1;
         }
 
+        let underwater = scene.is_underwater(camera.position);
+        if underwater {
+            atmo.clear_color = [0.04, 0.22, 0.30];
+            atmo.fog_start = 350.0;
+            atmo.fog_end = 9_500.0;
+        }
+        let fog_on = if underwater || scene.fog_enabled { 1.0 } else { 0.0 };
+
         let uniform = CameraUniform {
             view_proj: camera.view_proj(aspect).to_cols_array_2d(),
             camera_pos: [camera.position.x, camera.position.y, camera.position.z, 1.0],
             sun_dir: [atmo.sun_dir[0], atmo.sun_dir[1], atmo.sun_dir[2], 0.0],
             fog_color: [atmo.clear_color[0], atmo.clear_color[1], atmo.clear_color[2], 1.0],
-            fog_params: [atmo.fog_start, atmo.fog_end, 1.0, active_lights as f32],
+            fog_params: [atmo.fog_start, atmo.fog_end, fog_on, active_lights as f32],
             light_pos_range,
             light_color,
         };
@@ -1879,6 +2031,23 @@ impl World3dRenderer {
         if !scene.prop_batches.is_empty() {
             pass.set_vertex_buffer(0, scene.prop_vb.slice(..));
             for batch in &scene.prop_batches {
+                let bg = scene.textures[batch.tex_idx].current_frame(anim_time);
+                pass.set_bind_group(1, bg, &[]);
+                pass.draw(batch.vertex_start..batch.vertex_start + batch.vertex_count, 0..1);
+            }
+        }
+
+        // 4. Translucent Alpha-Blended Animated `.IFL` Water Surfaces (drawn after opaque world so underwater floors show through!)
+        if !scene.water_batches.is_empty() {
+            pass.set_pipeline(&self.water_pipeline);
+            pass.set_bind_group(0, &self.camera_bind_group, &[]);
+            pass.set_vertex_buffer(0, scene.vertex_buffer.slice(..));
+            for batch in &scene.water_batches {
+                if let Some((bmin, bmax)) = batch.bounds {
+                    if !frustum.intersects_aabb(bmin, bmax) {
+                        continue;
+                    }
+                }
                 let bg = scene.textures[batch.tex_idx].current_frame(anim_time);
                 pass.set_bind_group(1, bg, &[]);
                 pass.draw(batch.vertex_start..batch.vertex_start + batch.vertex_count, 0..1);
@@ -2112,7 +2281,8 @@ fn rebuild_interactable_props(
     let pulse = 0.80 + 0.20 * (anim_time * 3.0).sin();
     let bob = (anim_time * 2.6).sin() * 32.0;
 
-    for prop in &scene.interactables {
+    for (prop_i, prop) in scene.interactables.iter().enumerate() {
+        let is_highlighted = scene.highlighted_prop_idx == Some(prop_i);
         // 1. REAL EMBEDDED .PVL 3D DOOR / SAFE / COFFIN LID STMesh!
         if let Some(em) = &prop.embedded_model {
             if let Some(verts) = em.mesh.frames.first() {
@@ -2122,6 +2292,11 @@ fn rebuild_interactable_props(
                         (0.0, Vec3::new(prop.open_progress * 420.0, 0.0, 0.0))
                     }
                     _ => (0.0, Vec3::ZERO),
+                };
+                let vert_col = if is_highlighted {
+                    [1.0, 0.96, 0.78 * pulse + 0.22, 1.0]
+                } else {
+                    [0.92, 0.90, 0.86, 1.0]
                 };
                 // Group polygons by texture slot so each material binds its exact TGA (wrought_gate.tga, metal1.tga, door_01.tga...)
                 let mut by_tex: HashMap<usize, Vec<WorldVertex>> = HashMap::new();
@@ -2154,7 +2329,7 @@ fn rebuild_interactable_props(
                             pos: wp[k].to_array(),
                             normal: n.to_array(),
                             uv: [uv[0], uv[1]],
-                            color: [0.92, 0.90, 0.86, 1.0],
+                            color: vert_col,
                         });
                     }
                 }

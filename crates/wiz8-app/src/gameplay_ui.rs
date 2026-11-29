@@ -132,8 +132,8 @@ pub fn push_world_prompts<'a>(
         Ui2dRenderer::push_text_shadow(draws, &assets.font_small, 24.0, 39.0, 1.0, COL_GREEN, msg);
     }
     if let Some(prompt) = proximity_prompt {
-        ui.push_panel(draws, 84.0, 444.0, 380.0, 26.0, COL_PANEL_DARK, COL_GOLD);
-        Ui2dRenderer::push_text_shadow(draws, &assets.font_small, 96.0, 451.0, 1.0, COL_GOLD, prompt);
+        ui.push_panel(draws, 84.0, 422.0, 380.0, 26.0, COL_PANEL_DARK, COL_GOLD);
+        Ui2dRenderer::push_text_shadow(draws, &assets.font_small, 96.0, 429.0, 1.0, COL_GOLD, prompt);
     }
 }
 

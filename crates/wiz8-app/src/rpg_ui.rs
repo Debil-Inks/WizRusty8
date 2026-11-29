@@ -44,6 +44,8 @@ pub enum WorldOverlay {
     SaveManager,
     Alchemy,
     CampaignVictory,
+    PauseMenu,
+    Settings,
     Help,
 }
 
@@ -745,7 +747,9 @@ pub fn build_world_overlay_draws<'a>(
         | WorldOverlay::Combat
         | WorldOverlay::SaveManager
         | WorldOverlay::Alchemy
-        | WorldOverlay::CampaignVictory => {}
+        | WorldOverlay::CampaignVictory
+        | WorldOverlay::PauseMenu
+        | WorldOverlay::Settings => {}
         WorldOverlay::Party => {
             build_party_modal(&mut draws, ui, assets, party, state);
         }
@@ -1114,22 +1118,22 @@ fn build_help_modal<'a>(
     );
     let help_lines = [
         "W/A/S/D + Drag      Walk / Strafe / Look (G Walk<->Fly, N Landmark)",
-        "[ / ]               Cycle all 34 levels   |   M Mute music/SFX",
+        "Esc                 Pause Menu & Audio/Video/Gameplay Settings",
+        "[ / ]               Cycle all 34 levels   |   M Mute | F6 Time-of-Day",
         "",
-        "--- MILESTONE 9 & 10: LIVE 3D COMBAT, 5-ZONE FORMATION & 3D DOORS ---",
+        "--- COMBAT, FORMATION, ALCHEMY & 3D INTERACTABLES ---",
         "Y (or G in Combat)  5-Zone Party Formation Wheel (Front/L/R/Ctr/Rear)",
-        "K (or walk close)   Live 3D Combat (A Atk | S/D Spells | +/- PL | Enter)",
-        "E                   7-Slot Equipment (Weapon/Off/Helm/Torso/Legs/Glove/Acc)",
+        "K (or walk close)   Live 3D Combat (A Atk | S/D Spells | F Spc | Enter)",
+        "E / X               7-Slot Equipment & Pack / Alchemy Mixing Bench",
         "F                   Interact (3D Swinging Doors, Chests, Portals, NPCs)",
-        "Z / L               Skills & Level-Up Sheet / Quest Journal (FACT.DBS)",
+        "Z / L               Skills & Level-Up Sheet / Quest Journal & Trophies",
         "",
-        "--- AUTOMAP, SHOPS, DIALOGUE, CAMP & SAVES ---",
+        "--- AUTOMAP, SHOPS, DIALOGUE, SPELLBOOK & SAVES ---",
         "Tab / V             Toggle Corner Minimap / Full Automap (Wheel Zoom)",
         "J (or S in Talk)    Merchant Buy/Sell Shop (13 NPC.DBS merchants)",
         "T / R (in Talk)     .NSF NPC Dialogue / Recruit iconic RPCs",
-        "R (in 3D)           Camp & Rest (restore HP, Stamina & SP)",
-        "F5 / F9             Quicksave / Quickload (saves/quicksave.w8s v4)",
-        "C / P / I / B / O   Party Create / Sheet / Items / Spells / Bestiary",
+        "B / R (in 3D)       Utility Spellbook (1-9 Cast) / Camp & Rest",
+        "F5 / F8 / F9        Quicksave / 8-Slot Save Manager / Quickload",
     ];
     for (i, line) in help_lines.iter().enumerate() {
         let col = if line.starts_with("---") {

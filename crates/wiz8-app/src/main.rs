@@ -1,6 +1,7 @@
 mod gameplay_ui;
 mod map_shop_ui;
 mod rpg_ui;
+mod settings_ui;
 
 use clap::Parser;
 use gameplay_ui::{
@@ -16,6 +17,11 @@ use map_shop_ui::{
 use rpg_ui::{
     build_party_creation_draws, build_world_overlay_draws, push_classic_hud_widgets, RpgDatabases,
     RpgUiAssets, RpgUiState, WorldOverlay, BROWSER_PAGE_ROWS,
+};
+use settings_ui::{
+    build_pause_menu_modal, build_settings_modal, hit_test_action_dock, hit_test_pause_menu,
+    hit_test_settings, push_action_dock, push_water_overlay, SettingsClick, UserSettings,
+    PAUSE_MENU_ITEMS, SETTINGS_ROW_COUNT,
 };
 use std::collections::HashSet;
 use std::path::PathBuf;
@@ -133,6 +139,11 @@ struct Wiz8App {
     nsf_keys: Vec<String>,
     party: Party,
     ui_state: RpgUiState,
+    settings: UserSettings,
+    settings_open_on_main_menu: bool,
+    pause_row: usize,
+    settings_row: usize,
+    hovered_dock_btn: Option<usize>,
     show_minimap: bool,
     automap_zoom: f32,
     shop_state: ShopUiState,
@@ -163,6 +174,9 @@ struct Wiz8App {
     camera: FlyCamera,
     step_dist_accum: f32,
     step_counter: usize,
+    head_bob_phase: f32,
+    head_bob_offset: f32,
+    prev_grounded: bool,
     keys_down: HashSet<KeyCode>,
     hovered_btn: Option<usize>,
     pressed_btn: Option<usize>,
@@ -181,15 +195,29 @@ impl Wiz8App {
             .position(|k| k.contains("MONASTERY1"))
             .unwrap_or(0);
         let dbs = RpgDatabases::load(&vfs);
+        let settings = UserSettings::load();
+        let mut audio = AudioEngine::new();
+        audio.set_volumes(
+            settings.master_volume,
+            settings.music_volume,
+            settings.sfx_volume,
+            settings.ambient_volume,
+        );
+        let show_minimap = settings.show_minimap;
         let now = Instant::now();
         Self {
             vfs,
-            audio: AudioEngine::new(),
+            audio,
             dbs,
             nsf_keys,
             party: Party::default_starter(),
             ui_state: RpgUiState::default(),
-            show_minimap: true,
+            settings,
+            settings_open_on_main_menu: false,
+            pause_row: 0,
+            settings_row: 0,
+            hovered_dock_btn: None,
+            show_minimap,
             automap_zoom: 1.0,
             shop_state: ShopUiState::default(),
             journal: QuestJournal::new(),
@@ -219,6 +247,9 @@ impl Wiz8App {
             camera: FlyCamera::new([0.0, 400.0, 0.0]),
             step_dist_accum: 0.0,
             step_counter: 0,
+            head_bob_phase: 0.0,
+            head_bob_offset: 0.0,
+            prev_grounded: true,
             keys_down: HashSet::new(),
             hovered_btn: Some(0),
             pressed_btn: None,
@@ -413,11 +444,106 @@ impl Wiz8App {
             }
             2 => self.load_level_matching("TRYNNIE1"),
             3 => {
-                let muted = self.audio.toggle_mute();
-                log::info!("Audio mute toggled: {muted}");
+                self.settings_open_on_main_menu = true;
+                self.settings_row = 0;
+                self.audio.play_sfx(&self.vfs, SfxKind::MenuSwoosh);
             }
             4 => self.load_level_matching("ASCENSION"),
             5 => event_loop.exit(),
+            _ => {}
+        }
+    }
+
+    fn apply_settings(&mut self) {
+        self.audio.set_volumes(
+            self.settings.master_volume,
+            self.settings.music_volume,
+            self.settings.sfx_volume,
+            self.settings.ambient_volume,
+        );
+        self.camera.fov_y_radians = self.settings.fov_deg.to_radians();
+        self.show_minimap = self.settings.show_minimap;
+        if let Some(scene) = self.gpu.as_mut().and_then(|g| g.scene.as_mut()) {
+            scene.fog_enabled = self.settings.fog_enabled;
+        }
+        self.settings.save();
+    }
+
+    fn activate_pause_menu_item(&mut self, idx: usize, event_loop: &ActiveEventLoop) {
+        match idx {
+            0 => {
+                self.ui_state.overlay = WorldOverlay::None;
+                self.audio.play_sfx(&self.vfs, SfxKind::MenuSwoosh);
+            }
+            1 => {
+                self.save_slots = SaveSnapshot::list_slots();
+                self.ui_state.overlay = WorldOverlay::SaveManager;
+                self.audio.play_sfx(&self.vfs, SfxKind::UiClick);
+            }
+            2 => {
+                self.settings_row = 0;
+                self.ui_state.overlay = WorldOverlay::Settings;
+                self.audio.play_sfx(&self.vfs, SfxKind::UiClick);
+            }
+            3 => {
+                self.ui_state.overlay = WorldOverlay::Help;
+                self.audio.play_sfx(&self.vfs, SfxKind::UiClick);
+            }
+            4 => {
+                self.ui_state.overlay = WorldOverlay::None;
+                self.audio.play_sfx(&self.vfs, SfxKind::MenuSwoosh);
+                self.enter_main_menu();
+            }
+            5 => event_loop.exit(),
+            _ => {}
+        }
+    }
+
+    fn activate_action_dock_button(&mut self, idx: usize) {
+        match idx {
+            0 => {
+                self.ui_state.toggle_overlay(WorldOverlay::Inventory);
+                self.audio.play_sfx(&self.vfs, SfxKind::MenuSwoosh);
+            }
+            1 => {
+                self.ui_state.toggle_overlay(WorldOverlay::Spells);
+                self.audio.play_sfx(&self.vfs, SfxKind::MenuSwoosh);
+            }
+            2 => {
+                self.ui_state.toggle_overlay(WorldOverlay::Automap);
+                self.audio.play_sfx(&self.vfs, SfxKind::MenuSwoosh);
+            }
+            3 => {
+                self.ui_state.toggle_overlay(WorldOverlay::Formation);
+                self.audio.play_sfx(&self.vfs, SfxKind::MenuSwoosh);
+            }
+            4 => {
+                self.ui_state.toggle_overlay(WorldOverlay::Quests);
+                self.audio.play_sfx(&self.vfs, SfxKind::JournalEntry);
+            }
+            5 => {
+                self.ui_state.toggle_overlay(WorldOverlay::Alchemy);
+                self.audio.play_sfx(&self.vfs, SfxKind::MenuSwoosh);
+            }
+            6 => {
+                self.ui_state.toggle_overlay(WorldOverlay::Skills);
+                self.audio.play_sfx(&self.vfs, SfxKind::MenuSwoosh);
+            }
+            7 => {
+                self.party.rest_party();
+                self.audio.play_sfx(&self.vfs, SfxKind::EndTurnChime);
+                self.show_toast("Party rested at camp! HP, Stamina & SP fully restored.");
+            }
+            8 => {
+                self.save_slots = SaveSnapshot::list_slots();
+                self.ui_state.toggle_overlay(WorldOverlay::SaveManager);
+                self.audio.play_sfx(&self.vfs, SfxKind::MenuSwoosh);
+            }
+            9 => {
+                self.pause_row = 0;
+                self.ui_state.overlay = WorldOverlay::PauseMenu;
+                self.audio.play_sfx(&self.vfs, SfxKind::MenuSwoosh);
+            }
             _ => {}
         }
     }
@@ -875,6 +1001,7 @@ impl Wiz8App {
                 };
                 let price = rec.price.max(5);
                 if self.party.gold < price {
+                    self.audio.play_sfx(&self.vfs, SfxKind::ErrorBeep);
                     self.show_toast(format!("Not enough Gold for {} ({price}g needed)!", rec.name));
                     return;
                 }
@@ -893,7 +1020,7 @@ impl Wiz8App {
                     price: rec.price,
                     weight_tenths: rec.weight_tenths,
                 });
-                self.audio.play_sfx(&self.vfs, SfxKind::ChestOpen);
+                self.audio.play_sfx(&self.vfs, SfxKind::CashTrade);
                 self.show_toast(format!("Bought {bought_name} for {price}g!"));
             }
             ShopMode::Sell => {
@@ -905,7 +1032,7 @@ impl Wiz8App {
                 self.party.gold += gain;
                 let total = self.party.backpack.len();
                 self.shop_state.move_selection(0, total);
-                self.audio.play_sfx(&self.vfs, SfxKind::UiClick);
+                self.audio.play_sfx(&self.vfs, SfxKind::CashTrade);
                 self.show_toast(format!("Sold {} for +{gain}g!", item.name));
             }
         }
@@ -1322,11 +1449,11 @@ impl Wiz8App {
             spell,
         );
         if !res.ok {
-            self.audio.play_sfx(&self.vfs, SfxKind::LockFail);
+            self.audio.play_sfx(&self.vfs, SfxKind::ErrorBeep);
             self.show_toast(res.message);
             return;
         }
-        self.audio.play_sfx(&self.vfs, SfxKind::MagicCast);
+        self.audio.play_sfx(&self.vfs, SfxKind::UtilitySpell);
         if res.trigger_knock_knock {
             let unlocked = self
                 .gpu
@@ -1438,12 +1565,17 @@ impl Wiz8App {
                     self.camera.position.y - EYE_HEIGHT,
                     self.camera.position.z,
                 );
+                let in_water = scene.is_wading(feet) || scene.is_underwater(self.camera.position);
+                if in_water {
+                    move_xz *= 0.78;
+                }
                 let desired_feet = feet + move_xz;
                 let mut resolved = scene
                     .collider
                     .slide_horizontal(feet, desired_feet, PLAYER_RADIUS);
                 resolved = scene.slide_against_closed_doors(feet, resolved, PLAYER_RADIUS);
 
+                let prev_vy = self.camera.velocity_y;
                 self.camera.velocity_y -= GRAVITY * dt;
                 resolved.y += self.camera.velocity_y * dt;
 
@@ -1453,7 +1585,17 @@ impl Wiz8App {
                         .ground_height_at(resolved.x, resolved.z, feet.y + MAX_STEP_UP)
                 {
                     if resolved.y <= floor_y {
-                        resolved.y = floor_y;
+                        // Smooth stair-stepping interpolation when stepping up/down small ledges
+                        let step_delta = floor_y - feet.y;
+                        if self.prev_grounded && step_delta.abs() > 2.0 && step_delta.abs() <= MAX_STEP_UP {
+                            let blend = (dt * 18.0).min(1.0);
+                            resolved.y = feet.y + step_delta * blend;
+                        } else {
+                            resolved.y = floor_y;
+                        }
+                        if !self.prev_grounded && prev_vy < -1400.0 {
+                            self.audio.play_sfx(&self.vfs, SfxKind::FallImpact);
+                        }
                         self.camera.velocity_y = 0.0;
                         self.camera.grounded = true;
                     } else {
@@ -1462,11 +1604,18 @@ impl Wiz8App {
                 } else {
                     self.camera.grounded = false;
                 }
+                self.prev_grounded = self.camera.grounded;
 
                 let moved_horiz = Vec3::new(resolved.x - feet.x, 0.0, resolved.z - feet.z).length();
                 self.camera.position = Vec3::new(resolved.x, resolved.y + EYE_HEIGHT, resolved.z);
                 if self.camera.grounded && moved_horiz > 1.0 {
                     self.step_dist_accum += moved_horiz;
+                    if self.settings.head_bob {
+                        self.head_bob_phase += moved_horiz * 0.0066;
+                        self.head_bob_offset = self.head_bob_phase.sin() * 14.0;
+                    } else {
+                        self.head_bob_offset *= (1.0 - dt * 10.0).max(0.0);
+                    }
                     if self.step_dist_accum >= 950.0 {
                         self.step_dist_accum = 0.0;
                         let lvl_key = self
@@ -1474,9 +1623,12 @@ impl Wiz8App {
                             .get(self.current_level_idx)
                             .map(|s| s.as_str())
                             .unwrap_or("");
-                        self.audio.play_footstep(&self.vfs, lvl_key, self.step_counter);
+                        self.audio
+                            .play_footstep(&self.vfs, lvl_key, self.step_counter, in_water);
                         self.step_counter = self.step_counter.wrapping_add(1);
                     }
+                } else {
+                    self.head_bob_offset *= (1.0 - dt * 10.0).max(0.0);
                 }
             }
 
@@ -1534,7 +1686,18 @@ impl Wiz8App {
         self.update_camera(dt);
 
         let prompt = self.proximity_prompt_text();
+        let highlighted_prop = if self.ui_state.overlay == WorldOverlay::None {
+            self.find_nearby_target().and_then(|(t, _)| match t {
+                NearbyTarget::Chest { idx, .. }
+                | NearbyTarget::Door { idx, .. }
+                | NearbyTarget::Switch { idx, .. } => Some(idx),
+                _ => None,
+            })
+        } else {
+            None
+        };
         let toast_str = self.active_toast().map(|s| s.to_string());
+        self.camera.fov_y_radians = self.settings.fov_deg.to_radians();
 
         let Some(gpu) = &mut self.gpu else {
             return;
@@ -1601,8 +1764,19 @@ impl Wiz8App {
                     456.0,
                     1.0,
                     rpg_ui::COL_GOLD,
-                    "WizRusty8 M15 | Boss Guardians, Legendary Drops, Alchemy, Multi-Clip 3D & HUD",
+                    "WizRusty8 M16 | Polish Pass: Translucent Water, SFX, Pause & Settings, Action Dock",
                 );
+                if self.settings_open_on_main_menu {
+                    build_settings_modal(
+                        &mut draws,
+                        &gpu.ui,
+                        &gpu.rpg_ui,
+                        &self.settings,
+                        self.settings_row,
+                        self.audio.is_muted(),
+                        true,
+                    );
+                }
                 gpu.ui.render(
                     &gpu.device,
                     &mut encoder,
@@ -1627,10 +1801,14 @@ impl Wiz8App {
             AppScreen::World3d => {
                 self.active_buffs.tick(dt);
                 let mut level_name = String::from("World");
+                let mut is_underwater = false;
+                let mut is_wading = false;
                 if let Some(scene) = &mut gpu.scene {
                     level_name = scene.name.clone();
                     scene.party_light_spell = self.active_buffs.is_light_active();
-                    if scene.is_outdoor {
+                    scene.fog_enabled = self.settings.fog_enabled;
+                    scene.highlighted_prop_idx = highlighted_prop;
+                    if scene.is_outdoor && self.settings.day_night_cycle {
                         scene.sky_time_hours = (scene.sky_time_hours + dt * 0.04).rem_euclid(24.0);
                     }
                     if self.ui_state.overlay == WorldOverlay::None
@@ -1638,11 +1816,30 @@ impl Wiz8App {
                     {
                         scene.update_actors_and_vfx(self.camera.position, dt);
                     }
+                    let mut render_cam = FlyCamera {
+                        position: self.camera.position,
+                        yaw: self.camera.yaw,
+                        pitch: self.camera.pitch,
+                        fov_y_radians: self.camera.fov_y_radians,
+                        speed: self.camera.speed,
+                        velocity_y: self.camera.velocity_y,
+                        grounded: self.camera.grounded,
+                    };
+                    if self.walk_mode && self.ui_state.overlay == WorldOverlay::None {
+                        render_cam.position.y += self.head_bob_offset;
+                    }
+                    is_underwater = scene.is_underwater(render_cam.position);
+                    let feet_pos = Vec3::new(
+                        self.camera.position.x,
+                        self.camera.position.y - EYE_HEIGHT,
+                        self.camera.position.z,
+                    );
+                    is_wading = !is_underwater && scene.is_wading(feet_pos);
                     gpu.world.render(
                         &gpu.queue,
                         &mut encoder,
                         &view,
-                        &self.camera,
+                        &render_cam,
                         scene,
                         anim_time,
                     );
@@ -1776,8 +1973,37 @@ impl Wiz8App {
                             &self.journal,
                         );
                     }
+                    WorldOverlay::PauseMenu => {
+                        build_pause_menu_modal(
+                            &mut overlay_draws,
+                            &gpu.ui,
+                            &gpu.rpg_ui,
+                            self.pause_row,
+                            &level_name,
+                        );
+                    }
+                    WorldOverlay::Settings => {
+                        build_settings_modal(
+                            &mut overlay_draws,
+                            &gpu.ui,
+                            &gpu.rpg_ui,
+                            &self.settings,
+                            self.settings_row,
+                            self.audio.is_muted(),
+                            false,
+                        );
+                    }
                     WorldOverlay::None => {
                         if self.ui_state.show_hud {
+                            if is_underwater || is_wading {
+                                push_water_overlay(
+                                    &mut overlay_draws,
+                                    &gpu.ui,
+                                    &gpu.rpg_ui,
+                                    is_underwater,
+                                    is_wading,
+                                );
+                            }
                             if let Some(scene) = &gpu.scene {
                                 let nearest_enemy_dist = scene
                                     .monsters
@@ -1803,6 +2029,14 @@ impl Wiz8App {
                                         &self.camera,
                                     );
                                 }
+                            }
+                            if self.settings.show_action_bar {
+                                push_action_dock(
+                                    &mut overlay_draws,
+                                    &gpu.ui,
+                                    &gpu.rpg_ui,
+                                    self.hovered_dock_btn,
+                                );
                             }
                         }
                     }
@@ -2006,23 +2240,58 @@ impl ApplicationHandler for Wiz8App {
                                 return;
                             }
                             match self.screen {
-                                AppScreen::MainMenu => match code {
-                                    KeyCode::Escape if fresh => event_loop.exit(),
-                                    KeyCode::KeyC if fresh => self.enter_party_creation(),
-                                    KeyCode::ArrowDown => {
-                                        let next = self.hovered_btn.map(|i| (i + 1) % 6).unwrap_or(0);
-                                        self.hovered_btn = Some(next);
+                                AppScreen::MainMenu => {
+                                    if self.settings_open_on_main_menu {
+                                        match code {
+                                            KeyCode::Escape if fresh => {
+                                                self.settings_open_on_main_menu = false;
+                                                self.apply_settings();
+                                                self.audio.play_sfx(&self.vfs, SfxKind::MenuSwoosh);
+                                            }
+                                            KeyCode::ArrowDown => {
+                                                self.settings_row =
+                                                    (self.settings_row + 1) % SETTINGS_ROW_COUNT;
+                                            }
+                                            KeyCode::ArrowUp => {
+                                                self.settings_row =
+                                                    (self.settings_row + SETTINGS_ROW_COUNT - 1)
+                                                        % SETTINGS_ROW_COUNT;
+                                            }
+                                            KeyCode::ArrowLeft | KeyCode::Minus => {
+                                                self.settings.adjust_row(self.settings_row, -1);
+                                                self.apply_settings();
+                                                self.audio.play_sfx(&self.vfs, SfxKind::UiClick);
+                                            }
+                                            KeyCode::ArrowRight
+                                            | KeyCode::Equal
+                                            | KeyCode::Enter
+                                            | KeyCode::Space => {
+                                                self.settings.adjust_row(self.settings_row, 1);
+                                                self.apply_settings();
+                                                self.audio.play_sfx(&self.vfs, SfxKind::UiClick);
+                                            }
+                                            _ => {}
+                                        }
+                                        return;
                                     }
-                                    KeyCode::ArrowUp => {
-                                        let prev = self.hovered_btn.map(|i| (i + 5) % 6).unwrap_or(0);
-                                        self.hovered_btn = Some(prev);
+                                    match code {
+                                        KeyCode::Escape if fresh => event_loop.exit(),
+                                        KeyCode::KeyC if fresh => self.enter_party_creation(),
+                                        KeyCode::ArrowDown => {
+                                            let next = self.hovered_btn.map(|i| (i + 1) % 6).unwrap_or(0);
+                                            self.hovered_btn = Some(next);
+                                        }
+                                        KeyCode::ArrowUp => {
+                                            let prev = self.hovered_btn.map(|i| (i + 5) % 6).unwrap_or(0);
+                                            self.hovered_btn = Some(prev);
+                                        }
+                                        KeyCode::Enter | KeyCode::Space if fresh => {
+                                            let btn = self.hovered_btn.unwrap_or(0);
+                                            self.activate_menu_button(btn, event_loop);
+                                        }
+                                        _ => {}
                                     }
-                                    KeyCode::Enter | KeyCode::Space if fresh => {
-                                        let btn = self.hovered_btn.unwrap_or(0);
-                                        self.activate_menu_button(btn, event_loop);
-                                    }
-                                    _ => {}
-                                },
+                                }
                                 AppScreen::PartyCreation => {
                                     if let Some(slot) = slot_from_digit_key(code) {
                                         if slot < self.party.members.len() {
@@ -2642,11 +2911,11 @@ impl ApplicationHandler for Wiz8App {
                                                 self.selected_alchemy_idx = slot;
                                                 match mix_alchemy_recipe(&mut self.party, AlchemyRecipe::ALL[slot]) {
                                                     Ok(msg) => {
-                                                        self.audio.play_sfx(&self.vfs, SfxKind::MagicCast);
+                                                        self.audio.play_sfx(&self.vfs, SfxKind::AlchemyBrew);
                                                         self.show_toast(msg);
                                                     }
                                                     Err(err) => {
-                                                        self.audio.play_sfx(&self.vfs, SfxKind::LockFail);
+                                                        self.audio.play_sfx(&self.vfs, SfxKind::ErrorBeep);
                                                         self.show_toast(err);
                                                     }
                                                 }
@@ -2669,11 +2938,11 @@ impl ApplicationHandler for Wiz8App {
                                                 let r = AlchemyRecipe::ALL[self.selected_alchemy_idx % total];
                                                 match mix_alchemy_recipe(&mut self.party, r) {
                                                     Ok(msg) => {
-                                                        self.audio.play_sfx(&self.vfs, SfxKind::MagicCast);
+                                                        self.audio.play_sfx(&self.vfs, SfxKind::AlchemyBrew);
                                                         self.show_toast(msg);
                                                     }
                                                     Err(err) => {
-                                                        self.audio.play_sfx(&self.vfs, SfxKind::LockFail);
+                                                        self.audio.play_sfx(&self.vfs, SfxKind::ErrorBeep);
                                                         self.show_toast(err);
                                                     }
                                                 }
@@ -2687,6 +2956,67 @@ impl ApplicationHandler for Wiz8App {
                                     if self.ui_state.overlay == WorldOverlay::CampaignVictory {
                                         if matches!(code, KeyCode::Enter | KeyCode::Space | KeyCode::Escape) && fresh {
                                             self.ui_state.overlay = WorldOverlay::None;
+                                        }
+                                        return;
+                                    }
+
+                                    // 3f. In-Game Pause Menu (`Esc`)
+                                    if self.ui_state.overlay == WorldOverlay::PauseMenu {
+                                        let total = PAUSE_MENU_ITEMS.len();
+                                        match code {
+                                            KeyCode::Escape if fresh => {
+                                                self.ui_state.overlay = WorldOverlay::None;
+                                                self.audio.play_sfx(&self.vfs, SfxKind::MenuSwoosh);
+                                            }
+                                            KeyCode::ArrowDown => {
+                                                self.pause_row = (self.pause_row + 1) % total;
+                                                self.audio.play_sfx(&self.vfs, SfxKind::UiClick);
+                                            }
+                                            KeyCode::ArrowUp => {
+                                                self.pause_row =
+                                                    (self.pause_row + total - 1) % total;
+                                                self.audio.play_sfx(&self.vfs, SfxKind::UiClick);
+                                            }
+                                            KeyCode::Enter | KeyCode::Space if fresh => {
+                                                let idx = self.pause_row;
+                                                self.activate_pause_menu_item(idx, event_loop);
+                                            }
+                                            _ => {}
+                                        }
+                                        return;
+                                    }
+
+                                    // 3g. Audio, Video & Gameplay Settings Menu
+                                    if self.ui_state.overlay == WorldOverlay::Settings {
+                                        match code {
+                                            KeyCode::Escape if fresh => {
+                                                self.apply_settings();
+                                                self.ui_state.overlay = WorldOverlay::PauseMenu;
+                                                self.audio.play_sfx(&self.vfs, SfxKind::MenuSwoosh);
+                                            }
+                                            KeyCode::ArrowDown => {
+                                                self.settings_row =
+                                                    (self.settings_row + 1) % SETTINGS_ROW_COUNT;
+                                            }
+                                            KeyCode::ArrowUp => {
+                                                self.settings_row =
+                                                    (self.settings_row + SETTINGS_ROW_COUNT - 1)
+                                                        % SETTINGS_ROW_COUNT;
+                                            }
+                                            KeyCode::ArrowLeft | KeyCode::Minus => {
+                                                self.settings.adjust_row(self.settings_row, -1);
+                                                self.apply_settings();
+                                                self.audio.play_sfx(&self.vfs, SfxKind::UiClick);
+                                            }
+                                            KeyCode::ArrowRight
+                                            | KeyCode::Equal
+                                            | KeyCode::Enter
+                                            | KeyCode::Space => {
+                                                self.settings.adjust_row(self.settings_row, 1);
+                                                self.apply_settings();
+                                                self.audio.play_sfx(&self.vfs, SfxKind::UiClick);
+                                            }
+                                            _ => {}
                                         }
                                         return;
                                     }
@@ -2740,8 +3070,11 @@ impl ApplicationHandler for Wiz8App {
                                         KeyCode::Escape if fresh => {
                                             if self.ui_state.overlay != WorldOverlay::None {
                                                 self.ui_state.overlay = WorldOverlay::None;
+                                                self.audio.play_sfx(&self.vfs, SfxKind::MenuSwoosh);
                                             } else {
-                                                self.enter_main_menu();
+                                                self.pause_row = 0;
+                                                self.ui_state.overlay = WorldOverlay::PauseMenu;
+                                                self.audio.play_sfx(&self.vfs, SfxKind::MenuSwoosh);
                                             }
                                         }
                                         KeyCode::F5 if fresh => self.quicksave(),
@@ -2884,21 +3217,75 @@ impl ApplicationHandler for Wiz8App {
                             None
                         });
                     }
-                } else if self.screen == AppScreen::World3d
-                    && self.mouse_dragging
-                    && self.ui_state.overlay == WorldOverlay::None
-                {
-                    if let Some((lx, ly)) = self.last_mouse {
-                        let dx = (position.x - lx) as f32;
-                        let dy = (position.y - ly) as f32;
-                        self.camera.yaw += dx * 0.004;
-                        self.camera.pitch = (self.camera.pitch - dy * 0.004).clamp(-1.45, 1.45);
+                } else if self.screen == AppScreen::World3d {
+                    if self.mouse_dragging && self.ui_state.overlay == WorldOverlay::None {
+                        if let Some((lx, ly)) = self.last_mouse {
+                            let sens = 0.004 * self.settings.mouse_sensitivity;
+                            let dx = (position.x - lx) as f32;
+                            let dy = (position.y - ly) as f32;
+                            let y_sign = if self.settings.invert_y { 1.0 } else { -1.0 };
+                            self.camera.yaw += dx * sens;
+                            self.camera.pitch =
+                                (self.camera.pitch + dy * sens * y_sign).clamp(-1.45, 1.45);
+                        }
+                    } else if self.ui_state.overlay == WorldOverlay::None
+                        && self.ui_state.show_hud
+                        && self.settings.show_action_bar
+                    {
+                        self.hovered_dock_btn = self.gpu.as_ref().and_then(|gpu| {
+                            Ui2dRenderer::window_to_virtual(
+                                position.x as f32,
+                                position.y as f32,
+                                gpu.config.width as f32,
+                                gpu.config.height as f32,
+                            )
+                            .and_then(|(vx, vy)| hit_test_action_dock(vx, vy))
+                        });
+                    } else {
+                        self.hovered_dock_btn = None;
                     }
                 }
                 self.last_mouse = Some((position.x, position.y));
             }
             WindowEvent::MouseInput { state, button, .. } => {
                 if self.screen == AppScreen::MainMenu && button == MouseButton::Left {
+                    if self.settings_open_on_main_menu {
+                        if state == ElementState::Pressed {
+                            let virt = self.gpu.as_ref().zip(self.last_mouse).and_then(
+                                |(gpu, (mx, my))| {
+                                    Ui2dRenderer::window_to_virtual(
+                                        mx as f32,
+                                        my as f32,
+                                        gpu.config.width as f32,
+                                        gpu.config.height as f32,
+                                    )
+                                },
+                            );
+                            if let Some((vx, vy)) = virt {
+                                if let Some(hit) = hit_test_settings(vx, vy, true) {
+                                    match hit {
+                                        SettingsClick::Adjust { row, delta } => {
+                                            self.settings_row = row;
+                                            self.settings.adjust_row(row, delta);
+                                            self.apply_settings();
+                                            self.audio.play_sfx(&self.vfs, SfxKind::UiClick);
+                                        }
+                                        SettingsClick::ResetDefaults => {
+                                            self.settings = UserSettings::default();
+                                            self.apply_settings();
+                                            self.audio.play_sfx(&self.vfs, SfxKind::UiClick);
+                                        }
+                                        SettingsClick::Close => {
+                                            self.settings_open_on_main_menu = false;
+                                            self.apply_settings();
+                                            self.audio.play_sfx(&self.vfs, SfxKind::MenuSwoosh);
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                        return;
+                    }
                     match state {
                         ElementState::Pressed => {
                             self.pressed_btn = self.hovered_btn;
@@ -3357,11 +3744,11 @@ impl ApplicationHandler for Wiz8App {
                                                 self.selected_alchemy_idx = row;
                                                 match mix_alchemy_recipe(&mut self.party, AlchemyRecipe::ALL[row]) {
                                                     Ok(msg) => {
-                                                        self.audio.play_sfx(&self.vfs, SfxKind::MagicCast);
+                                                        self.audio.play_sfx(&self.vfs, SfxKind::AlchemyBrew);
                                                         self.show_toast(msg);
                                                     }
                                                     Err(err) => {
-                                                        self.audio.play_sfx(&self.vfs, SfxKind::LockFail);
+                                                        self.audio.play_sfx(&self.vfs, SfxKind::ErrorBeep);
                                                         self.show_toast(err);
                                                     }
                                                 }
@@ -3392,6 +3779,45 @@ impl ApplicationHandler for Wiz8App {
                                                 }
                                             }
                                             handled_ui = true;
+                                        }
+                                    }
+                                    WorldOverlay::PauseMenu => {
+                                        if let Some(idx) = hit_test_pause_menu(vx, vy) {
+                                            self.pause_row = idx;
+                                            self.activate_pause_menu_item(idx, event_loop);
+                                            handled_ui = true;
+                                        }
+                                    }
+                                    WorldOverlay::Settings => {
+                                        if let Some(hit) = hit_test_settings(vx, vy, false) {
+                                            match hit {
+                                                SettingsClick::Adjust { row, delta } => {
+                                                    self.settings_row = row;
+                                                    self.settings.adjust_row(row, delta);
+                                                    self.apply_settings();
+                                                    self.audio.play_sfx(&self.vfs, SfxKind::UiClick);
+                                                }
+                                                SettingsClick::ResetDefaults => {
+                                                    self.settings = UserSettings::default();
+                                                    self.apply_settings();
+                                                    self.audio.play_sfx(&self.vfs, SfxKind::UiClick);
+                                                    self.show_toast("Settings reset to defaults!");
+                                                }
+                                                SettingsClick::Close => {
+                                                    self.apply_settings();
+                                                    self.ui_state.overlay = WorldOverlay::PauseMenu;
+                                                    self.audio.play_sfx(&self.vfs, SfxKind::MenuSwoosh);
+                                                }
+                                            }
+                                            handled_ui = true;
+                                        }
+                                    }
+                                    WorldOverlay::None => {
+                                        if self.ui_state.show_hud && self.settings.show_action_bar {
+                                            if let Some(idx) = hit_test_action_dock(vx, vy) {
+                                                self.activate_action_dock_button(idx);
+                                                handled_ui = true;
+                                            }
                                         }
                                     }
                                     _ => {}

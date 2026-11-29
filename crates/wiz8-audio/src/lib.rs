@@ -9,7 +9,10 @@ pub struct AudioEngine {
     music_sink: Option<Sink>,
     ambient_sink: Option<Sink>,
     muted: bool,
-    volume: f32,
+    master_volume: f32,
+    music_volume: f32,
+    sfx_volume: f32,
+    ambient_volume: f32,
     current_track: Option<String>,
     current_ambient: Option<String>,
 }
@@ -25,7 +28,10 @@ impl AudioEngine {
                     music_sink: None,
                     ambient_sink: None,
                     muted: false,
-                    volume: 0.45,
+                    master_volume: 0.70,
+                    music_volume: 0.60,
+                    sfx_volume: 0.80,
+                    ambient_volume: 0.45,
                     current_track: None,
                     current_ambient: None,
                 }
@@ -38,12 +44,60 @@ impl AudioEngine {
                     music_sink: None,
                     ambient_sink: None,
                     muted: true,
-                    volume: 0.0,
+                    master_volume: 0.70,
+                    music_volume: 0.60,
+                    sfx_volume: 0.80,
+                    ambient_volume: 0.45,
                     current_track: None,
                     current_ambient: None,
                 }
             }
         }
+    }
+
+    fn effective_music_vol(&self) -> f32 {
+        if self.muted { 0.0 } else { (self.master_volume * self.music_volume).clamp(0.0, 1.0) }
+    }
+
+    fn effective_sfx_vol(&self) -> f32 {
+        if self.muted { 0.0 } else { (self.master_volume * self.sfx_volume).clamp(0.0, 1.0) }
+    }
+
+    fn effective_ambient_vol(&self) -> f32 {
+        if self.muted { 0.0 } else { (self.master_volume * self.ambient_volume).clamp(0.0, 1.0) }
+    }
+
+    fn apply_sink_volumes(&self) {
+        if let Some(sink) = &self.music_sink {
+            sink.set_volume(self.effective_music_vol());
+        }
+        if let Some(sink) = &self.ambient_sink {
+            sink.set_volume(self.effective_ambient_vol());
+        }
+    }
+
+    pub fn set_volumes(&mut self, master: f32, music: f32, sfx: f32, ambient: f32) {
+        self.master_volume = master.clamp(0.0, 1.0);
+        self.music_volume = music.clamp(0.0, 1.0);
+        self.sfx_volume = sfx.clamp(0.0, 1.0);
+        self.ambient_volume = ambient.clamp(0.0, 1.0);
+        self.apply_sink_volumes();
+    }
+
+    pub fn master_volume(&self) -> f32 {
+        self.master_volume
+    }
+
+    pub fn music_volume(&self) -> f32 {
+        self.music_volume
+    }
+
+    pub fn sfx_volume(&self) -> f32 {
+        self.sfx_volume
+    }
+
+    pub fn ambient_volume(&self) -> f32 {
+        self.ambient_volume
     }
 
     pub fn play_music_from_vfs(&mut self, vfs: &Wiz8Vfs, virtual_path: &str) {
@@ -72,7 +126,7 @@ impl AudioEngine {
         }
         match Sink::try_new(handle) {
             Ok(sink) => {
-                sink.set_volume(if self.muted { 0.0 } else { self.volume });
+                sink.set_volume(self.effective_music_vol());
                 sink.append(decoder);
                 self.music_sink = Some(sink);
                 self.current_track = Some(virtual_path.to_string());
@@ -83,7 +137,8 @@ impl AudioEngine {
     }
 
     pub fn play_sfx_from_vfs(&self, vfs: &Wiz8Vfs, virtual_path: &str) {
-        if self.muted {
+        let vol = self.effective_sfx_vol();
+        if vol <= 0.001 {
             return;
         }
         let Some(handle) = &self.handle else {
@@ -96,7 +151,7 @@ impl AudioEngine {
             return;
         };
         if let Ok(sink) = Sink::try_new(handle) {
-            sink.set_volume(self.volume);
+            sink.set_volume(vol);
             sink.append(decoder);
             sink.detach();
         }
@@ -128,7 +183,7 @@ impl AudioEngine {
             old.stop();
         }
         if let Ok(sink) = Sink::try_new(handle) {
-            sink.set_volume(if self.muted { 0.0 } else { self.volume * 0.35 });
+            sink.set_volume(self.effective_ambient_vol());
             sink.append(decoder);
             self.ambient_sink = Some(sink);
             self.current_ambient = Some(virtual_path.to_string());
@@ -145,13 +200,13 @@ impl AudioEngine {
 
     pub fn toggle_mute(&mut self) -> bool {
         self.muted = !self.muted;
-        if let Some(sink) = &self.music_sink {
-            sink.set_volume(if self.muted { 0.0 } else { self.volume });
-        }
-        if let Some(sink) = &self.ambient_sink {
-            sink.set_volume(if self.muted { 0.0 } else { self.volume * 0.35 });
-        }
+        self.apply_sink_volumes();
         self.muted
+    }
+
+    pub fn set_muted(&mut self, muted: bool) {
+        self.muted = muted;
+        self.apply_sink_volumes();
     }
 
     pub fn is_muted(&self) -> bool {
@@ -163,8 +218,10 @@ impl AudioEngine {
     }
 
     /// Plays an authentic surface-matched footstep WAV from `SOUND.SLF` at subtle stride volume.
-    pub fn play_footstep(&self, vfs: &Wiz8Vfs, level_key: &str, step_index: usize) {
-        if self.muted {
+    /// When `in_water` is true, plays wading splash footsteps!
+    pub fn play_footstep(&self, vfs: &Wiz8Vfs, level_key: &str, step_index: usize, in_water: bool) {
+        let vol = self.effective_sfx_vol() * 0.45;
+        if vol <= 0.001 {
             return;
         }
         let Some(handle) = &self.handle else {
@@ -172,7 +229,9 @@ impl AudioEngine {
         };
         let u = level_key.to_ascii_uppercase();
         let variant = (step_index % 4) + 1;
-        let path = if u.contains("MONASTERY1") || u.contains("BAYJIN") {
+        let path = if in_water {
+            format!("Data/Sound/FOOTSTEPS/SHALLOWWATER/STEP_LARGECAVE_SHALLOWWATER_0{variant}.WAV")
+        } else if u.contains("MONASTERY1") || u.contains("BAYJIN") {
             format!("Data/Sound/FOOTSTEPS/SAND/STEP_LARGECAVE_SAND_0{variant}.WAV")
         } else if u.contains("TRYNNIE") || u.contains("SWAMP") || u.contains("CONNECTIVE") {
             format!("Data/Sound/FOOTSTEPS/GRASS/STEP_LARGECAVE_GRASS_0{variant}.WAV")
@@ -186,7 +245,7 @@ impl AudioEngine {
             return;
         };
         if let Ok(sink) = Sink::try_new(handle) {
-            sink.set_volume(self.volume * 0.45);
+            sink.set_volume(vol);
             sink.append(decoder);
             sink.detach();
         }
@@ -196,9 +255,17 @@ impl AudioEngine {
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum SfxKind {
     UiClick,
+    MenuSwoosh,
     SwordSwing,
     WeaponHit,
     MagicCast,
+    UtilitySpell,
+    AlchemyBrew,
+    CashTrade,
+    JournalEntry,
+    FallImpact,
+    ErrorBeep,
+    EndTurnChime,
     ChestOpen,
     DoorOpen,
     LevelUp,
@@ -211,12 +278,44 @@ pub enum SfxKind {
 }
 
 impl SfxKind {
+    pub const ALL: [Self; 21] = [
+        Self::UiClick,
+        Self::MenuSwoosh,
+        Self::SwordSwing,
+        Self::WeaponHit,
+        Self::MagicCast,
+        Self::UtilitySpell,
+        Self::AlchemyBrew,
+        Self::CashTrade,
+        Self::JournalEntry,
+        Self::FallImpact,
+        Self::ErrorBeep,
+        Self::EndTurnChime,
+        Self::ChestOpen,
+        Self::DoorOpen,
+        Self::LevelUp,
+        Self::LockPin,
+        Self::LockSuccess,
+        Self::LockFail,
+        Self::ForceSuccess,
+        Self::ForceFail,
+        Self::LeverPull,
+    ];
+
     pub fn vfs_path(self) -> &'static str {
         match self {
             Self::UiClick => "Data/Sound/MISC/INTERFACE CLICK 01.WAV",
+            Self::MenuSwoosh => "Data/Sound/MISC/INTERFACE SWOOSH 01.WAV",
             Self::SwordSwing => "Data/Sound/COMBAT/ATTACK_SWORD_LARGE.WAV",
             Self::WeaponHit => "Data/Sound/COMBAT/ANIMAL_SHELL_HIT_BLADE_LARGE.WAV",
             Self::MagicCast => "Data/Sound/COMBAT/MAGIC_HIT_SOUND.WAV",
+            Self::UtilitySpell => "Data/Sound/MISC/GENERALMAGIC.WAV",
+            Self::AlchemyBrew => "Data/Sound/MISC/FOUNTAIN_MAGIC.WAV",
+            Self::CashTrade => "Data/Sound/MISC/CASH TRANSACTION.WAV",
+            Self::JournalEntry => "Data/Sound/MISC/JOURNAL ENTRY.WAV",
+            Self::FallImpact => "Data/Sound/MISC/FALL IMPACT.WAV",
+            Self::ErrorBeep => "Data/Sound/MISC/ERRORBEEP.WAV",
+            Self::EndTurnChime => "Data/Sound/MISC/ENDTURNCHIME.WAV",
             Self::ChestOpen => "Data/Sound/AMBIENTS/CHEST OPEN 01.WAV",
             Self::DoorOpen => "Data/Sound/AMBIENTS/DOOR STONE OPEN.WAV",
             Self::LevelUp => "Data/Sound/MISC/GAINLEVEL.WAV",
@@ -276,5 +375,33 @@ pub fn music_for_level(level_key: &str) -> &'static str {
         "Data/Music/Outdoor Area.mp3"
     } else {
         "Data/Music/Outdoor 2.mp3"
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::path::Path;
+
+    #[test]
+    fn verifies_sound_slf_sfx_and_water_footsteps() {
+        let gog = Path::new(r"E:\GOG Games\Wizardry 8");
+        if !gog.exists() {
+            return;
+        }
+        let vfs = Wiz8Vfs::open(gog).expect("open VFS");
+        for v in 1..=4 {
+            let wp = format!(
+                "Data/Sound/FOOTSTEPS/SHALLOWWATER/STEP_LARGECAVE_SHALLOWWATER_0{v}.WAV"
+            );
+            assert!(vfs.exists(&wp), "missing shallow water footstep: {wp}");
+        }
+        for kind in SfxKind::ALL {
+            assert!(
+                vfs.exists(kind.vfs_path()),
+                "missing SFX in SOUND.SLF: {}",
+                kind.vfs_path()
+            );
+        }
     }
 }

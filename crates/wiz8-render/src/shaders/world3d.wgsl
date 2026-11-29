@@ -90,3 +90,34 @@ fn fs_main(in: WorldVarying) -> @location(0) vec4<f32> {
 
     return vec4<f32>(rgb, 1.0);
 }
+
+@fragment
+fn fs_water(in: WorldVarying) -> @location(0) vec4<f32> {
+    let tex = textureSample(t_albedo, s_albedo, in.uv);
+    if tex.a < 0.10 {
+        discard;
+    }
+
+    let n = normalize(in.normal);
+    let l = normalize(camera.sun_dir.xyz);
+    let v = normalize(camera.camera_pos.xyz - in.world_pos);
+    let h = normalize(l + v);
+    let sun = max(dot(n, l), 0.0);
+    let spec = pow(max(dot(n, h), 0.0), 28.0) * 0.28;
+
+    let baked = max(in.color.rgb, vec3<f32>(0.22, 0.28, 0.34));
+    let lit = baked * (0.85 + 0.25 * sun);
+    var rgb = clamp(tex.rgb * lit + vec3<f32>(0.85, 0.94, 1.0) * spec, vec3<f32>(0.0), vec3<f32>(1.0));
+
+    if camera.fog_params.z > 0.5 {
+        let dist = length(in.world_pos - camera.camera_pos.xyz);
+        let fog_t = clamp(
+            (dist - camera.fog_params.x) / max(camera.fog_params.y - camera.fog_params.x, 1.0),
+            0.0,
+            0.90
+        );
+        rgb = mix(rgb, camera.fog_color.rgb, fog_t);
+    }
+
+    return vec4<f32>(rgb, 0.62);
+}
