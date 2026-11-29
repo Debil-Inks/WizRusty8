@@ -392,6 +392,7 @@ pub enum InteractableKind {
     Door { locked: bool },
     Switch,
     ZonePortal { target_level: String },
+    SecretStash { discovered: bool },
 }
 
 /// Embedded `.PVL` 3D door/safe/coffin model with pre-resolved level texture slots.
@@ -495,6 +496,23 @@ impl GpuLevelScene {
     pub fn is_wading(&self, feet_pos: Vec3) -> bool {
         self.water_surface_at(feet_pos.x, feet_pos.z)
             .is_some_and(|wy| feet_pos.y < wy - 20.0 && feet_pos.y > wy - EYE_HEIGHT * 1.4)
+    }
+
+    /// Reveals any undiscovered `SecretStash` interactables within `radius` when Search Mode or `Detect Secrets` is active!
+    pub fn discover_secrets_near(&mut self, pos: Vec3, radius: f32) -> Vec<String> {
+        let mut newly_found = Vec::new();
+        for prop in &mut self.interactables {
+            if prop.opened {
+                continue;
+            }
+            if let InteractableKind::SecretStash { discovered } = &mut prop.kind {
+                if !*discovered && prop.position.distance(pos) <= radius {
+                    *discovered = true;
+                    newly_found.push(prop.name.clone());
+                }
+            }
+        }
+        newly_found
     }
 
     pub fn time_of_day_label(&self) -> &'static str {
@@ -1761,6 +1779,36 @@ impl World3dRenderer {
                     tex_idx: 0,
                 });
             }
+            // Place 2–3 hidden Secret Stashes along quiet .WPT nodes (revealed by Search Mode [U] or Detect Secrets!)
+            let stash_names = ["Hidden Floor Cache", "Concealed Alcove Stash", "Forgotten Adventurer's Pouch"];
+            let n_nodes = graph.nodes.len();
+            if n_nodes > 6 {
+                let candidates = [
+                    (n_nodes / 5).clamp(2, n_nodes - 1),
+                    (n_nodes * 3 / 5).clamp(3, n_nodes - 1),
+                    (n_nodes * 4 / 5).clamp(4, n_nodes - 1),
+                ];
+                for (si, &ni) in candidates.iter().enumerate() {
+                    let node = &graph.nodes[ni];
+                    let gy = collider
+                        .ground_height_at(node.position[0], node.position[2], node.position[1] + 600.0)
+                        .unwrap_or(node.position[1]);
+                    let p = Vec3::new(node.position[0], gy, node.position[2]);
+                    interactables.push(WorldInteractable {
+                        id: format!("{pvl_vfs_key}:secret:{si}"),
+                        name: stash_names[si % stash_names.len()].to_string(),
+                        kind: InteractableKind::SecretStash { discovered: false },
+                        position: p,
+                        opened: false,
+                        open_progress: 0.0,
+                        closed_aabb: (p, p),
+                        has_native_mesh: false,
+                        embedded_model: None,
+                        required_key: None,
+                        tex_idx: 0,
+                    });
+                }
+            }
         }
 
         let embedded_tris: usize = interactables
@@ -2435,6 +2483,24 @@ fn rebuild_interactable_props(
                     Vec3::splat(38.0),
                     [0.72, 0.96 * pulse, 1.0, 1.0],
                 );
+            }
+            InteractableKind::SecretStash { discovered } => {
+                if discovered && !prop.opened {
+                    used_tex = 0;
+                    // Shimmering gold-cyan secret cache sparkle visible once uncovered!
+                    push_colored_box(
+                        &mut scene.prop_scratch,
+                        prop.position + Vec3::new(0.0, 22.0, 0.0),
+                        Vec3::new(110.0, 22.0, 110.0),
+                        [0.98 * pulse, 0.86 * pulse, 0.28, 1.0],
+                    );
+                    push_colored_box(
+                        &mut scene.prop_scratch,
+                        prop.position + Vec3::new(0.0, 170.0 + bob * 0.6, 0.0),
+                        Vec3::splat(30.0),
+                        [0.45, 0.98 * pulse, 0.96, 1.0],
+                    );
+                }
             }
         }
 

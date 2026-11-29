@@ -167,6 +167,11 @@ pub fn push_corner_minimap<'a>(
             InteractableKind::ZonePortal { .. } => {
                 draws.push(ui.rect(mx - 3.0, my - 3.0, 6.0, 6.0, COL_CYAN));
             }
+            InteractableKind::SecretStash { discovered } => {
+                if discovered && !prop.opened {
+                    draws.push(ui.rect(mx - 2.5, my - 2.5, 5.0, 5.0, COL_GOLD));
+                }
+            }
         }
     }
 
@@ -376,6 +381,22 @@ pub fn build_automap_modal<'a>(
                         COL_CYAN,
                         "PORTAL",
                     );
+                }
+            }
+            InteractableKind::SecretStash { discovered } => {
+                if discovered && !prop.opened {
+                    draws.push(ui.rect(px - 3.0, py - 3.0, 6.0, 6.0, COL_GOLD));
+                    if px + 48.0 < map_x + map_w {
+                        Ui2dRenderer::push_text_shadow(
+                            draws,
+                            &assets.font_small,
+                            px + 6.0,
+                            py - 5.0,
+                            1.0,
+                            COL_GOLD,
+                            "SECRET",
+                        );
+                    }
                 }
             }
         }

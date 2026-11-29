@@ -5,9 +5,10 @@ mod settings_ui;
 
 use clap::Parser;
 use gameplay_ui::{
-    build_alchemy_modal, build_campaign_victory_modal, build_combat_modal, build_dialogue_modal,
-    build_formation_modal, build_inventory_modal, build_lockpick_modal, build_quest_journal_modal,
-    build_save_manager_modal, build_skills_levelup_modal, push_world_prompts, DialogueSession,
+    build_alchemy_modal, build_camp_modal, build_campaign_victory_modal, build_combat_modal,
+    build_dialogue_modal, build_formation_modal, build_inventory_modal, build_lockpick_modal,
+    build_quest_journal_modal, build_save_manager_modal, build_skills_levelup_modal,
+    hit_test_camp_modal, push_world_prompts, DialogueSession,
 };
 use glam::Vec3;
 use map_shop_ui::{
@@ -15,8 +16,8 @@ use map_shop_ui::{
     SHOP_PAGE_ROWS,
 };
 use rpg_ui::{
-    build_party_creation_draws, build_world_overlay_draws, push_classic_hud_widgets, RpgDatabases,
-    RpgUiAssets, RpgUiState, WorldOverlay, BROWSER_PAGE_ROWS,
+    build_party_creation_draws, build_world_overlay_draws, push_classic_hud_widgets,
+    push_search_mode_badge, RpgDatabases, RpgUiAssets, RpgUiState, WorldOverlay, BROWSER_PAGE_ROWS,
 };
 use settings_ui::{
     build_pause_menu_modal, build_settings_modal, hit_test_action_dock, hit_test_pause_menu,
@@ -51,11 +52,11 @@ use wiz8_render::collision::{EYE_HEIGHT, GRAVITY, JUMP_VELOCITY, MAX_STEP_UP, PL
 use wiz8_render::ui2d::{GpuSprite, Ui2dRenderer, UiDrawCall, VIRTUAL_HEIGHT, VIRTUAL_WIDTH};
 use wiz8_render::world3d::{FlyCamera, GpuLevelScene, InteractableKind, World3dRenderer};
 use wiz8_rules::{
-    cast_utility_spell, find_boss_by_label, find_nsf_quest_reward, find_rpc_for_nsf,
-    mix_alchemy_recipe, ActiveBuffs, AlchemyRecipe, AttributeKind, CombatEnemy, CombatOutcome,
-    CombatSpell, CombatState, EnemyAbility, EnemyRange, FormationZone, InventoryItem,
-    LockpickOutcome, LockpickState, Party, PlannedAction, QuestJournal, SaveSlotMeta,
-    SaveSnapshot, SkillKind, UtilitySpell,
+    cast_utility_spell, execute_camp_rest, find_boss_by_label, find_nsf_quest_reward,
+    find_rpc_for_nsf, mix_alchemy_recipe, ActiveBuffs, AlchemyRecipe, AttributeKind, CampDuration,
+    CombatEnemy, CombatOutcome, CombatSpell, CombatState, EnemyAbility, EnemyRange, FormationZone,
+    InventoryItem, LockpickOutcome, LockpickState, Party, PlannedAction, QuestJournal,
+    SaveSlotMeta, SaveSnapshot, SkillKind, UtilitySpell, ZoneSafety,
 };
 use wiz8_vfs::Wiz8Vfs;
 
@@ -100,6 +101,7 @@ enum NearbyTarget {
     Door { idx: usize, name: String, locked: bool, required_key: Option<String> },
     Switch { idx: usize, name: String, position: Vec3 },
     ZonePortal { name: String, target_level: String },
+    SecretStash { idx: usize, name: String },
     Npc { label: String },
     Enemy { idx: usize, label: String, mon_key: String },
 }
@@ -143,6 +145,8 @@ struct Wiz8App {
     settings_open_on_main_menu: bool,
     pause_row: usize,
     settings_row: usize,
+    camp_row: usize,
+    search_mode: bool,
     hovered_dock_btn: Option<usize>,
     show_minimap: bool,
     automap_zoom: f32,
@@ -216,6 +220,8 @@ impl Wiz8App {
             settings_open_on_main_menu: false,
             pause_row: 0,
             settings_row: 0,
+            camp_row: 1,
+            search_mode: false,
             hovered_dock_btn: None,
             show_minimap,
             automap_zoom: 1.0,
@@ -530,9 +536,9 @@ impl Wiz8App {
                 self.audio.play_sfx(&self.vfs, SfxKind::MenuSwoosh);
             }
             7 => {
-                self.party.rest_party();
-                self.audio.play_sfx(&self.vfs, SfxKind::EndTurnChime);
-                self.show_toast("Party rested at camp! HP, Stamina & SP fully restored.");
+                self.camp_row = 1;
+                self.ui_state.toggle_overlay(WorldOverlay::Camp);
+                self.audio.play_sfx(&self.vfs, SfxKind::MenuSwoosh);
             }
             8 => {
                 self.save_slots = SaveSnapshot::list_slots();
@@ -545,6 +551,52 @@ impl Wiz8App {
                 self.audio.play_sfx(&self.vfs, SfxKind::MenuSwoosh);
             }
             _ => {}
+        }
+    }
+
+    fn perform_camp_rest(&mut self, dur: CampDuration) {
+        self.rng_counter = self.rng_counter.wrapping_add(53);
+        let lvl_key = self
+            .level_keys
+            .get(self.current_level_idx)
+            .cloned()
+            .unwrap_or_default();
+        let safety = ZoneSafety::for_level(&lvl_key);
+        let (cur_hour, nearest_dist) = self
+            .gpu
+            .as_ref()
+            .and_then(|g| g.scene.as_ref())
+            .map(|s| {
+                let d = s
+                    .monsters
+                    .iter()
+                    .filter(|m| m.alive && !m.is_npc)
+                    .map(|m| self.camera.position.distance(m.position))
+                    .min_by(|a, b| a.total_cmp(b));
+                (s.sky_time_hours, d)
+            })
+            .unwrap_or((10.5, None));
+
+        let res = execute_camp_rest(
+            &mut self.party,
+            &mut self.active_buffs,
+            cur_hour,
+            dur,
+            safety,
+            nearest_dist,
+            self.rng_counter,
+        );
+        if let Some(scene) = self.gpu.as_mut().and_then(|g| g.scene.as_mut()) {
+            scene.sky_time_hours = (scene.sky_time_hours + res.hours_passed).rem_euclid(24.0);
+        }
+        self.ui_state.overlay = WorldOverlay::None;
+        if res.ambushed {
+            self.audio.play_sfx(&self.vfs, SfxKind::ErrorBeep);
+            self.show_toast(res.message);
+            self.start_nearest_combat();
+        } else {
+            self.audio.play_sfx(&self.vfs, SfxKind::EndTurnChime);
+            self.show_toast(res.message);
         }
     }
 
@@ -636,6 +688,15 @@ impl Wiz8App {
                         name: ch.name.clone(),
                         target_level: target_level.clone(),
                     },
+                    InteractableKind::SecretStash { discovered } => {
+                        if !*discovered {
+                            continue;
+                        }
+                        NearbyTarget::SecretStash {
+                            idx: i,
+                            name: ch.name.clone(),
+                        }
+                    }
                 };
                 best = Some((tgt, d));
             }
@@ -702,6 +763,9 @@ impl Wiz8App {
             }
             NearbyTarget::ZonePortal { name, .. } => {
                 format!("[F] Enter {name} ({meters:.1}m)")
+            }
+            NearbyTarget::SecretStash { name, .. } => {
+                format!("[F] Loot Secret: {name} ({meters:.1}m)")
             }
             NearbyTarget::Npc { label, .. } => {
                 format!("[F] Talk to NPC ({label}, {meters:.1}m)")
@@ -772,6 +836,33 @@ impl Wiz8App {
                 self.audio.play_sfx(&self.vfs, SfxKind::DoorOpen);
                 self.load_level_matching(&target_level);
                 self.show_toast(format!("Traveled through {name}!"));
+            }
+            NearbyTarget::SecretStash { idx, name } => {
+                self.rng_counter = self.rng_counter.wrapping_add(41);
+                let bonus_gold = 35u32 + ((self.rng_counter % 65) as u32);
+                self.party.gold += bonus_gold;
+                let item = self.pick_real_loot_item();
+                let item_name = item.name.clone();
+                self.party.backpack.push(item);
+                for h in &mut self.party.members {
+                    if h.hp > 0 {
+                        h.xp += 30;
+                    }
+                }
+                if let Some(ch) = self
+                    .gpu
+                    .as_mut()
+                    .and_then(|g| g.scene.as_mut())
+                    .and_then(|s| s.interactables.get_mut(idx))
+                {
+                    ch.opened = true;
+                    ch.open_progress = 1.0;
+                    self.opened_chests.insert(ch.id.clone());
+                }
+                self.audio.play_sfx(&self.vfs, SfxKind::ChestOpen);
+                self.show_toast(format!(
+                    "Secret '{name}' looted! +{bonus_gold}g, {item_name} & +30 XP!"
+                ));
             }
             NearbyTarget::Npc { .. } => {
                 self.open_zone_npc_dialogue();
@@ -1569,6 +1660,9 @@ impl Wiz8App {
                 if in_water {
                     move_xz *= 0.78;
                 }
+                if self.search_mode {
+                    move_xz *= 0.72;
+                }
                 let desired_feet = feet + move_xz;
                 let mut resolved = scene
                     .collider
@@ -1629,6 +1723,27 @@ impl Wiz8App {
                     }
                 } else {
                     self.head_bob_offset *= (1.0 - dt * 10.0).max(0.0);
+                }
+            }
+
+            // Search Mode [U] or Detect Secrets buff automatically reveals hidden Secret Stashes nearby!
+            if self.search_mode || self.active_buffs.is_detect_secrets_active() {
+                let search_radius = if self.active_buffs.is_detect_secrets_active() {
+                    4200.0
+                } else {
+                    2600.0
+                };
+                let found = self
+                    .gpu
+                    .as_mut()
+                    .and_then(|g| g.scene.as_mut())
+                    .map(|s| s.discover_secrets_near(self.camera.position, search_radius))
+                    .unwrap_or_default();
+                if let Some(first_name) = found.first() {
+                    self.audio.play_sfx(&self.vfs, SfxKind::JournalEntry);
+                    self.show_toast(format!(
+                        "Secret discovered: {first_name}! Approach and press [F] to loot!"
+                    ));
                 }
             }
 
@@ -1764,7 +1879,7 @@ impl Wiz8App {
                     456.0,
                     1.0,
                     rpg_ui::COL_GOLD,
-                    "WizRusty8 M16 | Polish Pass: Translucent Water, SFX, Pause & Settings, Action Dock",
+                    "WizRusty8 M17 | Traps & Disarm, Search Mode Secrets, Camp & Ambush, Polish & UI",
                 );
                 if self.settings_open_on_main_menu {
                     build_settings_modal(
@@ -1964,6 +2079,37 @@ impl Wiz8App {
                             self.selected_alchemy_idx,
                         );
                     }
+                    WorldOverlay::Camp => {
+                        let lvl_key = self
+                            .level_keys
+                            .get(self.current_level_idx)
+                            .map(|s| s.as_str())
+                            .unwrap_or("");
+                        let safety = ZoneSafety::for_level(lvl_key);
+                        let (time_lbl, nearest_dist) = gpu
+                            .scene
+                            .as_ref()
+                            .map(|s| {
+                                let d = s
+                                    .monsters
+                                    .iter()
+                                    .filter(|m| m.alive && !m.is_npc)
+                                    .map(|m| self.camera.position.distance(m.position))
+                                    .min_by(|a, b| a.total_cmp(b));
+                                (s.time_of_day_label(), d)
+                            })
+                            .unwrap_or(("Day", None));
+                        build_camp_modal(
+                            &mut overlay_draws,
+                            &gpu.ui,
+                            &gpu.rpg_ui,
+                            &self.party,
+                            safety,
+                            time_lbl,
+                            nearest_dist,
+                            self.camp_row,
+                        );
+                    }
                     WorldOverlay::CampaignVictory => {
                         build_campaign_victory_modal(
                             &mut overlay_draws,
@@ -2002,6 +2148,13 @@ impl Wiz8App {
                                     &gpu.rpg_ui,
                                     is_underwater,
                                     is_wading,
+                                );
+                            }
+                            if self.search_mode {
+                                push_search_mode_badge(
+                                    &mut overlay_draws,
+                                    &gpu.ui,
+                                    &gpu.rpg_ui,
                                 );
                             }
                             if let Some(scene) = &gpu.scene {
@@ -2709,9 +2862,20 @@ impl ApplicationHandler for Wiz8App {
                                                 self.lockpick = None;
                                                 self.ui_state.overlay = WorldOverlay::None;
                                             }
+                                            KeyCode::KeyI if fresh => {
+                                                if let Some((_, lock)) = &mut self.lockpick {
+                                                    let ok = lock.inspect_trap(&self.party);
+                                                    self.audio.play_sfx(
+                                                        &self.vfs,
+                                                        if ok { SfxKind::JournalEntry } else { SfxKind::UiClick },
+                                                    );
+                                                }
+                                            }
                                             KeyCode::KeyD if fresh => {
+                                                let mut alarm = false;
                                                 if let Some((_, lock)) = &mut self.lockpick {
                                                     let ok = lock.disarm_trap(&mut self.party);
+                                                    alarm = lock.alarm_triggered;
                                                     self.audio.play_sfx(
                                                         &self.vfs,
                                                         if ok {
@@ -2721,10 +2885,18 @@ impl ApplicationHandler for Wiz8App {
                                                         },
                                                     );
                                                 }
+                                                if alarm {
+                                                    self.lockpick = None;
+                                                    self.ui_state.overlay = WorldOverlay::None;
+                                                    self.show_toast("ALARM TRAP! Nearby foes rush into ambush!");
+                                                    self.start_nearest_combat();
+                                                }
                                             }
                                             KeyCode::KeyX if fresh => {
+                                                let mut alarm = false;
                                                 if let Some((_, lock)) = &mut self.lockpick {
                                                     let ok = lock.force_lock(&mut self.party);
+                                                    alarm = lock.alarm_triggered;
                                                     self.audio.play_sfx(
                                                         &self.vfs,
                                                         if ok {
@@ -2733,6 +2905,12 @@ impl ApplicationHandler for Wiz8App {
                                                             SfxKind::ForceFail
                                                         },
                                                     );
+                                                }
+                                                if alarm {
+                                                    self.lockpick = None;
+                                                    self.ui_state.overlay = WorldOverlay::None;
+                                                    self.show_toast("ALARM TRAP! Nearby foes rush into ambush!");
+                                                    self.start_nearest_combat();
                                                 }
                                             }
                                             KeyCode::Enter | KeyCode::Space if fresh => {
@@ -2744,6 +2922,38 @@ impl ApplicationHandler for Wiz8App {
                                                 if unlocked {
                                                     self.finish_lockpick_overlay();
                                                 }
+                                            }
+                                            _ => {}
+                                        }
+                                        return;
+                                    }
+
+                                    // 2d-b. Active Camp & Rest modal (`R` key)
+                                    if self.ui_state.overlay == WorldOverlay::Camp {
+                                        let total = CampDuration::ALL.len();
+                                        if let Some(slot) = slot_from_digit_key(code) {
+                                            if fresh && slot < total {
+                                                self.camp_row = slot;
+                                                self.perform_camp_rest(CampDuration::ALL[slot]);
+                                            }
+                                            return;
+                                        }
+                                        match code {
+                                            KeyCode::Escape | KeyCode::KeyR if fresh => {
+                                                self.ui_state.overlay = WorldOverlay::None;
+                                                self.audio.play_sfx(&self.vfs, SfxKind::MenuSwoosh);
+                                            }
+                                            KeyCode::ArrowDown => {
+                                                self.camp_row = (self.camp_row + 1) % total;
+                                                self.audio.play_sfx(&self.vfs, SfxKind::UiClick);
+                                            }
+                                            KeyCode::ArrowUp => {
+                                                self.camp_row = (self.camp_row + total - 1) % total;
+                                                self.audio.play_sfx(&self.vfs, SfxKind::UiClick);
+                                            }
+                                            KeyCode::Enter | KeyCode::Space if fresh => {
+                                                let dur = CampDuration::ALL[self.camp_row % total];
+                                                self.perform_camp_rest(dur);
                                             }
                                             _ => {}
                                         }
@@ -3132,11 +3342,18 @@ impl ApplicationHandler for Wiz8App {
                                             self.audio.play_sfx(&self.vfs, SfxKind::UiClick);
                                         }
                                         KeyCode::KeyR if fresh => {
-                                            self.party.rest_party();
-                                            self.audio.play_sfx(&self.vfs, SfxKind::MagicCast);
-                                            self.show_toast(
-                                                "Party camped and rested: HP, Stamina & SP fully restored!",
-                                            );
+                                            self.camp_row = 1;
+                                            self.ui_state.toggle_overlay(WorldOverlay::Camp);
+                                            self.audio.play_sfx(&self.vfs, SfxKind::MenuSwoosh);
+                                        }
+                                        KeyCode::KeyU if fresh => {
+                                            self.search_mode = !self.search_mode;
+                                            self.audio.play_sfx(&self.vfs, SfxKind::UiClick);
+                                            self.show_toast(if self.search_mode {
+                                                "Search Mode: ON — walking carefully to spot hidden Secret Stashes!"
+                                            } else {
+                                                "Search Mode: OFF — normal movement pace restored."
+                                            });
                                         }
                                         KeyCode::KeyC if fresh => self.enter_party_creation(),
                                         KeyCode::KeyP if fresh => {
@@ -3556,6 +3773,7 @@ impl ApplicationHandler for Wiz8App {
                                         if (80.0..=464.0).contains(&vx)
                                             && (164.0..=288.0).contains(&vy)
                                         {
+                                            let mut alarm = false;
                                             if let Some((_, lock)) = &mut self.lockpick {
                                                 let n = lock.pins_set.len().max(1);
                                                 let spacing = 360.0 / (n as f32);
@@ -3564,6 +3782,7 @@ impl ApplicationHandler for Wiz8App {
                                                     .clamp(0.0, (n - 1) as f32)
                                                     as usize;
                                                 let ok = lock.pick_pin(pin, &mut self.party);
+                                                alarm = lock.alarm_triggered;
                                                 if lock.outcome == LockpickOutcome::Unlocked {
                                                     self.audio
                                                         .play_sfx(&self.vfs, SfxKind::LockSuccess);
@@ -3573,6 +3792,82 @@ impl ApplicationHandler for Wiz8App {
                                                 } else {
                                                     self.audio
                                                         .play_sfx(&self.vfs, SfxKind::LockFail);
+                                                }
+                                            }
+                                            if alarm {
+                                                self.lockpick = None;
+                                                self.ui_state.overlay = WorldOverlay::None;
+                                                self.show_toast("ALARM TRAP! Nearby foes rush into ambush!");
+                                                self.start_nearest_combat();
+                                            }
+                                            handled_ui = true;
+                                        } else if (354.0..=380.0).contains(&vy) {
+                                            let unlocked = self
+                                                .lockpick
+                                                .as_ref()
+                                                .map(|(_, l)| l.outcome == LockpickOutcome::Unlocked)
+                                                .unwrap_or(false);
+                                            if unlocked && (136.0..=408.0).contains(&vx) {
+                                                self.finish_lockpick_overlay();
+                                                handled_ui = true;
+                                            } else if (72.0..=168.0).contains(&vx) {
+                                                if let Some((_, lock)) = &mut self.lockpick {
+                                                    let ok = lock.inspect_trap(&self.party);
+                                                    self.audio.play_sfx(
+                                                        &self.vfs,
+                                                        if ok { SfxKind::JournalEntry } else { SfxKind::UiClick },
+                                                    );
+                                                }
+                                                handled_ui = true;
+                                            } else if (174.0..=270.0).contains(&vx) {
+                                                let mut alarm = false;
+                                                if let Some((_, lock)) = &mut self.lockpick {
+                                                    let ok = lock.disarm_trap(&mut self.party);
+                                                    alarm = lock.alarm_triggered;
+                                                    self.audio.play_sfx(
+                                                        &self.vfs,
+                                                        if ok { SfxKind::LockPin } else { SfxKind::WeaponHit },
+                                                    );
+                                                }
+                                                if alarm {
+                                                    self.lockpick = None;
+                                                    self.ui_state.overlay = WorldOverlay::None;
+                                                    self.show_toast("ALARM TRAP! Nearby foes rush into ambush!");
+                                                    self.start_nearest_combat();
+                                                }
+                                                handled_ui = true;
+                                            } else if (276.0..=372.0).contains(&vx) {
+                                                let mut alarm = false;
+                                                if let Some((_, lock)) = &mut self.lockpick {
+                                                    let ok = lock.force_lock(&mut self.party);
+                                                    alarm = lock.alarm_triggered;
+                                                    self.audio.play_sfx(
+                                                        &self.vfs,
+                                                        if ok { SfxKind::ForceSuccess } else { SfxKind::ForceFail },
+                                                    );
+                                                }
+                                                if alarm {
+                                                    self.lockpick = None;
+                                                    self.ui_state.overlay = WorldOverlay::None;
+                                                    self.show_toast("ALARM TRAP! Nearby foes rush into ambush!");
+                                                    self.start_nearest_combat();
+                                                }
+                                                handled_ui = true;
+                                            } else if (378.0..=472.0).contains(&vx) {
+                                                self.lockpick = None;
+                                                self.ui_state.overlay = WorldOverlay::None;
+                                                self.audio.play_sfx(&self.vfs, SfxKind::MenuSwoosh);
+                                                handled_ui = true;
+                                            }
+                                        }
+                                    }
+                                    WorldOverlay::Camp => {
+                                        if let Some(choice) = hit_test_camp_modal(vx, vy) {
+                                            match choice {
+                                                Some(dur) => self.perform_camp_rest(dur),
+                                                None => {
+                                                    self.ui_state.overlay = WorldOverlay::None;
+                                                    self.audio.play_sfx(&self.vfs, SfxKind::MenuSwoosh);
                                                 }
                                             }
                                             handled_ui = true;

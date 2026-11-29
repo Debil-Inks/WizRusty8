@@ -43,6 +43,7 @@ pub enum WorldOverlay {
     Combat,
     SaveManager,
     Alchemy,
+    Camp,
     CampaignVictory,
     PauseMenu,
     Settings,
@@ -747,6 +748,7 @@ pub fn build_world_overlay_draws<'a>(
         | WorldOverlay::Combat
         | WorldOverlay::SaveManager
         | WorldOverlay::Alchemy
+        | WorldOverlay::Camp
         | WorldOverlay::CampaignVictory
         | WorldOverlay::PauseMenu
         | WorldOverlay::Settings => {}
@@ -985,6 +987,16 @@ pub fn push_classic_hud_widgets<'a>(
     }
 }
 
+/// Renders a glowing golden `[SEARCHING]` badge on the HUD when Search Mode (`U`) is active.
+pub fn push_search_mode_badge<'a>(
+    draws: &mut Vec<UiDrawCall<'a>>,
+    ui: &'a Ui2dRenderer,
+    assets: &'a RpgUiAssets,
+) {
+    ui.push_panel(draws, 152.0, 32.0, 84.0, 20.0, [0.16, 0.13, 0.04, 0.88], COL_GOLD);
+    Ui2dRenderer::push_text_shadow(draws, &assets.font_small, 160.0, 37.0, 1.0, COL_GOLD, "SEARCHING");
+}
+
 fn build_spells_modal<'a>(
     draws: &mut Vec<UiDrawCall<'a>>,
     ui: &'a Ui2dRenderer,
@@ -1132,8 +1144,8 @@ fn build_help_modal<'a>(
         "Tab / V             Toggle Corner Minimap / Full Automap (Wheel Zoom)",
         "J (or S in Talk)    Merchant Buy/Sell Shop (13 NPC.DBS merchants)",
         "T / R (in Talk)     .NSF NPC Dialogue / Recruit iconic RPCs",
-        "B / R (in 3D)       Utility Spellbook (1-9 Cast) / Camp & Rest",
-        "F5 / F8 / F9        Quicksave / 8-Slot Save Manager / Quickload",
+        "B / R (in 3D)       Utility Spellbook (1-9 Cast) / Make Camp & Rest",
+        "U / F5 / F8 / F9    Search Mode (Secrets) | Quicksave / Save Mgr / Load",
     ];
     for (i, line) in help_lines.iter().enumerate() {
         let col = if line.starts_with("---") {

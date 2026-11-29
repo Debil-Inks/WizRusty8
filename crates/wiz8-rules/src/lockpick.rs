@@ -9,6 +9,8 @@ pub enum TrapKind {
     None,
     PoisonNeedle,
     FireDart,
+    AcidSplash,
+    BlindingFlash,
     AlarmBell,
 }
 
@@ -18,7 +20,20 @@ impl TrapKind {
             Self::None => "None detected",
             Self::PoisonNeedle => "Poison Needle",
             Self::FireDart => "Fire Dart",
+            Self::AcidSplash => "Acid Splash",
+            Self::BlindingFlash => "Blinding Flash",
             Self::AlarmBell => "Alarm Bell",
+        }
+    }
+
+    pub fn danger_hint(self) -> &'static str {
+        match self {
+            Self::None => "Safe to open",
+            Self::PoisonNeedle => "Venomous dart aimed at picker",
+            Self::FireDart => "High-damage flame jet",
+            Self::AcidSplash => "Corrosive spray hits entire party",
+            Self::BlindingFlash => "Stuns & drains picker Stamina",
+            Self::AlarmBell => "Summons nearby monsters into ambush!",
         }
     }
 }
@@ -41,7 +56,9 @@ pub struct LockpickState {
     pub difficulty: i32,
     pub pins_set: Vec<bool>,
     pub trap: TrapKind,
+    pub trap_inspected: bool,
     pub trap_disarmed: bool,
+    pub alarm_triggered: bool,
     pub attempts_left: u8,
     pub status_msg: String,
     pub outcome: LockpickOutcome,
@@ -60,10 +77,12 @@ impl LockpickState {
         let mut rng = CombatRng::new(seed);
         let pin_count = if is_door { 4 } else { 3 + (rng.next_u32() % 2) as usize };
         let difficulty = 38 + (rng.next_u32() % 24) as i32;
-        let trap = match rng.next_u32() % 4 {
+        let trap = match rng.next_u32() % 6 {
             0 => TrapKind::PoisonNeedle,
             1 => TrapKind::FireDart,
-            2 => TrapKind::AlarmBell,
+            2 => TrapKind::AcidSplash,
+            3 => TrapKind::BlindingFlash,
+            4 => TrapKind::AlarmBell,
             _ => TrapKind::None,
         };
         let trap_disarmed = trap == TrapKind::None;
@@ -82,13 +101,52 @@ impl LockpickState {
             difficulty,
             pins_set: vec![false; pin_count],
             trap,
+            trap_inspected: false,
             trap_disarmed,
+            alarm_triggered: false,
             attempts_left: 6,
             status_msg: format!(
-                "{picker_name} (Lock Skill {picker_skill}) inspects {name}. Press 1-{pin_count} to set tumblers!"
+                "{picker_name} (Lock Skill {picker_skill}) examines {name}. Press I to Inspect Trap or 1-{pin_count} to pick!"
             ),
             outcome: LockpickOutcome::InProgress,
             rng,
+        }
+    }
+
+    /// Classic Wizardry 8 Trap Inspection: reveals the exact trap mechanism and grants +8 Disarm bonus!
+    pub fn inspect_trap(&mut self, party: &Party) -> bool {
+        if self.outcome != LockpickOutcome::InProgress {
+            return false;
+        }
+        if self.trap_inspected {
+            self.status_msg = format!(
+                "Already inspected: {} ({})",
+                self.trap.label(),
+                self.trap.danger_hint()
+            );
+            return true;
+        }
+        let senses = party
+            .members
+            .get(self.picker_idx)
+            .map(|h| h.attributes.senses as i32)
+            .unwrap_or(45);
+        let roll = self.rng.range(1, 45) + self.picker_skill + senses / 5;
+        if roll >= self.difficulty - 6 {
+            self.trap_inspected = true;
+            if self.trap == TrapKind::None {
+                self.status_msg = "Inspection complete: No trap detected — safe to pick!".to_string();
+            } else {
+                self.status_msg = format!(
+                    "TRAP SPOTTED: {}! ({}) — Press D to Disarm (+8 bonus)!",
+                    self.trap.label(),
+                    self.trap.danger_hint()
+                );
+            }
+            true
+        } else {
+            self.status_msg = "Inspection inconclusive — try inspecting again or proceed carefully!".to_string();
+            false
         }
     }
 
@@ -140,13 +198,23 @@ impl LockpickState {
             return false;
         }
         if self.trap_disarmed || self.trap == TrapKind::None {
+            self.trap_inspected = true;
             self.status_msg = "No active trap to disarm.".to_string();
             return true;
         }
-        let roll = self.rng.range(1, 55) + self.picker_skill;
+        let inspect_bonus = if self.trap_inspected { 8 } else { 0 };
+        let roll = self.rng.range(1, 55) + self.picker_skill + inspect_bonus;
         if roll >= self.difficulty + 4 {
+            self.trap_inspected = true;
             self.trap_disarmed = true;
-            self.status_msg = format!("Disarmed {} trap cleanly!", self.trap.label());
+            if let Some(h) = party.members.get_mut(self.picker_idx) {
+                h.xp += 25;
+                h.skills.locks_and_traps = (h.skills.locks_and_traps + 1).min(100);
+            }
+            self.status_msg = format!(
+                "Disarmed {} trap cleanly! (+25 XP, +1 Locks & Traps)",
+                self.trap.label()
+            );
             true
         } else {
             self.trigger_trap(party);
@@ -183,15 +251,51 @@ impl LockpickState {
     }
 
     fn trigger_trap(&mut self, party: &mut Party) {
+        self.trap_inspected = true;
         self.trap_disarmed = true;
-        let dmg = self.rng.range(4, 10);
-        if let Some(h) = party.members.get_mut(self.picker_idx) {
-            h.hp = (h.hp - dmg).max(1);
-            self.status_msg = format!(
-                "TRAP! {} hits {} for {dmg} dmg!",
-                self.trap.label(),
-                h.name
-            );
+        match self.trap {
+            TrapKind::None => {}
+            TrapKind::PoisonNeedle => {
+                let dmg = self.rng.range(5, 11);
+                if let Some(h) = party.members.get_mut(self.picker_idx) {
+                    h.hp = (h.hp - dmg).max(1);
+                    self.status_msg = format!("TRAP! Poison Needle stabs {} for {dmg} dmg!", h.name);
+                }
+            }
+            TrapKind::FireDart => {
+                let dmg = self.rng.range(6, 13);
+                if let Some(h) = party.members.get_mut(self.picker_idx) {
+                    h.hp = (h.hp - dmg).max(1);
+                    self.status_msg = format!("TRAP! Fire Dart scorches {} for {dmg} dmg!", h.name);
+                }
+            }
+            TrapKind::AcidSplash => {
+                let dmg = self.rng.range(3, 7);
+                for h in &mut party.members {
+                    if h.hp > 0 {
+                        h.hp = (h.hp - dmg).max(1);
+                        h.stamina = (h.stamina - 6).max(0);
+                    }
+                }
+                self.status_msg = format!("TRAP! Acid Splash burns the entire party for {dmg} dmg!");
+            }
+            TrapKind::BlindingFlash => {
+                let dmg = self.rng.range(2, 5);
+                let stam = self.rng.range(18, 30);
+                if let Some(h) = party.members.get_mut(self.picker_idx) {
+                    h.hp = (h.hp - dmg).max(1);
+                    h.stamina = (h.stamina - stam).max(0);
+                    self.status_msg = format!(
+                        "TRAP! Blinding Flash stuns {} (-{dmg} HP, -{stam} Stamina)!",
+                        h.name
+                    );
+                }
+            }
+            TrapKind::AlarmBell => {
+                self.alarm_triggered = true;
+                self.status_msg =
+                    "TRAP! Alarm Bell clangs loudly — nearby monsters rush to ambush!".to_string();
+            }
         }
     }
 }

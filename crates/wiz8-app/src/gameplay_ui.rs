@@ -11,9 +11,10 @@ use crate::rpg_ui::{
 use wiz8_formats::nsf::NsfScript;
 use wiz8_render::ui2d::{Ui2dRenderer, UiDrawCall};
 use wiz8_rules::{
-    can_mix_recipe, find_rpc_for_nsf, AlchemyRecipe, AttributeKind, CombatOutcome, CombatState,
-    EquipmentSlot, FormationZone, LockpickOutcome, LockpickState, Party, PlannedAction,
-    QuestJournal, QuestStatus, SaveSlotMeta, SkillKind,
+    can_mix_recipe, compute_ambush_chance_pct, find_rpc_for_nsf, AlchemyRecipe, AttributeKind,
+    CampDuration, CombatOutcome, CombatState, EquipmentSlot, FormationZone, LockpickOutcome,
+    LockpickState, Party, PlannedAction, QuestJournal, QuestStatus, SaveSlotMeta, SkillKind,
+    ZoneSafety,
 };
 
 /// Active `.NSF` NPC dialogue state.
@@ -1297,12 +1298,19 @@ pub fn build_lockpick_modal<'a>(
     );
     Ui2dRenderer::push_text_shadow(draws, &assets.font_small, 72.0, 114.0, 1.0, COL_CREAM, &info);
 
-    let trap_col = if lock.trap_disarmed { COL_GREEN } else { COL_RED };
-    let trap_txt = format!(
-        "Trap: {} ({})",
-        lock.trap.label(),
-        if lock.trap_disarmed { "SAFE" } else { "ARMED - Press D to Disarm!" }
-    );
+    let (trap_col, trap_txt) = if !lock.trap_inspected {
+        (
+            COL_GOLD,
+            "Trap: ??? (Uninspected — Press I or click [Inspect] for +8 Disarm!)".to_string(),
+        )
+    } else if lock.trap_disarmed {
+        (COL_GREEN, format!("Trap: {} (SAFE / DISARMED)", lock.trap.label()))
+    } else {
+        (
+            COL_RED,
+            format!("Trap: {} — ARMED! ({})", lock.trap.label(), lock.trap.danger_hint()),
+        )
+    };
     Ui2dRenderer::push_text_shadow(draws, &assets.font_small, 72.0, 134.0, 1.0, trap_col, &trap_txt);
 
     // Visual Brass Tumbler Cylinder
@@ -1356,13 +1364,149 @@ pub fn build_lockpick_modal<'a>(
         );
     }
 
-    // Action footer
-    let footer = if lock.outcome == LockpickOutcome::Unlocked {
-        "UNLOCKED! Press Enter or Space to open!"
+    // Clickable action buttons (`y = 354..380`): [I] Inspect | [D] Disarm | [X] Force | [Esc] Leave
+    if lock.outcome == LockpickOutcome::Unlocked {
+        ui.push_panel(draws, 136.0, 354.0, 272.0, 26.0, [0.10, 0.26, 0.14, 0.94], COL_GREEN);
+        Ui2dRenderer::push_text_shadow(
+            draws,
+            &assets.font_small,
+            154.0,
+            361.0,
+            1.0,
+            COL_GREEN,
+            "UNLOCKED! Press Enter or Space to open!",
+        );
     } else {
-        "Keys 1-5 / Click Pin: Pick | D: Disarm Trap | X: Force Lock | Esc: Leave"
+        ui.push_panel(draws, 72.0, 354.0, 96.0, 26.0, COL_PANEL_BG, COL_CYAN);
+        Ui2dRenderer::push_text_shadow(draws, &assets.font_small, 82.0, 361.0, 1.0, COL_CYAN, "[I] Inspect");
+        ui.push_panel(draws, 174.0, 354.0, 96.0, 26.0, COL_PANEL_BG, COL_GREEN);
+        Ui2dRenderer::push_text_shadow(draws, &assets.font_small, 185.0, 361.0, 1.0, COL_GREEN, "[D] Disarm");
+        ui.push_panel(draws, 276.0, 354.0, 96.0, 26.0, COL_PANEL_BG, COL_GOLD);
+        Ui2dRenderer::push_text_shadow(draws, &assets.font_small, 290.0, 361.0, 1.0, COL_GOLD, "[X] Force");
+        ui.push_panel(draws, 378.0, 354.0, 94.0, 26.0, COL_PANEL_BG, COL_MUTED);
+        Ui2dRenderer::push_text_shadow(draws, &assets.font_small, 392.0, 361.0, 1.0, COL_MUTED, "[Esc] Exit");
+    }
+    Ui2dRenderer::push_text_shadow(
+        draws,
+        &assets.font_small,
+        72.0,
+        388.0,
+        1.0,
+        COL_MUTED,
+        "Keys 1-5 or click brass tumblers to set pins!",
+    );
+}
+
+/// Renders the **Camp & Rest** modal (`R` key or `[Rst]` Action Dock button) with Zone Safety & Ambush Risk.
+pub fn build_camp_modal<'a>(
+    draws: &mut Vec<UiDrawCall<'a>>,
+    ui: &'a Ui2dRenderer,
+    assets: &'a RpgUiAssets,
+    party: &Party,
+    safety: ZoneSafety,
+    time_label: &str,
+    nearest_enemy_dist: Option<f32>,
+    selected_row: usize,
+) {
+    ui.push_panel(draws, 46.0, 68.0, 452.0, 336.0, COL_PANEL_DARK, COL_GOLD);
+    Ui2dRenderer::push_text_shadow(
+        draws,
+        &assets.font_large,
+        152.0,
+        80.0,
+        1.0,
+        COL_GOLD,
+        "MAKE CAMP & REST",
+    );
+
+    let (safe_col, safe_txt) = match safety {
+        ZoneSafety::SafeHaven => (COL_GREEN, safety.label()),
+        ZoneSafety::Wilderness => (COL_GOLD, safety.label()),
+        ZoneSafety::HostileDungeon => (COL_RED, safety.label()),
     };
-    Ui2dRenderer::push_text_shadow(draws, &assets.font_small, 72.0, 358.0, 1.0, COL_CYAN, footer);
+    let meta = format!("Zone: {safe_txt}   |   Sky: {time_label}");
+    Ui2dRenderer::push_text_shadow(draws, &assets.font_small, 62.0, 110.0, 1.0, safe_col, &meta);
+
+    // Party status summary box
+    let total_hp: i32 = party.members.iter().map(|m| m.hp).sum();
+    let max_hp: i32 = party.members.iter().map(|m| m.max_hp).sum();
+    let total_sp: i32 = party.members.iter().map(|m| m.sp).sum();
+    let max_sp: i32 = party.members.iter().map(|m| m.max_sp).sum();
+    let total_stam: i32 = party.members.iter().map(|m| m.stamina).sum();
+    let max_stam: i32 = party.members.iter().map(|m| m.max_stamina).sum();
+    ui.push_panel(draws, 62.0, 132.0, 420.0, 44.0, COL_PANEL_BG, COL_BORDER);
+    let summary = format!(
+        "Party Vitals:  HP {total_hp}/{max_hp}   |   SP {total_sp}/{max_sp}   |   Stam {total_stam}/{max_stam}"
+    );
+    Ui2dRenderer::push_text_shadow(draws, &assets.font_small, 72.0, 140.0, 1.0, COL_CREAM, &summary);
+    let prox_note = match nearest_enemy_dist {
+        Some(d) if d < 1800.0 => "Warning: Hostiles very close! Ambush chance elevated (+22%).",
+        Some(d) if d < 3600.0 => "Caution: Wandering enemies detected nearby (+10% ambush).",
+        _ => "Perimeter quiet — standard zone ambush risk applies.",
+    };
+    Ui2dRenderer::push_text_shadow(draws, &assets.font_small, 72.0, 158.0, 1.0, COL_MUTED, prox_note);
+
+    // 3 Camp Duration Options (`y = 188..326`)
+    for (i, &dur) in CampDuration::ALL.iter().enumerate() {
+        let y = 188.0 + (i as f32) * 48.0;
+        let sel = i == selected_row;
+        let chance = compute_ambush_chance_pct(safety, dur, nearest_enemy_dist);
+        let bg = if sel { COL_HIGHLIGHT } else { [0.06, 0.06, 0.10, 0.88] };
+        let border = if sel { COL_GOLD } else { COL_BORDER };
+        ui.push_panel(draws, 62.0, y, 420.0, 40.0, bg, border);
+        let line1 = format!("[{}] {}", i + 1, dur.label());
+        Ui2dRenderer::push_text_shadow(
+            draws,
+            &assets.font_small,
+            72.0,
+            y + 6.0,
+            1.0,
+            if sel { COL_GOLD } else { COL_CREAM },
+            &line1,
+        );
+        let risk_col = if chance == 0 {
+            COL_GREEN
+        } else if chance <= 25 {
+            COL_GOLD
+        } else {
+            COL_RED
+        };
+        let line2 = format!("    Estimated Ambush Risk: {chance}%");
+        Ui2dRenderer::push_text_shadow(draws, &assets.font_small, 72.0, y + 22.0, 1.0, risk_col, &line2);
+    }
+
+    // Footer button: Break Camp
+    ui.push_panel(draws, 182.0, 344.0, 180.0, 26.0, COL_PANEL_BG, COL_BORDER);
+    Ui2dRenderer::push_text_shadow(
+        draws,
+        &assets.font_small,
+        208.0,
+        351.0,
+        1.0,
+        COL_CREAM,
+        "[Esc] Break Camp",
+    );
+    Ui2dRenderer::push_text_shadow(
+        draws,
+        &assets.font_small,
+        62.0,
+        380.0,
+        1.0,
+        COL_CYAN,
+        "Press 1-3, Enter, or Click a camp option to rest!",
+    );
+}
+
+/// Hit-tests the Camp & Rest modal: returns `Some(Some(dur))` for a rest option, `Some(None)` for Break Camp.
+pub fn hit_test_camp_modal(vx: f32, vy: f32) -> Option<Option<CampDuration>> {
+    if (62.0..=482.0).contains(&vx) && (188.0..=332.0).contains(&vy) {
+        let idx = ((vy - 188.0) / 48.0) as usize;
+        return CampDuration::ALL.get(idx).copied().map(Some);
+    }
+    if (182.0..=362.0).contains(&vx) && (344.0..=370.0).contains(&vy) {
+        return Some(None);
+    }
+    None
 }
 
 /// Renders the Skills & Manual Level-Up Point Allocation modal (`Z` key -> `WorldOverlay::Skills`).
