@@ -1,6 +1,7 @@
 //! Clean-room Wizardry 8 RPG ruleset: Races, Professions, Attributes,
 //! Inventory/Equipment, Phase-Based Combat, Save/Load, and 6-member Party management.
 
+pub mod alchemy;
 pub mod combat;
 pub mod formation;
 pub mod inventory;
@@ -13,6 +14,8 @@ pub mod rpc;
 pub mod save;
 pub mod skills;
 pub mod spells_cast;
+
+pub use alchemy::{can_mix_recipe, mix_alchemy_recipe, AlchemyRecipe};
 
 pub use combat::{
     CombatEnemy, CombatOutcome, CombatSpell, CombatState, EnemyAbility, PlannedAction,

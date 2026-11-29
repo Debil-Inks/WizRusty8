@@ -42,6 +42,7 @@ pub enum WorldOverlay {
     Lockpick,
     Combat,
     SaveManager,
+    Alchemy,
     Help,
 }
 
@@ -639,7 +640,7 @@ pub fn build_world_overlay_draws<'a>(
         ui.push_panel(&mut draws, 8.0, 6.0, 516.0, 22.0, [0.04, 0.04, 0.06, 0.78], COL_BORDER);
         let mode = if walk_mode { "WALK" } else { "FLY" };
         let bar = format!(
-            "{} [{}] {}g | F:Act Y:Form L:Quest V:Map K:Fight E:Inv H:Help",
+            "{} [{}] {}g | F:Act Y:Form X:Alch B:Book K:Fight E:Inv H:Help",
             level_name.rsplit('/').next().unwrap_or(level_name).trim_end_matches(".PVL"),
             mode,
             party.gold
@@ -741,7 +742,8 @@ pub fn build_world_overlay_draws<'a>(
         | WorldOverlay::Skills
         | WorldOverlay::Lockpick
         | WorldOverlay::Combat
-        | WorldOverlay::SaveManager => {}
+        | WorldOverlay::SaveManager
+        | WorldOverlay::Alchemy => {}
         WorldOverlay::Party => {
             build_party_modal(&mut draws, ui, assets, party, state);
         }

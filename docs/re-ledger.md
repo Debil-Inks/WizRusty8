@@ -223,6 +223,17 @@ All binary observations below were collected from the shipped GOG Windows instal
 - Verified across `ACID_VINE.MLS`, `CRAB.MLS`, `HIGARDI_MALE.MLS`, `SAVANT_TROOPER.MLS`, and `SPIDER.MLS`:
   - `IDLE`, `WALK`, `ATTACK_CLOSE` / `ATTACK_SWING` / `ATTACK_MELEE` / `ATTACK_THRUST`, `GET_HIT` (`crab_pain`), and `DIE` (`gib_03`) each reference independent `.MON` morph-target mesh files under `Data/Monsters/` with independent vertex/polygon topologies and frame counts.
 
+## Verified Class Specialty Item Categories (Milestone 14)
+
+### 29. `ITEMS.DBS` Instruments, Gadgets, Stix/Bombs, Potions, Powders & Scrolls
+- Verified counts & sample IDs directly against `Data/Databases/ITEMS.DBS`:
+  - `cat=13` (**29** Instruments): `#320 Pipes of Doom`, `#321 Chromatic Lyre`, `#324 Poet's Lute`, `#326 Angel's Tongue`, `#327 Siren's Wail`.
+  - `cat=14` (**53** Gadgets): `#683 Lightning Rod`, `#684 Jack in the Box`, `#685 Searchlight`, `#690 Forcefield Generator`.
+  - `cat=15` (**10** Stix/Bombs): `#100 Icicle Stix`, `#101 Fire Stix`, `#102 Rocket Stix`, `#429 Resurrection Powder`.
+  - `cat=16` (**24** Potions): `#264 Magic Nectar`, `#317 Pickmeup Potion`, `#335 Potion of Light Heal`, `#336 Potion of Mod. Heal`, `#337 Potion of Hv. Heal`.
+  - `cat=18` (**12** Powders): `#357 Devil Dust`, `#358 Faerie Dust`, `#360 Flash Powder`, `#364 Concussion Powder`.
+  - `cat=20` (**22** Scrolls): `#385 Scroll of Magic Missiles`, `#389 Scroll of Knock Knock`, `#390 Scroll of Freeze Flesh`, `#396 Scroll of Fireball`, `#408 Scroll of Heal All`.
+
 ## Open Unknowns for Future Milestones
 - `.PVL` placed triggers/switches/zone-portal geometry & automatic level transitions.
 - `.OCT` octree spatial partitioning & frustum/portal visibility culling.

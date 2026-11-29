@@ -11,9 +11,9 @@ use crate::rpg_ui::{
 use wiz8_formats::nsf::NsfScript;
 use wiz8_render::ui2d::{Ui2dRenderer, UiDrawCall};
 use wiz8_rules::{
-    find_rpc_for_nsf, AttributeKind, CombatOutcome, CombatState, EquipmentSlot, FormationZone,
-    LockpickOutcome, LockpickState, Party, PlannedAction, QuestJournal, QuestStatus, SaveSlotMeta,
-    SkillKind,
+    can_mix_recipe, find_rpc_for_nsf, AlchemyRecipe, AttributeKind, CombatOutcome, CombatState,
+    EquipmentSlot, FormationZone, LockpickOutcome, LockpickState, Party, PlannedAction,
+    QuestJournal, QuestStatus, SaveSlotMeta, SkillKind,
 };
 
 /// Active `.NSF` NPC dialogue state.
@@ -639,23 +639,26 @@ pub fn build_combat_modal<'a>(
         Ui2dRenderer::push_text_shadow(draws, &assets.font_small, 14.0, y + 2.0, 1.0, col, &row);
     }
 
-    // Clickable Action Button Strip (`y = 442..466`)
+    // Clickable Action Button Strip (`y = 442..466`, 7 compact buttons across x=12..342)
     let btns = [
-        (14.0, 50.0, "[A]Atk", COL_CREAM),
-        (67.0, 52.0, "[S]Spl", COL_CYAN),
-        (122.0, 52.0, "[D]Hel", COL_GREEN),
-        (177.0, 50.0, "[V]Def", COL_CREAM),
-        (230.0, 50.0, "[Q]Pot", COL_GOLD),
-        (283.0, 58.0, "[ENT]GO", COL_GREEN),
+        (12.0, 44.0, "A:Atk", COL_CREAM),
+        (58.0, 45.0, "S:Spl", COL_CYAN),
+        (105.0, 45.0, "D:Hel", COL_GREEN),
+        (152.0, 46.0, "F:Spc", [0.92, 0.56, 1.0, 1.0]),
+        (200.0, 44.0, "V:Def", COL_CREAM),
+        (246.0, 44.0, "Q:Pot", COL_GOLD),
+        (292.0, 50.0, "ENT:GO", COL_GREEN),
     ];
     for (bx, bw, lbl, col) in btns {
         let bg = if lbl.contains("GO") {
             [0.10, 0.24, 0.12, 0.95]
+        } else if lbl.contains("Spc") {
+            [0.18, 0.08, 0.22, 0.94]
         } else {
             [0.09, 0.08, 0.12, 0.92]
         };
         ui.push_panel(draws, bx, 442.0, bw, 24.0, bg, col);
-        Ui2dRenderer::push_text_shadow(draws, &assets.font_small, bx + 4.0, 448.0, 1.0, col, lbl);
+        Ui2dRenderer::push_text_shadow(draws, &assets.font_small, bx + 3.0, 448.0, 1.0, col, lbl);
     }
 
     // 3b. Right Top: Interactive 5-Zone Formation Mini-Wheel (`x = 346..520, y = 268..356`)
@@ -906,6 +909,112 @@ pub fn build_formation_modal<'a>(
             COL_CREAM,
             t,
         );
+    }
+}
+
+/// Renders the **Alchemy Mixing Bench & Class Specialty Kit** modal (`X` key).
+pub fn build_alchemy_modal<'a>(
+    draws: &mut Vec<UiDrawCall<'a>>,
+    ui: &'a Ui2dRenderer,
+    assets: &'a RpgUiAssets,
+    party: &Party,
+    selected_recipe: usize,
+) {
+    ui.push_panel(draws, 16.0, 36.0, 512.0, 428.0, COL_PANEL_DARK, COL_GOLD);
+    Ui2dRenderer::push_text_shadow(
+        draws,
+        &assets.font_large,
+        28.0,
+        45.0,
+        1.0,
+        COL_GOLD,
+        "ALCHEMY MIXING BENCH & SPECIALTY GEAR",
+    );
+    Ui2dRenderer::push_text_shadow(
+        draws,
+        &assets.font_small,
+        28.0,
+        66.0,
+        1.0,
+        COL_CYAN,
+        "Up/Dn Select | Enter or Click Recipe to MIX | [F] in Combat uses Songs/Gadgets/Bombs/Scrolls",
+    );
+
+    // Top panel: 6 Alchemy Recipes (`y = 84..274`)
+    ui.push_panel(draws, 24.0, 82.0, 496.0, 198.0, COL_PANEL_BG, COL_BORDER);
+    for (i, &recipe) in AlchemyRecipe::ALL.iter().enumerate() {
+        let y = 88.0 + (i as f32) * 31.0;
+        let sel = i == selected_recipe;
+        let ready = can_mix_recipe(party, recipe);
+        if sel {
+            draws.push(ui.rect(28.0, y - 2.0, 488.0, 28.0, COL_HIGHLIGHT));
+        }
+        if let Some(icon) = assets.item_icon_for(recipe.name(), recipe.output_category()) {
+            draws.push(UiDrawCall::sprite(icon, 32.0, y + 2.0, 20.0, 20.0));
+        }
+        let line1 = format!(
+            "{} {}. {}",
+            if sel { ">" } else { " " },
+            i + 1,
+            recipe.name()
+        );
+        Ui2dRenderer::push_text_shadow(
+            draws,
+            &assets.font_small,
+            56.0,
+            y,
+            1.0,
+            if sel { COL_GOLD } else { COL_CREAM },
+            &line1,
+        );
+        let line2 = format!("      Needs: {}", recipe.ingredients_hint());
+        Ui2dRenderer::push_text_shadow(draws, &assets.font_small, 56.0, y + 13.0, 1.0, COL_MUTED, &line2);
+
+        let badge = if ready { "[MIX]" } else { "[NEED]" };
+        let bcol = if ready { COL_GREEN } else { COL_MUTED };
+        ui.push_panel(draws, 444.0, y + 2.0, 66.0, 22.0, COL_PANEL_DARK, bcol);
+        Ui2dRenderer::push_text_shadow(draws, &assets.font_small, 454.0, y + 7.0, 1.0, bcol, badge);
+    }
+
+    // Bottom panel: Current Party Potions, Powders, Instruments, Gadgets, Bombs & Scrolls
+    ui.push_panel(draws, 24.0, 286.0, 496.0, 168.0, COL_PANEL_BG, COL_BORDER);
+    Ui2dRenderer::push_text_shadow(
+        draws,
+        &assets.font_small,
+        32.0,
+        294.0,
+        1.0,
+        COL_GOLD,
+        "PACK REAGENTS, INSTRUMENTS, GADGETS, BOMBS & SCROLLS:",
+    );
+    let specials: Vec<&wiz8_rules::InventoryItem> = party
+        .backpack
+        .iter()
+        .filter(|it| it.is_consumable_heal() || it.is_combat_special())
+        .collect();
+    if specials.is_empty() {
+        Ui2dRenderer::push_text_shadow(
+            draws,
+            &assets.font_small,
+            32.0,
+            318.0,
+            1.0,
+            COL_MUTED,
+            "(No reagents or specialty items — loot chests, win battles, or buy in Shop [J]!)",
+        );
+    } else {
+        for (row, it) in specials.iter().take(7).enumerate() {
+            let y = 312.0 + (row as f32) * 19.5;
+            if let Some(icon) = assets.item_icon_for(&it.name, it.category) {
+                draws.push(UiDrawCall::sprite(icon, 32.0, y - 1.0, 16.0, 16.0));
+            }
+            let line = format!(
+                "{:<26}  {}",
+                it.name.chars().take(25).collect::<String>(),
+                it.stat_summary()
+            );
+            Ui2dRenderer::push_text_shadow(draws, &assets.font_small, 54.0, y, 1.0, COL_CREAM, &line);
+        }
     }
 }
 

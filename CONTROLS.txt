@@ -1,5 +1,5 @@
 ====================================================================
-  WizRusty8 — Controls & Launch Guide (Milestone 13)
+  WizRusty8 — Controls & Launch Guide (Milestone 14)
 ====================================================================
 
 LAUNCH COMMANDS (PowerShell in d:\AntigravityFolder\Wizardry8Redo)
@@ -64,6 +64,8 @@ PARTY CREATION CONTROLS (6-HERO ROSTER BUILDER)
 
 MILESTONE 4–10 GAMEPLAY: FORMATION, 3D COMBAT, SKILLS, QUESTS, LOCKS & SHOPS
 --------------------------------------------------------------------
+  X                    Open Alchemy Mixing Bench (Mix potions & powders into
+                       Mod/Hv Heal, Magic Nectar +SP, Fire/Icicle Stix & Resurrect!)
   Y                    Open 5-Zone Party Formation Wheel (1-6 Hero, Click
                        Zone or W:Front A:Left D:Right S:Center X:Rear)
   Z                    Open Skills & Level-Up Sheet (1-6 Hero, Click or
@@ -101,7 +103,9 @@ LIVE 3D PHASE-BASED COMBAT CONTROLS (WHEN IN COMBAT)
   S (or [S]Spl)        Cycle Offensive/Control Spells (Energy Blast, Frost,
                        Acid Splash [Poison], Magic Missiles, Fireball,
                        Sleep, Paralyze)
-  D (or [D]Hel)        Cycle Support Spells (Heal Wounds, Bless, Cure Poison)
+  D (or D:Hel)         Cycle Support Spells (Heal Wounds, Bless, Cure Poison)
+  F (or F:Spc)         Class Special: Play Bard Instrument (cat=13), fire
+                       Gadgeteer Gadget (cat=14), or use Bomb/Stix/Powder/Scroll!
   + / - (Left / Right) Adjust Spell Power Level 1..7 (scales SP & potency!)
   V (or [V]Def)        Order Hero: Defend (+6 AC for the round)
   Q (or [Q]Pot)        Order Hero: Drink Healing Potion from backpack

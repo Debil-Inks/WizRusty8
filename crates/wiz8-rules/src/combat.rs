@@ -5,7 +5,7 @@
 use crate::formation::{EnemyRange, FormationZone, WeaponRange};
 use crate::inventory::InventoryItem;
 use crate::party::Party;
-use crate::professions::SpellSchool;
+use crate::professions::{Profession, SpellSchool};
 use crate::skills::SkillKind;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -156,6 +156,7 @@ impl CombatSpell {
 pub enum PlannedAction {
     Attack { target: usize },
     CastSpell { spell: CombatSpell, power: u8, target: usize },
+    UseSpecial { target: usize },
     Defend,
     UsePotion,
     Flee,
@@ -168,6 +169,7 @@ impl PlannedAction {
             Self::CastSpell { spell, power, .. } => {
                 format!("{} PL{} ({}SP)", spell.name(), power, spell.sp_cost(power))
             }
+            Self::UseSpecial { .. } => "Special (Song/Item)".to_string(),
             Self::Defend => "Defend (+AC)".to_string(),
             Self::UsePotion => "Use Potion".to_string(),
             Self::Flee => "Flee".to_string(),
@@ -534,16 +536,188 @@ impl CombatState {
                             party.backpack.iter().position(|it| it.is_consumable_heal())
                         {
                             let item = party.backpack.remove(p_idx);
+                            let (hp_amt, sp_amt, stm_amt) = item.potion_restore_amounts();
                             let h = &mut party.members[idx];
-                            let heal = 25.min(h.max_hp - h.hp);
-                            h.hp += heal;
+                            let hp_g = hp_amt.min(h.max_hp - h.hp).max(0);
+                            let sp_g = sp_amt.min(h.max_sp - h.sp).max(0);
+                            let stm_g = stm_amt.min(h.max_stamina - h.stamina).max(0);
+                            h.hp += hp_g;
+                            h.sp += sp_g;
+                            h.stamina += stm_g;
                             h.status = None;
                             let name = h.name.clone();
-                            self.push_log(format!("{name} drinks {} (+{heal} HP).", item.name));
+                            let effect = if sp_g > 0 {
+                                format!("+{sp_g} SP")
+                            } else if stm_g > 0 {
+                                format!("+{stm_g} STM")
+                            } else {
+                                format!("+{hp_g} HP")
+                            };
+                            self.push_log(format!("{name} drinks {} ({effect}).", item.name));
                             fx.magic_sfx = true;
                         } else {
                             let name = party.members[idx].name.clone();
-                            self.push_log(format!("{name} has no healing potions left!"));
+                            self.push_log(format!("{name} has no potions left!"));
+                        }
+                    }
+                    PlannedAction::UseSpecial { target } => {
+                        let hero_prof = party.members[idx].profession;
+                        let hero_name = party.members[idx].name.clone();
+                        let hero_lvl = party.members[idx].level as i32;
+
+                        // 1. Bard reusable Musical Instrument (`cat=13`) using Stamina!
+                        if hero_prof == Profession::Bard {
+                            if let Some(inst) = party.backpack.iter().find(|i| i.is_instrument()).cloned() {
+                                if party.members[idx].stamina >= 12 {
+                                    party.members[idx].stamina -= 12;
+                                    party.members[idx].skills.practice(SkillKind::Wizardry, 1);
+                                    fx.magic_sfx = true;
+                                    let low = inst.name.to_ascii_lowercase();
+                                    if low.contains("lute") {
+                                        fx.spell_vfx_color = Some([0.82, 0.48, 1.0]);
+                                        let mut slept = 0;
+                                        for e in &mut self.enemies {
+                                            if e.is_alive() && self.rng.range(1, 100) <= 68 + hero_lvl * 3 {
+                                                e.status = Some((StatusEffect::Asleep, 2));
+                                                slept += 1;
+                                            }
+                                        }
+                                        self.push_log(format!(
+                                            "{hero_name} plays {}: Lullaby puts {slept} foe(s) to SLEEP!",
+                                            inst.name
+                                        ));
+                                    } else if low.contains("lyre") || low.contains("angel") || low.contains("dulcimer") {
+                                        fx.spell_vfx_color = Some([1.0, 0.88, 0.38]);
+                                        self.blessed_rounds = 4;
+                                        for m in &mut party.members {
+                                            if m.hp > 0 {
+                                                m.hp = (m.hp + 12 + hero_lvl * 2).min(m.max_hp);
+                                            }
+                                        }
+                                        self.push_log(format!(
+                                            "{hero_name} plays {}: Party BLESSED & healed!",
+                                            inst.name
+                                        ));
+                                    } else {
+                                        fx.spell_vfx_color = Some([0.46, 0.84, 1.0]);
+                                        let dmg = self.rng.range(10, 18) + hero_lvl * 2;
+                                        let mut hits = 0;
+                                        for e in &mut self.enemies {
+                                            if e.is_alive() {
+                                                e.hp = (e.hp - dmg).max(0);
+                                                hits += 1;
+                                            }
+                                        }
+                                        self.push_log(format!(
+                                            "{hero_name} plays {}: Sonic blast ({dmg} dmg to {hits} foes)!",
+                                            inst.name
+                                        ));
+                                    }
+                                    continue;
+                                }
+                            }
+                        }
+
+                        // 2. Gadgeteer reusable Gadget (`cat=14`) using Stamina!
+                        if hero_prof == Profession::Gadgeteer {
+                            if let Some(gad) = party.backpack.iter().find(|i| i.is_gadget()).cloned() {
+                                if party.members[idx].stamina >= 14 {
+                                    party.members[idx].stamina -= 14;
+                                    party.members[idx].skills.practice(SkillKind::LocksAndTraps, 1);
+                                    fx.magic_sfx = true;
+                                    fx.spell_vfx_color = Some([0.45, 0.90, 1.0]);
+                                    let dmg = self.rng.range(12, 22) + hero_lvl * 2;
+                                    let mut hits = 0;
+                                    for e in &mut self.enemies {
+                                        if e.is_alive() {
+                                            e.hp = (e.hp - dmg).max(0);
+                                            if e.is_alive() && self.rng.range(1, 100) <= 35 {
+                                                e.status = Some((StatusEffect::Paralyzed, 1));
+                                            }
+                                            hits += 1;
+                                        }
+                                    }
+                                    self.push_log(format!(
+                                        "{hero_name} fires {}: Shockwave deals {dmg} dmg to {hits} foe(s)!",
+                                        gad.name
+                                    ));
+                                    continue;
+                                }
+                            }
+                        }
+
+                        // 3. Any Hero: Usable Bomb/Stix (`cat=15`), Scroll (`cat=20`), or Powder (`cat=18`)!
+                        if let Some(sp_idx) = party
+                            .backpack
+                            .iter()
+                            .position(|i| i.is_bomb_or_stix() || i.is_scroll() || i.is_powder())
+                        {
+                            let item = party.backpack.remove(sp_idx);
+                            let low = item.name.to_ascii_lowercase();
+                            fx.magic_sfx = true;
+                            if low.contains("resurrect") {
+                                fx.spell_vfx_color = Some([1.0, 0.92, 0.45]);
+                                if let Some(ko) = party.members.iter_mut().find(|m| m.hp <= 0) {
+                                    ko.hp = (ko.max_hp / 2).max(10);
+                                    let kn = ko.name.clone();
+                                    self.push_log(format!("{hero_name} uses {}: {kn} is REVIVED!", item.name));
+                                } else {
+                                    self.push_log(format!("{hero_name} uses {} — all heroes stand!", item.name));
+                                }
+                            } else if low.contains("heal") {
+                                fx.spell_vfx_color = Some([1.0, 0.88, 0.38]);
+                                for m in &mut party.members {
+                                    if m.hp > 0 {
+                                        m.hp = (m.hp + 30).min(m.max_hp);
+                                    }
+                                }
+                                self.push_log(format!("{hero_name} reads {}: Entire party healed +30 HP!", item.name));
+                            } else if low.contains("faerie") || low.contains("flash") || low.contains("terror") || low.contains("slow") {
+                                fx.spell_vfx_color = Some([0.82, 0.48, 1.0]);
+                                let mut cnt = 0;
+                                for e in &mut self.enemies {
+                                    if e.is_alive() && self.rng.range(1, 100) <= 70 {
+                                        e.status = Some((StatusEffect::Asleep, 2));
+                                        cnt += 1;
+                                    }
+                                }
+                                self.push_log(format!("{hero_name} uses {}: {cnt} foe(s) incapacitated!", item.name));
+                            } else if low.contains("icicle") || low.contains("freeze") {
+                                fx.spell_vfx_color = Some([0.38, 0.78, 1.0]);
+                                let dmg = self.rng.range(14, 24);
+                                let mut hits = 0;
+                                for e in &mut self.enemies {
+                                    if e.is_alive() {
+                                        e.hp = (e.hp - dmg).max(0);
+                                        if e.is_alive() && self.rng.range(1, 100) <= 40 {
+                                            e.status = Some((StatusEffect::Paralyzed, 1));
+                                        }
+                                        hits += 1;
+                                    }
+                                }
+                                self.push_log(format!("{hero_name} unleashes {}: {dmg} frost dmg to {hits} foe(s)!", item.name));
+                            } else if low.contains("fire") || low.contains("rocket") || low.contains("whipping") {
+                                fx.spell_vfx_color = Some([1.0, 0.45, 0.12]);
+                                let dmg = self.rng.range(16, 28);
+                                let mut hits = 0;
+                                for e in &mut self.enemies {
+                                    if e.is_alive() {
+                                        e.hp = (e.hp - dmg).max(0);
+                                        hits += 1;
+                                    }
+                                }
+                                self.push_log(format!("{hero_name} unleashes {}: {dmg} fire dmg to {hits} foe(s)!", item.name));
+                            } else if let Some(ti) = self.resolve_enemy_target(target) {
+                                fx.spell_vfx_color = Some([0.52, 0.84, 1.0]);
+                                let dmg = self.rng.range(14, 24);
+                                let ename = self.enemies[ti].name.clone();
+                                self.enemies[ti].hp = (self.enemies[ti].hp - dmg).max(0);
+                                self.push_log(format!("{hero_name} uses {} on {ename} for {dmg} dmg!", item.name));
+                            }
+                        } else {
+                            self.push_log(format!(
+                                "{hero_name} has no instrument/gadget/bomb/scroll ready!"
+                            ));
                         }
                     }
                     PlannedAction::CastSpell {

@@ -555,6 +555,58 @@ impl Party {
                     price: 450,
                     weight_tenths: 20,
                 },
+                InventoryItem {
+                    item_id: 324,
+                    name: "Poet's Lute".to_string(),
+                    category: 13,
+                    range: 2,
+                    initiative: 0,
+                    to_hit: 0,
+                    min_damage: 0,
+                    max_damage: 0,
+                    armor_class: 0,
+                    price: 100,
+                    weight_tenths: 30,
+                },
+                InventoryItem {
+                    item_id: 101,
+                    name: "Fire Stix".to_string(),
+                    category: 15,
+                    range: 2,
+                    initiative: 4,
+                    to_hit: 0,
+                    min_damage: 14,
+                    max_damage: 24,
+                    armor_class: 0,
+                    price: 200,
+                    weight_tenths: 4,
+                },
+                InventoryItem {
+                    item_id: 358,
+                    name: "Faerie Dust".to_string(),
+                    category: 18,
+                    range: 2,
+                    initiative: 0,
+                    to_hit: 0,
+                    min_damage: 0,
+                    max_damage: 0,
+                    armor_class: 0,
+                    price: 35,
+                    weight_tenths: 2,
+                },
+                InventoryItem {
+                    item_id: 396,
+                    name: "Scroll of Fireball".to_string(),
+                    category: 20,
+                    range: 3,
+                    initiative: 0,
+                    to_hit: 0,
+                    min_damage: 0,
+                    max_damage: 0,
+                    armor_class: 0,
+                    price: 1000,
+                    weight_tenths: 2,
+                },
             ],
         }
     }
@@ -580,10 +632,23 @@ impl Party {
         }
         if self.backpack[bp_idx].is_consumable_heal() {
             let item = self.backpack.remove(bp_idx);
+            let (hp_amt, sp_amt, stm_amt) = item.potion_restore_amounts();
             let h = &mut self.members[hero_idx];
-            let gained = 25.min(h.max_hp - h.hp);
-            h.hp += gained;
-            return Some(format!("{} used {} (+{gained} HP)", h.name, item.name));
+            let hp_g = hp_amt.min(h.max_hp - h.hp).max(0);
+            let sp_g = sp_amt.min(h.max_sp - h.sp).max(0);
+            let stm_g = stm_amt.min(h.max_stamina - h.stamina).max(0);
+            h.hp += hp_g;
+            h.sp += sp_g;
+            h.stamina += stm_g;
+            h.status = None;
+            let eff = if sp_g > 0 {
+                format!("+{sp_g} SP")
+            } else if stm_g > 0 {
+                format!("+{stm_g} STM")
+            } else {
+                format!("+{hp_g} HP")
+            };
+            return Some(format!("{} used {} ({eff})", h.name, item.name));
         }
         let slot: EquipmentSlot = self.backpack[bp_idx].target_slot()?;
         let item = self.backpack.remove(bp_idx);
@@ -759,6 +824,45 @@ mod tests {
         buffs.tick(301.0);
         assert_eq!(buffs.party_ac_bonus(), 0);
         assert!(!buffs.is_light_active());
+    }
+
+    #[test]
+    fn alchemy_mixing_and_bard_special_work() {
+        use crate::alchemy::{can_mix_recipe, mix_alchemy_recipe, AlchemyRecipe};
+        use crate::combat::PlannedAction;
+        use crate::formation::EnemyRange;
+        let mut party = Party::default_starter();
+        // Starter pack has 2x Potion of Light Heal + Faerie Dust -> can mix Mod. Heal or Magic Nectar!
+        assert!(can_mix_recipe(&party, AlchemyRecipe::ModerateHeal));
+        assert!(can_mix_recipe(&party, AlchemyRecipe::MagicNectar));
+        let msg = mix_alchemy_recipe(&mut party, AlchemyRecipe::MagicNectar).expect("mix nectar");
+        assert!(msg.contains("Magic Nectar"));
+        assert!(party.backpack.iter().any(|i| i.name == "Magic Nectar"));
+
+        // Sera (slot 3, Bard) has Poet's Lute and uses UseSpecial in combat!
+        let foes = vec![CombatEnemy {
+            name: "Wolf Spider".to_string(),
+            scene_actor_idx: None,
+            level: 3,
+            hp: 40,
+            max_hp: 40,
+            armor_class: 10,
+            min_dmg: 2,
+            max_dmg: 4,
+            attack_rating: 8,
+            swings: 1,
+            speed: 20,
+            xp_reward: 200,
+            gold_reward: 20,
+            range: EnemyRange::Close,
+            ability: None,
+            status: None,
+        }];
+        let mut combat = CombatState::start(&party, foes, Vec::new(), 777);
+        combat.planned[3] = PlannedAction::UseSpecial { target: 0 };
+        let fx = combat.execute_round(&mut party);
+        assert!(fx.magic_sfx);
+        assert!(combat.log.iter().any(|l| l.contains("Poet's Lute")));
     }
 
     #[test]

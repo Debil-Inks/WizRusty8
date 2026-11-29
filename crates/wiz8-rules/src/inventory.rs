@@ -89,11 +89,57 @@ impl InventoryItem {
         self.category == 23 || self.name.to_ascii_lowercase().contains("key")
     }
 
+    pub fn is_instrument(&self) -> bool {
+        self.category == 13
+    }
+
+    pub fn is_gadget(&self) -> bool {
+        self.category == 14
+    }
+
+    pub fn is_bomb_or_stix(&self) -> bool {
+        self.category == 15
+    }
+
+    pub fn is_powder(&self) -> bool {
+        self.category == 18
+    }
+
+    pub fn is_scroll(&self) -> bool {
+        self.category == 20
+    }
+
+    pub fn is_combat_special(&self) -> bool {
+        matches!(self.category, 13 | 14 | 15 | 18 | 20)
+    }
+
     pub fn is_consumable_heal(&self) -> bool {
         let lower = self.name.to_ascii_lowercase();
-        (self.category == 16 && (lower.contains("heal") || lower.contains("cure") || lower.contains("restor") || lower.contains("potion")))
+        (self.category == 16
+            && (lower.contains("heal")
+                || lower.contains("cure")
+                || lower.contains("restor")
+                || lower.contains("nectar")
+                || lower.contains("pickmeup")
+                || lower.contains("potion")))
             || lower.contains("heal potion")
             || lower.contains("potion of light heal")
+    }
+
+    /// Returns `(hp_restore, sp_restore, stamina_restore)` for drinkable potions/elixirs.
+    pub fn potion_restore_amounts(&self) -> (i32, i32, i32) {
+        let l = self.name.to_ascii_lowercase();
+        if l.contains("nectar") {
+            (0, 25, 0)
+        } else if l.contains("pickmeup") {
+            (0, 0, 80)
+        } else if l.contains("hv. heal") || l.contains("heavy") {
+            (130, 0, 0)
+        } else if l.contains("mod. heal") || l.contains("moderate") {
+            (65, 0, 0)
+        } else {
+            (30, 0, 0)
+        }
     }
 
     pub fn effective_damage(&self) -> (u8, u8) {
@@ -122,8 +168,25 @@ impl InventoryItem {
             format!("AC {:+}", self.armor_class)
         } else if self.is_key() {
             "KEY".to_string()
+        } else if self.is_instrument() {
+            "BARD SONG".to_string()
+        } else if self.is_gadget() {
+            "GADGET".to_string()
+        } else if self.is_bomb_or_stix() {
+            "BOMB/STIX".to_string()
+        } else if self.is_powder() {
+            "POWDER".to_string()
+        } else if self.is_scroll() {
+            "SCROLL".to_string()
         } else if self.is_consumable_heal() {
-            "HEAL +30 HP".to_string()
+            let (hp, sp, stm) = self.potion_restore_amounts();
+            if sp > 0 {
+                format!("+{sp} SP")
+            } else if stm > 0 {
+                format!("+{stm} STM")
+            } else {
+                format!("HEAL +{hp} HP")
+            }
         } else {
             format!("{}g", self.price)
         }
