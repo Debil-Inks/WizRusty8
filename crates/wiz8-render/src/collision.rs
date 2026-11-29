@@ -1,0 +1,233 @@
+use glam::Vec3;
+use std::collections::HashMap;
+use wiz8_formats::pvl::PvlLevel;
+
+/// Verified Wizardry 8 scale is 500 world units = 1 meter (`_DAT_005ebc40`).
+pub const EYE_HEIGHT: f32 = 825.0; // 1.65 m
+pub const PLAYER_RADIUS: f32 = 240.0; // 0.48 m
+pub const MAX_STEP_UP: f32 = 420.0; // 0.84 m
+pub const GRAVITY: f32 = 4900.0; // 9.8 m/s^2
+pub const JUMP_VELOCITY: f32 = 1750.0;
+
+const CELL_SIZE: f32 = 1500.0; // 3 m spatial hash grid cell
+
+#[derive(Clone, Copy)]
+struct ColTri {
+    v0: Vec3,
+    v1: Vec3,
+    v2: Vec3,
+    normal: Vec3,
+    min_y: f32,
+    max_y: f32,
+}
+
+/// Fast 2D XZ spatial-grid triangle collider built from a `.PVL` level's meshes.
+pub struct LevelCollider {
+    tris: Vec<ColTri>,
+    grid: HashMap<(i32, i32), Vec<u32>>,
+}
+
+impl LevelCollider {
+    pub fn build(level: &PvlLevel) -> Self {
+        let est = level.total_triangles();
+        let mut tris = Vec::with_capacity(est);
+        let mut grid: HashMap<(i32, i32), Vec<u32>> = HashMap::new();
+
+        for mesh in &level.meshes {
+            let nv = mesh.positions.len();
+            for v_idx in &mesh.poly_vert_indices {
+                if v_idx.iter().any(|&i| i < 0 || (i as usize) >= nv) {
+                    continue;
+                }
+                let v0 = Vec3::from_array(mesh.positions[v_idx[0] as usize]);
+                let v1 = Vec3::from_array(mesh.positions[v_idx[1] as usize]);
+                let v2 = Vec3::from_array(mesh.positions[v_idx[2] as usize]);
+                if !v0.is_finite() || !v1.is_finite() || !v2.is_finite() {
+                    continue;
+                }
+                let cross = (v1 - v0).cross(v2 - v0);
+                let len_sq = cross.length_squared();
+                if len_sq < 1e-4 {
+                    continue;
+                }
+                let normal = cross / len_sq.sqrt();
+                let min_x = v0.x.min(v1.x).min(v2.x);
+                let max_x = v0.x.max(v1.x).max(v2.x);
+                let min_y = v0.y.min(v1.y).min(v2.y);
+                let max_y = v0.y.max(v1.y).max(v2.y);
+                let min_z = v0.z.min(v1.z).min(v2.z);
+                let max_z = v0.z.max(v1.z).max(v2.z);
+
+                let tri_id = tris.len() as u32;
+                tris.push(ColTri {
+                    v0,
+                    v1,
+                    v2,
+                    normal,
+                    min_y,
+                    max_y,
+                });
+
+                let cx0 = (min_x / CELL_SIZE).floor() as i32;
+                let cx1 = (max_x / CELL_SIZE).floor() as i32;
+                let cz0 = (min_z / CELL_SIZE).floor() as i32;
+                let cz1 = (max_z / CELL_SIZE).floor() as i32;
+                // Guard against giant skybox/enclosure triangles flooding thousands of cells
+                if (cx1 - cx0) * (cz1 - cz0) > 64 {
+                    continue;
+                }
+                for cx in cx0..=cx1 {
+                    for cz in cz0..=cz1 {
+                        grid.entry((cx, cz)).or_default().push(tri_id);
+                    }
+                }
+            }
+        }
+
+        Self { tris, grid }
+    }
+
+    /// Finds the highest walkable floor triangle surface directly beneath `(x, max_y, z)`.
+    /// Considers triangles with `|normal.y| >= 0.55` (up to ~56° slope, double-sided).
+    pub fn ground_height_at(&self, x: f32, z: f32, max_y: f32) -> Option<f32> {
+        let cx = (x / CELL_SIZE).floor() as i32;
+        let cz = (z / CELL_SIZE).floor() as i32;
+        let cell = self.grid.get(&(cx, cz))?;
+
+        let mut best_y = f32::NEG_INFINITY;
+        for &tid in cell {
+            let tri = &self.tris[tid as usize];
+            if tri.normal.y.abs() < 0.55 || tri.min_y > max_y {
+                continue;
+            }
+            if let Some(hit_y) = vertical_ray_hit_tri(x, z, tri) {
+                if hit_y <= max_y && hit_y > best_y {
+                    best_y = hit_y;
+                }
+            }
+        }
+
+        best_y.is_finite().then_some(best_y)
+    }
+
+    /// Resolves horizontal movement `(old_feet -> desired_feet)` against steep wall triangles
+    /// using iterative closest-point pushout so the player slides smoothly along walls.
+    pub fn slide_horizontal(&self, feet_pos: Vec3, desired_feet: Vec3, radius: f32) -> Vec3 {
+        let mut pos = desired_feet;
+        let body_min_y = pos.y + MAX_STEP_UP * 0.65;
+        let body_max_y = pos.y + EYE_HEIGHT;
+        let r_sq = radius * radius;
+
+        let cx0 = ((pos.x - radius) / CELL_SIZE).floor() as i32;
+        let cx1 = ((pos.x + radius) / CELL_SIZE).floor() as i32;
+        let cz0 = ((pos.z - radius) / CELL_SIZE).floor() as i32;
+        let cz1 = ((pos.z + radius) / CELL_SIZE).floor() as i32;
+
+        // 2 iterations handles corners cleanly
+        for _ in 0..2 {
+            let center = Vec3::new(pos.x, (body_min_y + body_max_y) * 0.5, pos.z);
+            for cx in cx0..=cx1 {
+                for cz in cz0..=cz1 {
+                    let Some(cell) = self.grid.get(&(cx, cz)) else {
+                        continue;
+                    };
+                    for &tid in cell {
+                        let tri = &self.tris[tid as usize];
+                        // Skip walkable floors & ceilings above head
+                        if tri.normal.y.abs() >= 0.55
+                            || tri.max_y < body_min_y
+                            || tri.min_y > body_max_y
+                        {
+                            continue;
+                        }
+                        let closest = closest_point_on_triangle(center, tri.v0, tri.v1, tri.v2);
+                        let dx = pos.x - closest.x;
+                        let dz = pos.z - closest.z;
+                        let dist_sq = dx * dx + dz * dz;
+                        if dist_sq < r_sq && dist_sq > 1e-6 {
+                            let dist = dist_sq.sqrt();
+                            let push = radius - dist;
+                            pos.x += (dx / dist) * push;
+                            pos.z += (dz / dist) * push;
+                        }
+                    }
+                }
+            }
+        }
+
+        // Prevent massive single-frame teleport on degenerate geometry
+        let delta = Vec3::new(pos.x - feet_pos.x, 0.0, pos.z - feet_pos.z);
+        if delta.length() > (desired_feet - feet_pos).length() + radius * 1.5 {
+            feet_pos
+        } else {
+            pos
+        }
+    }
+}
+
+fn vertical_ray_hit_tri(x: f32, z: f32, tri: &ColTri) -> Option<f32> {
+    let ax = tri.v0.x;
+    let az = tri.v0.z;
+    let bx = tri.v1.x - ax;
+    let bz = tri.v1.z - az;
+    let cx = tri.v2.x - ax;
+    let cz = tri.v2.z - az;
+    let det = bx * cz - bz * cx;
+    if det.abs() < 1e-6 {
+        return None;
+    }
+    let inv = 1.0 / det;
+    let px = x - ax;
+    let pz = z - az;
+    let u = (px * cz - pz * cx) * inv;
+    if !(-1e-4..=1.0001).contains(&u) {
+        return None;
+    }
+    let v = (bx * pz - bz * px) * inv;
+    if v < -1e-4 || u + v > 1.0001 {
+        return None;
+    }
+    Some(tri.v0.y + u * (tri.v1.y - tri.v0.y) + v * (tri.v2.y - tri.v0.y))
+}
+
+fn closest_point_on_triangle(p: Vec3, a: Vec3, b: Vec3, c: Vec3) -> Vec3 {
+    let ab = b - a;
+    let ac = c - a;
+    let ap = p - a;
+    let d1 = ab.dot(ap);
+    let d2 = ac.dot(ap);
+    if d1 <= 0.0 && d2 <= 0.0 {
+        return a;
+    }
+    let bp = p - b;
+    let d3 = ab.dot(bp);
+    let d4 = ac.dot(bp);
+    if d3 >= 0.0 && d4 <= d3 {
+        return b;
+    }
+    let vc = d1 * d4 - d3 * d2;
+    if vc <= 0.0 && d1 >= 0.0 && d3 <= 0.0 {
+        let v = d1 / (d1 - d3);
+        return a + ab * v;
+    }
+    let cp = p - c;
+    let d5 = ab.dot(cp);
+    let d6 = ac.dot(cp);
+    if d6 >= 0.0 && d5 <= d6 {
+        return c;
+    }
+    let vb = d5 * d2 - d1 * d6;
+    if vb <= 0.0 && d2 >= 0.0 && d6 <= 0.0 {
+        let w = d2 / (d2 - d6);
+        return a + ac * w;
+    }
+    let va = d3 * d6 - d5 * d4;
+    if va <= 0.0 && (d4 - d3) >= 0.0 && (d5 - d6) >= 0.0 {
+        let w = (d4 - d3) / ((d4 - d3) + (d5 - d6));
+        return b + (c - b) * w;
+    }
+    let denom = 1.0 / (va + vb + vc);
+    let v = vb * denom;
+    let w = vc * denom;
+    a + ab * v + ac * w
+}

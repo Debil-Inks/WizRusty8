@@ -1,9 +1,12 @@
+use crate::collision::{LevelCollider, EYE_HEIGHT};
 use bytemuck::{Pod, Zeroable};
 use glam::{Mat4, Vec3};
 use std::collections::HashMap;
 use wgpu::util::DeviceExt;
 use wiz8_formats::ifl::parse_ifl;
-use wiz8_formats::pvl::PvlLevel;
+use wiz8_formats::mon::{parse_mon, StMesh};
+use wiz8_formats::pvl::{PvlLevel, PvlNamedPosition};
+use wiz8_formats::wpt::WptGraph;
 use wiz8_vfs::Wiz8Vfs;
 
 #[repr(C)]
@@ -19,7 +22,60 @@ struct WorldVertex {
 #[derive(Copy, Clone, Debug, Pod, Zeroable)]
 struct CameraUniform {
     view_proj: [[f32; 4]; 4],
+    camera_pos: [f32; 4],
     sun_dir: [f32; 4],
+    fog_color: [f32; 4],
+    fog_params: [f32; 4],
+}
+
+#[derive(Debug, Clone, Copy)]
+pub struct ZoneAtmosphere {
+    pub clear_color: [f32; 3],
+    pub fog_start: f32,
+    pub fog_end: f32,
+    pub sun_dir: [f32; 3],
+}
+
+impl ZoneAtmosphere {
+    pub fn for_level(level_key: &str) -> Self {
+        let u = level_key.to_ascii_uppercase();
+        if u.contains("RAPAX") || u.contains("RIFT") {
+            Self {
+                clear_color: [0.16, 0.06, 0.05],
+                fog_start: 18_000.0,
+                fog_end: 135_000.0,
+                sun_dir: [0.3, 0.8, 0.4],
+            }
+        } else if u.contains("TRYNNIE") || u.contains("SWAMP") {
+            Self {
+                clear_color: [0.10, 0.17, 0.12],
+                fog_start: 20_000.0,
+                fog_end: 145_000.0,
+                sun_dir: [0.4, 0.9, 0.25],
+            }
+        } else if u.contains("ARNIKA")
+            || u.contains("CONNECTIVE")
+            || u.contains("BAYJIN")
+            || u.contains("MOUNTAINPASS")
+            || u.contains("ASCENSION")
+            || u.contains("CAMP")
+        {
+            Self {
+                clear_color: [0.24, 0.34, 0.48],
+                fog_start: 30_000.0,
+                fog_end: 210_000.0,
+                sun_dir: [0.5, 0.85, 0.3],
+            }
+        } else {
+            // Dungeon / Monastery / Mt. Gigas / Sea Caves
+            Self {
+                clear_color: [0.05, 0.06, 0.09],
+                fog_start: 14_000.0,
+                fog_end: 105_000.0,
+                sun_dir: [0.35, 0.85, 0.25],
+            }
+        }
+    }
 }
 
 pub struct FlyCamera {
@@ -28,6 +84,8 @@ pub struct FlyCamera {
     pub pitch: f32,
     pub fov_y_radians: f32,
     pub speed: f32,
+    pub velocity_y: f32,
+    pub grounded: bool,
 }
 
 impl FlyCamera {
@@ -35,9 +93,11 @@ impl FlyCamera {
         Self {
             position: Vec3::from_array(pos),
             yaw: 0.0,
-            pitch: -0.1,
+            pitch: -0.05,
             fov_y_radians: 65.0_f32.to_radians(),
-            speed: 3200.0,
+            speed: 2200.0, // ~4.4 m/s walking pace
+            velocity_y: 0.0,
+            grounded: false,
         }
     }
 
@@ -47,8 +107,13 @@ impl FlyCamera {
         Vec3::new(cp * cy, sp, cp * sy).normalize_or_zero()
     }
 
+    pub fn forward_xz(&self) -> Vec3 {
+        let (sy, cy) = self.yaw.sin_cos();
+        Vec3::new(cy, 0.0, sy).normalize_or_zero()
+    }
+
     pub fn right(&self) -> Vec3 {
-        self.forward().cross(Vec3::Y).normalize_or_zero()
+        self.forward_xz().cross(Vec3::Y).normalize_or_zero()
     }
 
     pub fn view_proj(&self, aspect: f32) -> Mat4 {
@@ -64,15 +129,105 @@ struct DrawBatch {
     vertex_count: u32,
 }
 
+/// Texture entry supporting both static `.TGA` textures (1 frame) and animated `.IFL` sequences.
+struct TextureSlot {
+    frames: Vec<wgpu::BindGroup>,
+}
+
+impl TextureSlot {
+    fn current_frame(&self, anim_time: f32) -> &wgpu::BindGroup {
+        if self.frames.len() <= 1 {
+            &self.frames[0]
+        } else {
+            let idx = ((anim_time * 10.0) as usize) % self.frames.len();
+            &self.frames[idx]
+        }
+    }
+}
+
+/// Live morph-target animated `.MON` creature placed in the 3D level.
+pub struct AnimatedMonster {
+    pub label: String,
+    pub mesh: StMesh,
+    pub position: Vec3,
+    pub yaw: f32,
+    pub scale: f32,
+    pub phase_offset: f32,
+    vertex_buffer: wgpu::Buffer,
+    batches: Vec<DrawBatch>,
+    textures: Vec<wgpu::BindGroup>,
+    /// Order of polygon indices grouped by GPU texture index so dynamic updates match `batches`.
+    poly_order: Vec<usize>,
+    scratch: Vec<WorldVertex>,
+}
+
+impl AnimatedMonster {
+    fn update_animation(&mut self, queue: &wgpu::Queue, anim_time: f32) {
+        let n_frames = self.mesh.frames.len();
+        if n_frames == 0 {
+            return;
+        }
+        let t = (anim_time + self.phase_offset) * self.mesh.fps.clamp(6.0, 36.0);
+        let f0 = (t.floor() as usize) % n_frames;
+        let f1 = (f0 + 1) % n_frames;
+        let frac = t - t.floor();
+
+        let verts0 = &self.mesh.frames[f0];
+        let verts1 = &self.mesh.frames[f1];
+        let (sy, cy) = self.yaw.sin_cos();
+
+        self.scratch.clear();
+        for &pi in &self.poly_order {
+            let poly = self.mesh.polys[pi];
+            let mut wp = [Vec3::ZERO; 3];
+            for k in 0..3 {
+                let vi = poly.verts[k] as usize;
+                let a = Vec3::from_array(verts0[vi]);
+                let b = Vec3::from_array(verts1[vi]);
+                let p = a.lerp(b, frac) * self.scale;
+                // Rotate around Y and translate to world floor position
+                let rx = p.x * cy - p.z * sy;
+                let rz = p.x * sy + p.z * cy;
+                wp[k] = Vec3::new(rx + self.position.x, p.y + self.position.y, rz + self.position.z);
+            }
+            let normal = (wp[1] - wp[0])
+                .cross(wp[2] - wp[0])
+                .normalize_or_zero();
+            let n = if normal.length_squared() < 0.01 {
+                Vec3::Y
+            } else {
+                normal
+            };
+            for k in 0..3 {
+                let uv = poly.uvs[k];
+                self.scratch.push(WorldVertex {
+                    pos: wp[k].to_array(),
+                    normal: n.to_array(),
+                    uv: [uv[0], 1.0 - uv[1]],
+                    color: [0.95, 0.93, 0.90, 1.0],
+                });
+            }
+        }
+        if !self.scratch.is_empty() {
+            queue.write_buffer(&self.vertex_buffer, 0, bytemuck::cast_slice(&self.scratch));
+        }
+    }
+}
+
 pub struct GpuLevelScene {
     pub name: String,
     pub triangle_count: usize,
     pub mesh_count: usize,
     pub texture_count: usize,
+    pub animated_tex_count: usize,
     pub spawn_pos: [f32; 3],
+    pub landmarks: Vec<(String, [f32; 3])>,
+    pub atmosphere: ZoneAtmosphere,
+    pub collider: LevelCollider,
+    pub monsters: Vec<AnimatedMonster>,
     vertex_buffer: wgpu::Buffer,
     batches: Vec<DrawBatch>,
-    textures: Vec<wgpu::BindGroup>,
+    textures: Vec<TextureSlot>,
 }
 
 pub struct World3dRenderer {
@@ -185,7 +340,7 @@ impl World3dRenderer {
             }),
             primitive: wgpu::PrimitiveState {
                 topology: wgpu::PrimitiveTopology::TriangleList,
-                cull_mode: None, // Wiz8 levels include double-sided foliage & planes
+                cull_mode: None,
                 ..Default::default()
             },
             depth_stencil: Some(wgpu::DepthStencilState {
@@ -202,7 +357,10 @@ impl World3dRenderer {
 
         let init_cam = CameraUniform {
             view_proj: Mat4::IDENTITY.to_cols_array_2d(),
+            camera_pos: [0.0, 0.0, 0.0, 1.0],
             sun_dir: [0.45, 0.85, 0.25, 0.0],
+            fog_color: [0.07, 0.09, 0.14, 1.0],
+            fog_params: [15_000.0, 110_000.0, 1.0, 0.0],
         };
         let camera_buffer = device.create_buffer_init(&wgpu::util::BufferInitDescriptor {
             label: Some("world3d_cam_buf"),
@@ -307,7 +465,140 @@ impl World3dRenderer {
         })
     }
 
-    /// Uploads a parsed `.PVL` level and its referenced `.TGA`/`.IFL` textures to the GPU.
+    fn load_tga_bind_group(
+        &self,
+        device: &wgpu::Device,
+        queue: &wgpu::Queue,
+        vfs: &Wiz8Vfs,
+        vfs_key: &str,
+    ) -> Option<wgpu::BindGroup> {
+        let bytes = vfs.read(vfs_key).ok()?;
+        let img = image::load_from_memory_with_format(&bytes, image::ImageFormat::Tga).ok()?;
+        let rgba = img.to_rgba8();
+        let (w, h) = rgba.dimensions();
+        Some(self.upload_rgba_texture(device, queue, vfs_key, w, h, rgba.as_raw()))
+    }
+
+    fn build_animated_monster(
+        &self,
+        device: &wgpu::Device,
+        queue: &wgpu::Queue,
+        vfs: &Wiz8Vfs,
+        mon_vfs_key: &str,
+        label: String,
+        world_feet_pos: Vec3,
+        yaw: f32,
+        scale: f32,
+        phase_offset: f32,
+    ) -> Option<AnimatedMonster> {
+        let bytes = vfs.read(mon_vfs_key).ok()?;
+        let mesh = parse_mon(&bytes).ok()?;
+        if mesh.polys.is_empty() || mesh.frames.is_empty() {
+            return None;
+        }
+
+        // Upload monster textures from Data/Monsters/BITMAPS/
+        let mut textures = Vec::new();
+        let fallback_rgba = [205u8, 198, 188, 255];
+        textures.push(self.upload_rgba_texture(device, queue, "mon_fallback", 1, 1, &fallback_rgba));
+
+        let mut mat_to_tex = Vec::with_capacity(mesh.materials.len());
+        let mut cache: HashMap<String, usize> = HashMap::new();
+        for mat in &mesh.materials {
+            let Some(tex_name) = mat.primary_texture() else {
+                mat_to_tex.push(0);
+                continue;
+            };
+            let resolved = resolve_monster_texture(vfs, tex_name);
+            let Some(key) = resolved else {
+                mat_to_tex.push(0);
+                continue;
+            };
+            if let Some(&idx) = cache.get(&key) {
+                mat_to_tex.push(idx);
+                continue;
+            }
+            let idx = match self.load_tga_bind_group(device, queue, vfs, &key) {
+                Some(bg) => {
+                    let id = textures.len();
+                    textures.push(bg);
+                    id
+                }
+                None => 0,
+            };
+            cache.insert(key, idx);
+            mat_to_tex.push(idx);
+        }
+
+        // Group polygon indices by texture index
+        let mut buckets: HashMap<usize, Vec<usize>> = HashMap::new();
+        for (pi, poly) in mesh.polys.iter().enumerate() {
+            let ti = mat_to_tex
+                .get(poly.material_idx as usize)
+                .copied()
+                .unwrap_or(0);
+            buckets.entry(ti).or_default().push(pi);
+        }
+        let mut sorted_keys: Vec<usize> = buckets.keys().copied().collect();
+        sorted_keys.sort();
+        let mut poly_order = Vec::with_capacity(mesh.polys.len());
+        let mut batches = Vec::with_capacity(sorted_keys.len());
+        for tex_idx in sorted_keys {
+            if let Some(indices) = buckets.remove(&tex_idx) {
+                let start = (poly_order.len() * 3) as u32;
+                let count = (indices.len() * 3) as u32;
+                poly_order.extend(indices);
+                batches.push(DrawBatch {
+                    tex_idx,
+                    vertex_start: start,
+                    vertex_count: count,
+                });
+            }
+        }
+
+        // Shift Y so the monster's lowest vertex sits cleanly on the ground floor
+        let (bmin, _bmax) = mesh.bounds_frame0();
+        let grounded_pos = Vec3::new(
+            world_feet_pos.x,
+            world_feet_pos.y - bmin[1] * scale,
+            world_feet_pos.z,
+        );
+
+        let vert_cap = (poly_order.len() * 3).max(1);
+        let init_verts = vec![
+            WorldVertex {
+                pos: [0.0; 3],
+                normal: [0.0, 1.0, 0.0],
+                uv: [0.0; 2],
+                color: [1.0; 4],
+            };
+            vert_cap
+        ];
+        let vertex_buffer = device.create_buffer_init(&wgpu::util::BufferInitDescriptor {
+            label: Some("mon_dynamic_vb"),
+            contents: bytemuck::cast_slice(&init_verts),
+            usage: wgpu::BufferUsages::VERTEX | wgpu::BufferUsages::COPY_DST,
+        });
+
+        let mut actor = AnimatedMonster {
+            label,
+            mesh,
+            position: grounded_pos,
+            yaw,
+            scale,
+            phase_offset,
+            vertex_buffer,
+            batches,
+            textures,
+            poly_order,
+            scratch: Vec::with_capacity(vert_cap),
+        };
+        actor.update_animation(queue, 0.0);
+        Some(actor)
+    }
+
+    /// Uploads a parsed `.PVL` level, all static + animated `.IFL` textures, collision grid,
+    /// authentic `.WPT`/Named-Position spawn landmarks, and live animated `.MON` zone creatures.
     pub fn upload_level(
         &self,
         device: &wgpu::Device,
@@ -324,18 +615,27 @@ impl World3dRenderer {
         // Index 0 is always a neutral white fallback texture.
         let mut textures = Vec::new();
         let fallback_rgba = [210u8, 206, 198, 255];
-        textures.push(self.upload_rgba_texture(device, queue, "fallback_white", 1, 1, &fallback_rgba));
+        textures.push(TextureSlot {
+            frames: vec![self.upload_rgba_texture(
+                device,
+                queue,
+                "fallback_white",
+                1,
+                1,
+                &fallback_rgba,
+            )],
+        });
 
         let mut tex_cache: HashMap<String, usize> = HashMap::new();
         let mut mat_to_tex: Vec<usize> = Vec::with_capacity(level.materials.len());
+        let mut animated_tex_count = 0usize;
 
         for mat in &level.materials {
             let Some(raw_name) = mat.primary_texture() else {
                 mat_to_tex.push(0);
                 continue;
             };
-            let resolved_name = resolve_ifl_or_tga(vfs, level_dir, raw_name);
-            let Some(vfs_key) = resolved_name else {
+            let Some(vfs_key) = vfs.resolve_level_texture(level_dir, raw_name) else {
                 mat_to_tex.push(0);
                 continue;
             };
@@ -343,21 +643,39 @@ impl World3dRenderer {
                 mat_to_tex.push(idx);
                 continue;
             }
-            let bg_idx = match vfs.read(&vfs_key).ok().and_then(|bytes| {
-                image::load_from_memory_with_format(&bytes, image::ImageFormat::Tga).ok()
-            }) {
-                Some(img) => {
-                    let rgba = img.to_rgba8();
-                    let (w, h) = rgba.dimensions();
-                    let bg = self.upload_rgba_texture(device, queue, &vfs_key, w, h, rgba.as_raw());
+            let slot_idx = if vfs_key.ends_with(".IFL") {
+                let mut frames = Vec::new();
+                if let Ok(bytes) = vfs.read(&vfs_key) {
+                    for frame_name in parse_ifl(&bytes) {
+                        if let Some(fkey) = vfs.resolve_level_texture(level_dir, &frame_name) {
+                            if let Some(bg) = self.load_tga_bind_group(device, queue, vfs, &fkey) {
+                                frames.push(bg);
+                            }
+                        }
+                    }
+                }
+                if frames.is_empty() {
+                    0
+                } else {
+                    if frames.len() > 1 {
+                        animated_tex_count += 1;
+                    }
                     let idx = textures.len();
-                    textures.push(bg);
+                    textures.push(TextureSlot { frames });
                     idx
                 }
-                None => 0,
+            } else {
+                match self.load_tga_bind_group(device, queue, vfs, &vfs_key) {
+                    Some(bg) => {
+                        let idx = textures.len();
+                        textures.push(TextureSlot { frames: vec![bg] });
+                        idx
+                    }
+                    None => 0,
+                }
             };
-            tex_cache.insert(vfs_key, bg_idx);
-            mat_to_tex.push(bg_idx);
+            tex_cache.insert(vfs_key, slot_idx);
+            mat_to_tex.push(slot_idx);
         }
 
         // Group triangles by resolved GPU texture index for minimal draw calls.
@@ -381,7 +699,6 @@ impl World3dRenderer {
                 };
                 let gpu_tex = mat_to_tex.get(mat_idx).copied().unwrap_or(0);
 
-                // Validate indices before emitting triangle
                 if v_idx.iter().any(|&vi| vi < 0 || (vi as usize) >= n_verts) {
                     continue;
                 }
@@ -428,8 +745,6 @@ impl World3dRenderer {
                 });
             }
         }
-
-        // Guard against empty vertex buffer
         if all_verts.is_empty() {
             all_verts.push(WorldVertex {
                 pos: [0.0; 3],
@@ -445,14 +760,66 @@ impl World3dRenderer {
             usage: wgpu::BufferUsages::VERTEX,
         });
 
+        let collider = LevelCollider::build(level);
+
+        // Load matching .WPT waypoint graph for exact walkable floor spawns & monster placement
+        let wpt_key = pvl_vfs_key.replace(".PVL", ".WPT");
+        let wpt = vfs
+            .read(&wpt_key)
+            .ok()
+            .and_then(|b| WptGraph::parse(&b).ok());
+
+        // Build landmark list (WPT start + PVL Named Position Points)
+        let mut landmarks: Vec<(String, [f32; 3])> = Vec::new();
+        if let Some(graph) = &wpt {
+            if let Some(first) = graph.nodes.first() {
+                let p = snap_eye_to_ground(&collider, first.position);
+                landmarks.push(("Waypoint Start".to_string(), p));
+            }
+        }
+        for np in &level.named_positions {
+            let p = snap_eye_to_ground(&collider, np.position);
+            landmarks.push((np.name.clone(), p));
+        }
+
+        let spawn_pos = landmarks
+            .first()
+            .map(|(_, p)| *p)
+            .unwrap_or_else(|| snap_eye_to_ground(&collider, level.suggested_spawn()));
+
+        // Spawn iconic animated .MON creatures at real Named Position Points & nearby waypoints!
+        let mut monsters = Vec::new();
+        let spawn_specs = choose_zone_monsters(pvl_vfs_key, &level.named_positions, wpt.as_ref());
+        for (idx, (mon_key, label, raw_pos, yaw)) in spawn_specs.into_iter().enumerate() {
+            let ground_y = collider
+                .ground_height_at(raw_pos[0], raw_pos[2], raw_pos[1] + 600.0)
+                .unwrap_or(raw_pos[1]);
+            let feet = Vec3::new(raw_pos[0], ground_y, raw_pos[2]);
+            if let Some(actor) = self.build_animated_monster(
+                device,
+                queue,
+                vfs,
+                mon_key,
+                label,
+                feet,
+                yaw,
+                1.0,
+                (idx as f32) * 0.73,
+            ) {
+                monsters.push(actor);
+            }
+        }
+
         let loaded_tex_count = textures.len().saturating_sub(1);
+        let atmosphere = ZoneAtmosphere::for_level(pvl_vfs_key);
         log::info!(
-            "Uploaded level '{}': {} meshes, {} triangles, {} batches, {} GPU textures",
+            "Uploaded '{}': {} tris, {} tex ({} animated IFL), {} landmarks, {} animated MON actors",
             pvl_vfs_key,
-            level.meshes.len(),
             triangle_count,
-            batches.len(),
-            loaded_tex_count
+            loaded_tex_count,
+            animated_tex_count,
+            landmarks.len(),
+            monsters.len()
         );
 
         GpuLevelScene {
@@ -460,7 +827,12 @@ impl World3dRenderer {
             triangle_count,
             mesh_count: level.meshes.len(),
             texture_count: loaded_tex_count,
-            spawn_pos: level.suggested_spawn(),
+            animated_tex_count,
+            spawn_pos,
+            landmarks,
+            atmosphere,
+            collider,
+            monsters,
             vertex_buffer,
             batches,
             textures,
@@ -473,12 +845,22 @@ impl World3dRenderer {
         encoder: &mut wgpu::CommandEncoder,
         target_view: &wgpu::TextureView,
         camera: &FlyCamera,
-        scene: &GpuLevelScene,
+        scene: &mut GpuLevelScene,
+        anim_time: f32,
     ) {
+        // Animate morph-target monster meshes smoothly on CPU -> GPU dynamic VB
+        for mon in &mut scene.monsters {
+            mon.update_animation(queue, anim_time);
+        }
+
         let aspect = (self.depth_size.0 as f32) / (self.depth_size.1.max(1) as f32);
+        let atmo = scene.atmosphere;
         let uniform = CameraUniform {
             view_proj: camera.view_proj(aspect).to_cols_array_2d(),
-            sun_dir: [0.45, 0.85, 0.25, 0.0],
+            camera_pos: [camera.position.x, camera.position.y, camera.position.z, 1.0],
+            sun_dir: [atmo.sun_dir[0], atmo.sun_dir[1], atmo.sun_dir[2], 0.0],
+            fog_color: [atmo.clear_color[0], atmo.clear_color[1], atmo.clear_color[2], 1.0],
+            fog_params: [atmo.fog_start, atmo.fog_end, 1.0, 0.0],
         };
         queue.write_buffer(&self.camera_buffer, 0, bytemuck::bytes_of(&uniform));
 
@@ -489,9 +871,9 @@ impl World3dRenderer {
                 resolve_target: None,
                 ops: wgpu::Operations {
                     load: wgpu::LoadOp::Clear(wgpu::Color {
-                        r: 0.07,
-                        g: 0.09,
-                        b: 0.14,
+                        r: atmo.clear_color[0] as f64,
+                        g: atmo.clear_color[1] as f64,
+                        b: atmo.clear_color[2] as f64,
                         a: 1.0,
                     }),
                     store: wgpu::StoreOp::Store,
@@ -511,12 +893,134 @@ impl World3dRenderer {
 
         pass.set_pipeline(&self.pipeline);
         pass.set_bind_group(0, &self.camera_bind_group, &[]);
+
+        // 1. Static & animated-texture level geometry
         pass.set_vertex_buffer(0, scene.vertex_buffer.slice(..));
         for batch in &scene.batches {
-            pass.set_bind_group(1, &scene.textures[batch.tex_idx], &[]);
+            let bg = scene.textures[batch.tex_idx].current_frame(anim_time);
+            pass.set_bind_group(1, bg, &[]);
             pass.draw(batch.vertex_start..batch.vertex_start + batch.vertex_count, 0..1);
         }
+
+        // 2. Live morph-animated 3D .MON creatures
+        for mon in &scene.monsters {
+            pass.set_vertex_buffer(0, mon.vertex_buffer.slice(..));
+            for batch in &mon.batches {
+                pass.set_bind_group(1, &mon.textures[batch.tex_idx], &[]);
+                pass.draw(batch.vertex_start..batch.vertex_start + batch.vertex_count, 0..1);
+            }
+        }
     }
+}
+
+fn snap_eye_to_ground(collider: &LevelCollider, raw: [f32; 3]) -> [f32; 3] {
+    if let Some(gy) = collider.ground_height_at(raw[0], raw[2], raw[1] + 900.0) {
+        [raw[0], gy + EYE_HEIGHT, raw[2]]
+    } else {
+        [raw[0], raw[1] + EYE_HEIGHT, raw[2]]
+    }
+}
+
+fn resolve_monster_texture(vfs: &Wiz8Vfs, filename: &str) -> Option<String> {
+    let clean = filename.trim();
+    if clean.is_empty() || clean.eq_ignore_ascii_case("NoTexture") {
+        return None;
+    }
+    let direct = format!("Data/Monsters/BITMAPS/{clean}");
+    if vfs.exists(&direct) {
+        if direct.to_ascii_uppercase().ends_with(".IFL") {
+            let bytes = vfs.read(&direct).ok()?;
+            let first = parse_ifl(&bytes).into_iter().next()?;
+            return resolve_monster_texture(vfs, &first);
+        }
+        return Some(direct);
+    }
+    vfs.resolve_level_texture("Data/Monsters", clean)
+}
+
+/// Picks up to 6 iconic zone-appropriate `.MON` creatures and places them on authentic
+/// Named Position Points and nearby `.WPT` waypoints so every zone feels alive!
+fn choose_zone_monsters(
+    level_key: &str,
+    named_positions: &[PvlNamedPosition],
+    wpt: Option<&WptGraph>,
+) -> Vec<(&'static str, String, [f32; 3], f32)> {
+    let u = level_key.to_ascii_uppercase();
+    let pool: &[&'static str] = if u.contains("MONASTERY") {
+        &[
+            "Data/Monsters/CRAB_IDLE.MON",
+            "Data/Monsters/SPIDER_IDLE.MON",
+            "Data/Monsters/HIGARDI_MALE_IDLE.MON",
+            "Data/Monsters/ACID_VINE_IDLE.MON",
+        ]
+    } else if u.contains("ARNIKA") {
+        &[
+            "Data/Monsters/HIGARDI_MALE_IDLE.MON",
+            "Data/Monsters/HIGARDI_FEMALE_IDLE.MON",
+            "Data/Monsters/SAVANT_TROOPER_IDLE.MON",
+            "Data/Monsters/ANDROID_IDLE.MON",
+        ]
+    } else if u.contains("TRYNNIE") {
+        &[
+            "Data/Monsters/TRYNNIE_NPC_IDLE.MON",
+            "Data/Monsters/TRYNNIE_SHAMAN_IDLE.MON",
+            "Data/Monsters/ACID_VINE_IDLE.MON",
+        ]
+    } else if u.contains("RAPAX") || u.contains("RIFT") {
+        &[
+            "Data/Monsters/RAPAX_MALE_IDLE.MON",
+            "Data/Monsters/RAPAX_ARCHER_IDLE.MON",
+            "Data/Monsters/GDEMON_IDLE.MON",
+        ]
+    } else if u.contains("CAMP") {
+        &[
+            "Data/Monsters/UMPANI_IDLE.MON",
+            "Data/Monsters/UMPANI_GUARD_IDLE.MON",
+        ]
+    } else if u.contains("MARTEN") {
+        &[
+            "Data/Monsters/TRANG_IDLE.MON",
+            "Data/Monsters/ACID_VINE_IDLE.MON",
+        ]
+    } else {
+        &[
+            "Data/Monsters/ACID_VINE_IDLE.MON",
+            "Data/Monsters/SPIDER_IDLE.MON",
+            "Data/Monsters/HIGARDI_MALE_IDLE.MON",
+        ]
+    };
+
+    let mut out = Vec::new();
+    // 1. Place creatures at matching Named Position Points (e.g., spiderman, location_roach, NP_GuardMon)
+    for (i, np) in named_positions.iter().take(4).enumerate() {
+        let low = np.name.to_ascii_lowercase();
+        let mon = if low.contains("spider") {
+            "Data/Monsters/SPIDER_IDLE.MON"
+        } else if low.contains("roach") {
+            "Data/Monsters/CRAB_IDLE.MON"
+        } else if low.contains("guard") || low.contains("vi") {
+            "Data/Monsters/HIGARDI_FEMALE_IDLE.MON"
+        } else {
+            pool[i % pool.len()]
+        };
+        out.push((mon, np.name.clone(), np.position, np.orientation[0]));
+    }
+
+    // 2. Also place 2 creatures along the early .WPT path near the player's starting view!
+    if let Some(graph) = wpt {
+        for &node_idx in &[2usize, 5usize] {
+            if let Some(node) = graph.nodes.get(node_idx) {
+                let mon = pool[out.len() % pool.len()];
+                out.push((
+                    mon,
+                    format!("WPT#{node_idx}"),
+                    node.position,
+                    (node_idx as f32) * 1.1,
+                ));
+            }
+        }
+    }
+    out
 }
 
 fn create_depth_view(device: &wgpu::Device, width: u32, height: u32) -> wgpu::TextureView {
@@ -535,15 +1039,4 @@ fn create_depth_view(device: &wgpu::Device, width: u32, height: u32) -> wgpu::Te
         view_formats: &[],
     });
     tex.create_view(&wgpu::TextureViewDescriptor::default())
-}
-
-fn resolve_ifl_or_tga(vfs: &Wiz8Vfs, level_dir: &str, filename: &str) -> Option<String> {
-    let key = vfs.resolve_level_texture(level_dir, filename)?;
-    if key.ends_with(".IFL") {
-        let bytes = vfs.read(&key).ok()?;
-        let frames = parse_ifl(&bytes);
-        let first = frames.first()?;
-        return vfs.resolve_level_texture(level_dir, first);
-    }
-    Some(key)
 }

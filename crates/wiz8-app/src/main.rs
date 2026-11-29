@@ -1,4 +1,5 @@
 use clap::Parser;
+use glam::Vec3;
 use std::collections::HashSet;
 use std::path::PathBuf;
 use std::sync::Arc;
@@ -11,9 +12,12 @@ use winit::keyboard::{KeyCode, PhysicalKey};
 use winit::window::{Window, WindowId};
 use wiz8_audio::{music_for_level, AudioEngine};
 use wiz8_formats::levels_db::LevelsDb;
+use wiz8_formats::mon::parse_mon;
 use wiz8_formats::pvl::PvlLevel;
 use wiz8_formats::sti::StiImage;
 use wiz8_formats::strings::StringTable;
+use wiz8_formats::wpt::WptGraph;
+use wiz8_render::collision::{EYE_HEIGHT, GRAVITY, JUMP_VELOCITY, MAX_STEP_UP, PLAYER_RADIUS};
 use wiz8_render::ui2d::{GpuSprite, Ui2dRenderer, UiDrawCall, VIRTUAL_HEIGHT, VIRTUAL_WIDTH};
 use wiz8_render::world3d::{FlyCamera, GpuLevelScene, World3dRenderer};
 use wiz8_vfs::Wiz8Vfs;
@@ -21,7 +25,7 @@ use wiz8_vfs::Wiz8Vfs;
 #[derive(Parser, Debug)]
 #[command(
     name = "wizardry8-redo",
-    about = "Clean-room Rust engine for Wizardry 8 (Milestone 1: VFS, Main Menu, Audio, 3D PVL Explorer)"
+    about = "WizRusty8 — Clean-room Rust engine for Wizardry 8 (Milestone 2: Walk Collision, Fog, Animated IFLs & .MON Creatures)"
 )]
 struct Cli {
     /// Path to your local Wizardry 8 installation (contains Data/, Levels/, Patches/).
@@ -37,7 +41,7 @@ struct Cli {
     #[arg(long)]
     list_levels: bool,
 
-    /// Verify all core assets & 34 PVL levels headlessly without opening a window.
+    /// Verify all core assets, 34 PVL levels, 35 WPT waypoints, and .MON models headlessly.
     #[arg(long)]
     headless_check: bool,
 }
@@ -79,8 +83,10 @@ struct Wiz8App {
     audio: AudioEngine,
     level_keys: Vec<String>,
     current_level_idx: usize,
+    current_landmark_idx: usize,
     initial_level: Option<String>,
     screen: AppScreen,
+    walk_mode: bool,
     gpu: Option<GpuState>,
     camera: FlyCamera,
     keys_down: HashSet<KeyCode>,
@@ -88,6 +94,7 @@ struct Wiz8App {
     pressed_btn: Option<usize>,
     mouse_dragging: bool,
     last_mouse: Option<(f64, f64)>,
+    start_time: Instant,
     last_frame: Instant,
 }
 
@@ -98,13 +105,16 @@ impl Wiz8App {
             .iter()
             .position(|k| k.contains("MONASTERY1"))
             .unwrap_or(0);
+        let now = Instant::now();
         Self {
             vfs,
             audio: AudioEngine::new(),
             level_keys,
             current_level_idx: default_idx,
+            current_landmark_idx: 0,
             initial_level,
             screen: AppScreen::MainMenu,
+            walk_mode: true,
             gpu: None,
             camera: FlyCamera::new([0.0, 400.0, 0.0]),
             keys_down: HashSet::new(),
@@ -112,7 +122,39 @@ impl Wiz8App {
             pressed_btn: None,
             mouse_dragging: false,
             last_mouse: None,
-            last_frame: Instant::now(),
+            start_time: now,
+            last_frame: now,
+        }
+    }
+
+    fn update_window_title(&self) {
+        let Some(gpu) = &self.gpu else {
+            return;
+        };
+        match self.screen {
+            AppScreen::MainMenu => {
+                gpu.window
+                    .set_title("WizRusty8 — Main Menu — Click a button or press Enter");
+            }
+            AppScreen::World3d => {
+                if let Some(scene) = &gpu.scene {
+                    let mode = if self.walk_mode { "WALK" } else { "FLY" };
+                    let landmark_label = scene
+                        .landmarks
+                        .get(self.current_landmark_idx)
+                        .map(|(n, _)| n.as_str())
+                        .unwrap_or("Spawn");
+                    gpu.window.set_title(&format!(
+                        "WizRusty8 [{mode}] — {} [{}/{}] — {} ({} tris, {} MON) — WASD+Drag | G Walk/Fly | N Landmark | [/] Level | Esc Menu",
+                        scene.name,
+                        self.current_level_idx + 1,
+                        self.level_keys.len(),
+                        landmark_label,
+                        scene.triangle_count,
+                        scene.monsters.len(),
+                    ));
+                }
+            }
         }
     }
 
@@ -122,27 +164,30 @@ impl Wiz8App {
         }
         let idx = idx % self.level_keys.len();
         self.current_level_idx = idx;
+        self.current_landmark_idx = 0;
         let key = self.level_keys[idx].clone();
-        log::info!("Loading level [{}/{}]: {}", idx + 1, self.level_keys.len(), key);
-        match self.vfs.read(&key).map_err(|e| e.to_string()).and_then(|bytes| {
-            PvlLevel::parse(&bytes).map_err(|e| e.to_string())
-        }) {
+        log::info!(
+            "Loading level [{}/{}]: {}",
+            idx + 1,
+            self.level_keys.len(),
+            key
+        );
+        match self
+            .vfs
+            .read(&key)
+            .map_err(|e| e.to_string())
+            .and_then(|bytes| PvlLevel::parse(&bytes).map_err(|e| e.to_string()))
+        {
             Ok(pvl) => {
                 if let Some(gpu) = &mut self.gpu {
-                    let scene = gpu
-                        .world
-                        .upload_level(&gpu.device, &gpu.queue, &self.vfs, &key, &pvl);
+                    let scene =
+                        gpu.world
+                            .upload_level(&gpu.device, &gpu.queue, &self.vfs, &key, &pvl);
                     self.camera = FlyCamera::new(scene.spawn_pos);
-                    gpu.window.set_title(&format!(
-                        "Wizardry 8 Redo (Rust) — {} [{}/{}] — {} tris — WASD+Drag | [/] Level | Esc Menu",
-                        key,
-                        idx + 1,
-                        self.level_keys.len(),
-                        scene.triangle_count
-                    ));
                     gpu.scene = Some(scene);
                 }
                 self.screen = AppScreen::World3d;
+                self.update_window_title();
                 self.audio.play_music_from_vfs(&self.vfs, music_for_level(&key));
             }
             Err(e) => {
@@ -160,13 +205,27 @@ impl Wiz8App {
         }
     }
 
+    fn cycle_landmark(&mut self) {
+        let next_pos = self.gpu.as_ref().and_then(|gpu| {
+            let scene = gpu.scene.as_ref()?;
+            if scene.landmarks.is_empty() {
+                return None;
+            }
+            let next_idx = (self.current_landmark_idx + 1) % scene.landmarks.len();
+            Some((next_idx, scene.landmarks[next_idx].1))
+        });
+        if let Some((next_idx, pos)) = next_pos {
+            self.current_landmark_idx = next_idx;
+            self.camera.position = Vec3::from_array(pos);
+            self.camera.velocity_y = 0.0;
+            self.update_window_title();
+        }
+    }
+
     fn enter_main_menu(&mut self) {
         self.screen = AppScreen::MainMenu;
         self.mouse_dragging = false;
-        if let Some(gpu) = &self.gpu {
-            gpu.window
-                .set_title("Wizardry 8 Redo (Rust) — Main Menu — Click a button or press Enter");
-        }
+        self.update_window_title();
         self.audio
             .play_music_from_vfs(&self.vfs, "Data/Music/Main Menu Theme.mp3");
     }
@@ -190,37 +249,6 @@ impl Wiz8App {
         if self.screen != AppScreen::World3d {
             return;
         }
-        let mult = if self.keys_down.contains(&KeyCode::ShiftLeft)
-            || self.keys_down.contains(&KeyCode::ShiftRight)
-        {
-            3.5
-        } else {
-            1.0
-        };
-        let speed = self.camera.speed * mult * dt;
-        let fwd = self.camera.forward();
-        let right = self.camera.right();
-
-        if self.keys_down.contains(&KeyCode::KeyW) {
-            self.camera.position += fwd * speed;
-        }
-        if self.keys_down.contains(&KeyCode::KeyS) {
-            self.camera.position -= fwd * speed;
-        }
-        if self.keys_down.contains(&KeyCode::KeyD) {
-            self.camera.position += right * speed;
-        }
-        if self.keys_down.contains(&KeyCode::KeyA) {
-            self.camera.position -= right * speed;
-        }
-        if self.keys_down.contains(&KeyCode::KeyE) || self.keys_down.contains(&KeyCode::Space) {
-            self.camera.position.y += speed;
-        }
-        if self.keys_down.contains(&KeyCode::KeyQ) || self.keys_down.contains(&KeyCode::ControlLeft)
-        {
-            self.camera.position.y -= speed;
-        }
-
         let turn_speed = 1.8 * dt;
         if self.keys_down.contains(&KeyCode::ArrowLeft) {
             self.camera.yaw -= turn_speed;
@@ -234,11 +262,100 @@ impl Wiz8App {
         if self.keys_down.contains(&KeyCode::ArrowDown) {
             self.camera.pitch = (self.camera.pitch - turn_speed).clamp(-1.45, 1.45);
         }
+
+        let mult = if self.keys_down.contains(&KeyCode::ShiftLeft)
+            || self.keys_down.contains(&KeyCode::ShiftRight)
+        {
+            if self.walk_mode { 2.2 } else { 4.0 }
+        } else {
+            1.0
+        };
+        let speed = self.camera.speed * mult * dt;
+
+        if self.walk_mode {
+            let fwd = self.camera.forward_xz();
+            let right = self.camera.right();
+            let mut move_xz = Vec3::ZERO;
+            if self.keys_down.contains(&KeyCode::KeyW) {
+                move_xz += fwd;
+            }
+            if self.keys_down.contains(&KeyCode::KeyS) {
+                move_xz -= fwd;
+            }
+            if self.keys_down.contains(&KeyCode::KeyD) {
+                move_xz += right;
+            }
+            if self.keys_down.contains(&KeyCode::KeyA) {
+                move_xz -= right;
+            }
+            if move_xz.length_squared() > 1e-4 {
+                move_xz = move_xz.normalize() * speed;
+            }
+
+            if let Some(scene) = self.gpu.as_ref().and_then(|g| g.scene.as_ref()) {
+                let feet = Vec3::new(
+                    self.camera.position.x,
+                    self.camera.position.y - EYE_HEIGHT,
+                    self.camera.position.z,
+                );
+                let desired_feet = feet + move_xz;
+                let mut resolved = scene
+                    .collider
+                    .slide_horizontal(feet, desired_feet, PLAYER_RADIUS);
+
+                // Vertical gravity + floor snapping
+                self.camera.velocity_y -= GRAVITY * dt;
+                resolved.y += self.camera.velocity_y * dt;
+
+                if let Some(floor_y) =
+                    scene
+                        .collider
+                        .ground_height_at(resolved.x, resolved.z, feet.y + MAX_STEP_UP)
+                {
+                    if resolved.y <= floor_y {
+                        resolved.y = floor_y;
+                        self.camera.velocity_y = 0.0;
+                        self.camera.grounded = true;
+                    } else {
+                        self.camera.grounded = false;
+                    }
+                } else {
+                    self.camera.grounded = false;
+                }
+
+                self.camera.position = Vec3::new(resolved.x, resolved.y + EYE_HEIGHT, resolved.z);
+            }
+        } else {
+            let fwd = self.camera.forward();
+            let right = self.camera.right();
+            if self.keys_down.contains(&KeyCode::KeyW) {
+                self.camera.position += fwd * speed;
+            }
+            if self.keys_down.contains(&KeyCode::KeyS) {
+                self.camera.position -= fwd * speed;
+            }
+            if self.keys_down.contains(&KeyCode::KeyD) {
+                self.camera.position += right * speed;
+            }
+            if self.keys_down.contains(&KeyCode::KeyA) {
+                self.camera.position -= right * speed;
+            }
+            if self.keys_down.contains(&KeyCode::KeyE) || self.keys_down.contains(&KeyCode::Space)
+            {
+                self.camera.position.y += speed;
+            }
+            if self.keys_down.contains(&KeyCode::KeyQ)
+                || self.keys_down.contains(&KeyCode::ControlLeft)
+            {
+                self.camera.position.y -= speed;
+            }
+        }
     }
 
     fn render_frame(&mut self) {
         let now = Instant::now();
         let dt = (now - self.last_frame).as_secs_f32().clamp(0.0, 0.1);
+        let anim_time = (now - self.start_time).as_secs_f32();
         self.last_frame = now;
         self.update_camera(dt);
 
@@ -310,9 +427,15 @@ impl Wiz8App {
                 );
             }
             AppScreen::World3d => {
-                if let Some(scene) = &gpu.scene {
-                    gpu.world
-                        .render(&gpu.queue, &mut encoder, &view, &self.camera, scene);
+                if let Some(scene) = &mut gpu.scene {
+                    gpu.world.render(
+                        &gpu.queue,
+                        &mut encoder,
+                        &view,
+                        &self.camera,
+                        scene,
+                        anim_time,
+                    );
                 }
             }
         }
@@ -348,7 +471,7 @@ impl ApplicationHandler for Wiz8App {
             return;
         }
         let attrs = Window::default_attributes()
-            .with_title("Wizardry 8 Redo (Rust) — Loading...")
+            .with_title("WizRusty8 — Loading...")
             .with_inner_size(LogicalSize::new(1280.0, 960.0));
         let window = Arc::new(
             event_loop
@@ -473,12 +596,14 @@ impl ApplicationHandler for Wiz8App {
                 if let PhysicalKey::Code(code) = event.physical_key {
                     match event.state {
                         ElementState::Pressed => {
-                            self.keys_down.insert(code);
+                            let fresh = self.keys_down.insert(code);
                             match (self.screen, code) {
-                                (_, KeyCode::KeyM) => {
+                                (_, KeyCode::KeyM) if fresh => {
                                     self.audio.toggle_mute();
                                 }
-                                (AppScreen::MainMenu, KeyCode::Escape) => event_loop.exit(),
+                                (AppScreen::MainMenu, KeyCode::Escape) if fresh => {
+                                    event_loop.exit()
+                                }
                                 (AppScreen::MainMenu, KeyCode::ArrowDown) => {
                                     let next = self.hovered_btn.map(|i| (i + 1) % 6).unwrap_or(0);
                                     self.hovered_btn = Some(next);
@@ -487,18 +612,32 @@ impl ApplicationHandler for Wiz8App {
                                     let prev = self.hovered_btn.map(|i| (i + 5) % 6).unwrap_or(0);
                                     self.hovered_btn = Some(prev);
                                 }
-                                (AppScreen::MainMenu, KeyCode::Enter | KeyCode::Space) => {
+                                (AppScreen::MainMenu, KeyCode::Enter | KeyCode::Space) if fresh => {
                                     let btn = self.hovered_btn.unwrap_or(0);
                                     self.activate_menu_button(btn, event_loop);
                                 }
-                                (AppScreen::World3d, KeyCode::Escape) => {
+                                (AppScreen::World3d, KeyCode::Escape) if fresh => {
                                     self.enter_main_menu();
                                 }
-                                (AppScreen::World3d, KeyCode::BracketRight) => {
+                                (AppScreen::World3d, KeyCode::KeyG) if fresh => {
+                                    self.walk_mode = !self.walk_mode;
+                                    self.camera.velocity_y = 0.0;
+                                    self.update_window_title();
+                                }
+                                (AppScreen::World3d, KeyCode::KeyN) if fresh => {
+                                    self.cycle_landmark();
+                                }
+                                (AppScreen::World3d, KeyCode::Space)
+                                    if fresh && self.walk_mode && self.camera.grounded =>
+                                {
+                                    self.camera.velocity_y = JUMP_VELOCITY;
+                                    self.camera.grounded = false;
+                                }
+                                (AppScreen::World3d, KeyCode::BracketRight) if fresh => {
                                     let next = (self.current_level_idx + 1) % self.level_keys.len();
                                     self.load_level_by_idx(next);
                                 }
-                                (AppScreen::World3d, KeyCode::BracketLeft) => {
+                                (AppScreen::World3d, KeyCode::BracketLeft) if fresh => {
                                     let len = self.level_keys.len();
                                     let prev = (self.current_level_idx + len - 1) % len;
                                     self.load_level_by_idx(prev);
@@ -598,28 +737,50 @@ fn run_headless_check(vfs: &Wiz8Vfs) {
         bg.bpp,
         bg.frames.len()
     );
-    let btns = StiImage::parse(&vfs.read("Data/Options/INTROTEXT_NORMAL.STI").unwrap()).unwrap();
-    println!(
-        "INTROTEXT_NORMAL.STI: {} button frames ({}x{})",
-        btns.frames.len(),
-        btns.frames[0].width,
-        btns.frames[0].height
-    );
     let pvls = vfs.list("Levels/", Some(".PVL"));
     let mut total_tris = 0usize;
     let mut total_meshes = 0usize;
+    let mut total_np = 0usize;
     for key in &pvls {
         let lvl = PvlLevel::parse(&vfs.read(key).unwrap()).unwrap();
         total_tris += lvl.total_triangles();
         total_meshes += lvl.meshes.len();
+        total_np += lvl.named_positions.len();
     }
     println!(
-        "PVL Levels verified: {}/{} ({} meshes, {} triangles)",
+        "PVL Levels verified: {}/{} ({} meshes, {} triangles, {} named positions)",
         pvls.len(),
         pvls.len(),
         total_meshes,
-        total_tris
+        total_tris,
+        total_np
     );
+    let wpts = vfs.list("Levels/", Some(".WPT"));
+    let mut total_wpt_nodes = 0usize;
+    for key in &wpts {
+        let g = WptGraph::parse(&vfs.read(key).unwrap()).unwrap();
+        total_wpt_nodes += g.nodes.len();
+    }
+    println!(
+        "WPT Waypoints verified: {}/{} ({} total floor nodes)",
+        wpts.len(),
+        wpts.len(),
+        total_wpt_nodes
+    );
+    let mons = vfs.list("Data/Monsters/", Some(".MON"));
+    let mut mon_ok = 0usize;
+    let mut mon_non_empty = 0usize;
+    for key in &mons {
+        let bytes = vfs.read(key).unwrap();
+        if bytes.is_empty() {
+            continue;
+        }
+        mon_non_empty += 1;
+        if parse_mon(&bytes).is_ok() {
+            mon_ok += 1;
+        }
+    }
+    println!("MON 3D Models verified: {mon_ok}/{mon_non_empty}");
 }
 
 fn main() {

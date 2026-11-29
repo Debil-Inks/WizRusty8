@@ -55,11 +55,30 @@ pub struct PvlMesh {
 }
 
 #[derive(Debug, Clone)]
+pub struct PvlNamedPosition {
+    pub name: String,
+    pub position: [f32; 3],
+    pub orientation: [f32; 4],
+}
+
+#[derive(Debug, Clone)]
+pub struct PvlLight {
+    pub version: i16,
+    pub kind: u8,
+    pub flags: u8,
+    pub position: [f32; 3],
+    pub color: [f32; 3],
+    pub range: f32,
+}
+
+#[derive(Debug, Clone)]
 pub struct PvlLevel {
     pub root_instance_count: u32,
     pub materials: Vec<PvlMaterial>,
     pub meshes: Vec<PvlMesh>,
     pub mesh_section_end: usize,
+    pub lights: Vec<PvlLight>,
+    pub named_positions: Vec<PvlNamedPosition>,
 }
 
 struct Cursor<'a> {
@@ -297,11 +316,17 @@ impl PvlLevel {
             });
         }
 
+        let mesh_section_end = c.pos;
+        let lights = parse_lights_prefix(data, mesh_section_end);
+        let named_positions = scan_named_positions(data, mesh_section_end);
+
         Ok(Self {
             root_instance_count,
             materials,
             meshes,
-            mesh_section_end: c.pos,
+            mesh_section_end,
+            lights,
+            named_positions,
         })
     }
 
@@ -358,4 +383,118 @@ impl PvlLevel {
         let mid = xs.len() / 2;
         [xs[mid], ys[mid] + 400.0, zs[mid]]
     }
+}
+
+/// Parses static/dynamic light headers immediately following `mesh_section_end` (`FUN_004bbad0`).
+fn parse_lights_prefix(data: &[u8], start: usize) -> Vec<PvlLight> {
+    let mut out = Vec::new();
+    if start + 2 > data.len() {
+        return out;
+    }
+    let count = i16::from_le_bytes(data[start..start + 2].try_into().unwrap());
+    if count <= 0 || count > 2000 {
+        return out;
+    }
+    let mut o = start + 2;
+    for _ in 0..count {
+        if o + 0x28 > data.len() {
+            break;
+        }
+        let version = i16::from_le_bytes(data[o..o + 2].try_into().unwrap());
+        let kind = data[o + 2];
+        let flags = data[o + 4];
+        let px = f32::from_le_bytes(data[o + 8..o + 12].try_into().unwrap()) * 500.0;
+        let py = f32::from_le_bytes(data[o + 12..o + 16].try_into().unwrap()) * 500.0;
+        let pz = f32::from_le_bytes(data[o + 16..o + 20].try_into().unwrap()) * 500.0;
+        let r = f32::from_le_bytes(data[o + 20..o + 24].try_into().unwrap());
+        let g = f32::from_le_bytes(data[o + 24..o + 28].try_into().unwrap());
+        let b = f32::from_le_bytes(data[o + 28..o + 32].try_into().unwrap());
+        let range = f32::from_le_bytes(data[o + 36..o + 40].try_into().unwrap()) * 500.0;
+        o += 0x28;
+        if version >= 2 {
+            // 20-byte light name
+            if o + 0x14 > data.len() {
+                break;
+            }
+            o += 0x14;
+            if (flags & 2) != 0 {
+                // Animated light block (15 * 4 = 60 bytes; may also have an optional path)
+                if o + 60 > data.len() {
+                    break;
+                }
+                let anim_flags = data[o];
+                o += 60;
+                if (anim_flags & 0x10) != 0 {
+                    // Variable-length motion path; stop sequential light scan safely
+                    break;
+                }
+            }
+        }
+        if px.is_finite() && py.is_finite() && pz.is_finite() {
+            out.push(PvlLight {
+                version,
+                kind,
+                flags,
+                position: [px, py, pz],
+                color: [r.clamp(0.0, 2.0), g.clamp(0.0, 2.0), b.clamp(0.0, 2.0)],
+                range: range.abs().min(200_000.0),
+            });
+        }
+    }
+    out
+}
+
+/// Scans the trailing `.PVL` sections for the `-1`-delimited Named Position Points block
+/// matching `FUN_004bdc90` (157 bytes per entry: `version==1`, 128-byte name, 3 floats * 500, 4 floats).
+fn scan_named_positions(data: &[u8], start: usize) -> Vec<PvlNamedPosition> {
+    let scan_from = start.max(data.len().saturating_sub(450_000));
+    if scan_from + 16 >= data.len() {
+        return Vec::new();
+    }
+    for k in scan_from..=(data.len() - 16) {
+        if i32::from_le_bytes(data[k..k + 4].try_into().unwrap()) != -1 {
+            continue;
+        }
+        let cnt = i32::from_le_bytes(data[k + 4..k + 8].try_into().unwrap());
+        if !(1..=300).contains(&cnt) {
+            continue;
+        }
+        let end = k + 8 + (cnt as usize) * 157;
+        if end + 4 > data.len() {
+            continue;
+        }
+        if i32::from_le_bytes(data[end..end + 4].try_into().unwrap()) != -1 {
+            continue;
+        }
+        let mut valid = true;
+        for j in 0..(cnt as usize) {
+            let po = k + 8 + j * 157;
+            if data[po] != 1 || !(0x20..0x7f).contains(&data[po + 1]) {
+                valid = false;
+                break;
+            }
+        }
+        if !valid {
+            continue;
+        }
+        let mut out = Vec::with_capacity(cnt as usize);
+        for j in 0..(cnt as usize) {
+            let po = k + 8 + j * 157;
+            let name = read_cstr(&data[po + 1..po + 129]);
+            let x = f32::from_le_bytes(data[po + 129..po + 133].try_into().unwrap()) * 500.0;
+            let y = f32::from_le_bytes(data[po + 133..po + 137].try_into().unwrap()) * 500.0;
+            let z = f32::from_le_bytes(data[po + 137..po + 141].try_into().unwrap()) * 500.0;
+            let o0 = f32::from_le_bytes(data[po + 141..po + 145].try_into().unwrap());
+            let o1 = f32::from_le_bytes(data[po + 145..po + 149].try_into().unwrap());
+            let o2 = f32::from_le_bytes(data[po + 149..po + 153].try_into().unwrap());
+            let o3 = f32::from_le_bytes(data[po + 153..po + 157].try_into().unwrap());
+            out.push(PvlNamedPosition {
+                name,
+                position: [x, y, z],
+                orientation: [o0, o1, o2, o3],
+            });
+        }
+        return out;
+    }
+    Vec::new()
 }

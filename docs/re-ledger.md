@@ -76,10 +76,30 @@ All binary observations below were collected from the shipped GOG Windows instal
 - `LEVELS.DBS`: `count: u32` (`60`), followed by `count` fixed 216-byte records beginning with null-terminated UTF-16LE display name (`[u16; 32]` = 64 bytes).
 - `.IFL`: Plain ASCII/Latin-1 newline-separated list of `.tga` texture frames (e.g. `Water.ifl` -> `Water-0010.tga .. Water-0000.tga`).
 
+## Verified File Formats (Milestone 2)
+
+### 6. World Scale & `.PVL` Trailing Metadata (`FUN_004baff0`, `ev_485ce715...`)
+- **World Scale (`_DAT_005ebc40`, `_DAT_005ec150`):** Exactly `500.0` world units = 1 meter (`1.65 m` eye height = `825` units).
+- **Section Order (each terminated by `0xFFFFFFFF`):** Meshes → Lights (`FUN_004bbad0`) → Monsters (`FUN_004bc140`) → Items (`FUN_004bc380`) → Missiles (`i32`) → Props (`FUN_004bc5e0(_,_,0)`) → Bitmaps (`FUN_004bc5e0(_,_,1)`) → Cameras (`FUN_004bc850`) → Fog Options (`FUN_004bc9d0`, `ev_bca5581e...`) → Triggers (`FUN_00441a20`) → Clipping Planes (`FUN_004bce20`, `ev_8dfc8f79...`) → Ambient RGB (`[f32; 3]`) + Particles (`FUN_004bd0d0`) → Named Position Points (`FUN_004bdc90`, `ev_66a8496a...`) → Automap Nodes (`FUN_00584dd0`).
+- **Named Position Points (`FUN_004bdc90`):** `count: i32`, then `count * 157` bytes (`version: u8 == 1`, `name: [u8; 128]`, `pos: [f32; 3] * 500.0`, `orientation: [f32; 4]`). Verified **187** named position points across 21 levels.
+
+### 7. Level Waypoint Graph (`.WPT`)
+- **Verified against:** All **35/35** `.WPT` files in `LEVELS.SLF`.
+- **Layout:** 36-byte header (`version: i32 == 2`, `reserved: i32`, `node_count: i32`, `edge_count: i32`, ...), followed by `node_count * 16` bytes (`x, y, z: f32` in world units, `flags: u32`) and trailing connectivity edge table.
+
+### 8. Animated 3D Monster & Prop Models (`.MON` / `STMesh` & `.MLS`)
+- **Decompiled functions:** `GrCycle::Read` (`FUN_004a67e0`, `ev_e3afb34b...`), `FUN_004a6970`, `FUN_004bf520`, `AniCycle::Read` (`FUN_004a05c0`), `AniMesh` (`FUN_004b5b30`, `ev_9f4ca662...`, `FUN_004b5d00`), `ReadSTMeshFromFile` (`FUN_00485c10`), `SkipMesh` (`FUN_00487bd0`, `ev_76f12023...`), `ReadTransform` (`FUN_004896c0`, `ev_d3214422...`).
+- **Verified against:** **1,087 / 1,088** non-empty `.MON` files in `MONSTERS.SLF` (`NESSIE_ATTACK_SPEED.MON` is 0 bytes).
+- **`STMesh` Layout:**
+  - `version: i32` (`1..4`), `num_verts: i32`, `num_polys: i32`, `flags: u8` (if `ver > 2`: bit 0 = morph animation, bit 1 = quantized `i16` vertices, bit 2 = compact 33-byte polygons), 40-byte transform (if `ver > 1`), optional `extra_count: u8` + `extra_count * 4` bytes (if `ver >= 4`).
+  - Vertices: static `[f32; 3] * 500.0`, OR animated (`anim_ver: u8`, `num_frames: u16`, optional `quant_scale: f32` default `1000.0`, then `num_frames * num_verts * [i16; 3]` multiplied by `500.0 / quant_scale`).
+  - Polygons: compact 33 bytes (`[u16; 3]` verts, interleaved `[u0, v0, u1, v1, u2, v2]: [f32; 6]`, `mat_idx: u16`, `flags: u8`) or full 41 bytes (`[u32; 3]` verts, 6 UV floats, `mat_idx: u32`, `flags: u8`).
+  - Material table: identical to `.PVL` (`u16 count`, `298`/`282` byte records).
+- **`.MLS` Manifests:** Plain-text creature config (`scalefactor`, `walkradius`, `movementrate`, `IDLE`, `WALK`, `ATTACK_CLOSE`, `SOUND_FRAME` triggers).
+
 ## Open Unknowns for Future Milestones
-- `.PVL` trailing sections (lights, props, cameras, named spawn points, triggers, fog, automap nodes) — partially located at `FUN_004baff0` (`0x4baff0`).
-- `.OCT` octree spatial partitioning & collision triangles.
-- `.MON` / `.MLS` / `.MSF` animated monster/prop meshes and skeletal/morph animation tracks.
+- `.PVL` placed props/triggers/automap full runtime interaction (doors, chests, switches, zone transitions).
+- `.OCT` octree spatial partitioning & ray/visibility culling.
 - `.DBS` full field layouts for `ITEMS.DBS`, `SPELLTABLES.DBS`, `MONSTERS.DBS`, `NPC.DBS`, `FACT.DBS`, `ENCOUNTERTABLES.DBS`.
 - `.NSF` NPC script bytecode & dialogue/quest state machine.
 - Save-game binary format (`Saves\*.SAV`).
