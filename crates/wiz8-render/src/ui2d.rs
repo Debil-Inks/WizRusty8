@@ -1,5 +1,6 @@
 use bytemuck::{Pod, Zeroable};
 use wgpu::util::DeviceExt;
+use wiz8_formats::font::BitmapFont;
 use wiz8_formats::sti::RgbaFrame;
 
 pub const VIRTUAL_WIDTH: f32 = 640.0;
@@ -10,12 +11,53 @@ pub const VIRTUAL_HEIGHT: f32 = 480.0;
 struct UiVertex {
     pos: [f32; 2],
     uv: [f32; 2],
+    color: [f32; 4],
 }
 
 pub struct GpuSprite {
     pub width: u32,
     pub height: u32,
     pub bind_group: wgpu::BindGroup,
+}
+
+#[derive(Clone, Copy)]
+pub struct GlyphAtlasEntry {
+    pub u0: f32,
+    pub v0: f32,
+    pub u1: f32,
+    pub v1: f32,
+    pub width: f32,
+    pub height: f32,
+    pub offset_y: f32,
+}
+
+/// GPU-packed Sir-Tech `.STI` bitmap font atlas (single texture bind group).
+pub struct GpuBitmapFont {
+    pub atlas: GpuSprite,
+    pub entries: Vec<GlyphAtlasEntry>,
+    pub line_height: f32,
+    pub space_advance: f32,
+    pub letter_spacing: f32,
+}
+
+impl GpuBitmapFont {
+    pub fn measure_width(&self, text: &str, scale: f32) -> f32 {
+        let mut x = 0.0f32;
+        for ch in text.chars() {
+            if ch == ' ' {
+                x += self.space_advance * scale;
+            } else if let Some(idx) = BitmapFont::char_to_glyph_index(ch) {
+                if let Some(g) = self.entries.get(idx) {
+                    x += (g.width + self.letter_spacing) * scale;
+                } else {
+                    x += self.space_advance * scale;
+                }
+            } else {
+                x += self.space_advance * scale;
+            }
+        }
+        x
+    }
 }
 
 pub struct UiDrawCall<'a> {
@@ -26,16 +68,57 @@ pub struct UiDrawCall<'a> {
     /// Drawn size in 640x480 virtual coordinates.
     pub w: f32,
     pub h: f32,
+    pub uv: [f32; 4], // [u0, v0, u1, v1]
+    pub color: [f32; 4],
+}
+
+impl<'a> UiDrawCall<'a> {
+    pub fn sprite(sprite: &'a GpuSprite, x: f32, y: f32, w: f32, h: f32) -> Self {
+        Self {
+            sprite,
+            x,
+            y,
+            w,
+            h,
+            uv: [0.0, 0.0, 1.0, 1.0],
+            color: [1.0, 1.0, 1.0, 1.0],
+        }
+    }
+
+    pub fn sprite_tinted(
+        sprite: &'a GpuSprite,
+        x: f32,
+        y: f32,
+        w: f32,
+        h: f32,
+        color: [f32; 4],
+    ) -> Self {
+        Self {
+            sprite,
+            x,
+            y,
+            w,
+            h,
+            uv: [0.0, 0.0, 1.0, 1.0],
+            color,
+        }
+    }
 }
 
 pub struct Ui2dRenderer {
     pipeline: wgpu::RenderPipeline,
     bind_group_layout: wgpu::BindGroupLayout,
     sampler: wgpu::Sampler,
+    nearest_sampler: wgpu::Sampler,
+    white_sprite: GpuSprite,
 }
 
 impl Ui2dRenderer {
-    pub fn new(device: &wgpu::Device, surface_format: wgpu::TextureFormat) -> Self {
+    pub fn new(
+        device: &wgpu::Device,
+        queue: &wgpu::Queue,
+        surface_format: wgpu::TextureFormat,
+    ) -> Self {
         let shader = device.create_shader_module(wgpu::ShaderModuleDescriptor {
             label: Some("ui2d_shader"),
             source: wgpu::ShaderSource::Wgsl(include_str!("shaders/ui2d.wgsl").into()),
@@ -89,6 +172,11 @@ impl Ui2dRenderer {
                             shader_location: 1,
                             format: wgpu::VertexFormat::Float32x2,
                         },
+                        wgpu::VertexAttribute {
+                            offset: 16,
+                            shader_location: 2,
+                            format: wgpu::VertexFormat::Float32x4,
+                        },
                     ],
                 }],
                 compilation_options: Default::default(),
@@ -122,10 +210,243 @@ impl Ui2dRenderer {
             ..Default::default()
         });
 
+        let nearest_sampler = device.create_sampler(&wgpu::SamplerDescriptor {
+            label: Some("ui2d_nearest_sampler"),
+            mag_filter: wgpu::FilterMode::Nearest,
+            min_filter: wgpu::FilterMode::Nearest,
+            address_mode_u: wgpu::AddressMode::ClampToEdge,
+            address_mode_v: wgpu::AddressMode::ClampToEdge,
+            ..Default::default()
+        });
+
+        let white_frame = RgbaFrame {
+            width: 1,
+            height: 1,
+            x_offset: 0,
+            y_offset: 0,
+            rgba: vec![255, 255, 255, 255],
+        };
+        let white_sprite = Self::upload_frame_with_sampler(
+            device,
+            queue,
+            &bind_group_layout,
+            &nearest_sampler,
+            "ui2d_white",
+            &white_frame,
+        );
+
         Self {
             pipeline,
             bind_group_layout,
             sampler,
+            nearest_sampler,
+            white_sprite,
+        }
+    }
+
+    pub fn white_sprite(&self) -> &GpuSprite {
+        &self.white_sprite
+    }
+
+    /// Helper to construct a solid or translucent colored rectangle in 640x480 virtual space.
+    pub fn rect(&self, x: f32, y: f32, w: f32, h: f32, color: [f32; 4]) -> UiDrawCall<'_> {
+        UiDrawCall {
+            sprite: &self.white_sprite,
+            x,
+            y,
+            w,
+            h,
+            uv: [0.0, 0.0, 1.0, 1.0],
+            color,
+        }
+    }
+
+    /// Push a bordered translucent panel (fill + 1px border on all 4 sides).
+    pub fn push_panel<'a>(
+        &'a self,
+        draws: &mut Vec<UiDrawCall<'a>>,
+        x: f32,
+        y: f32,
+        w: f32,
+        h: f32,
+        bg: [f32; 4],
+        border: [f32; 4],
+    ) {
+        draws.push(self.rect(x, y, w, h, bg));
+        draws.push(self.rect(x, y, w, 1.0, border));
+        draws.push(self.rect(x, y + h - 1.0, w, 1.0, border));
+        draws.push(self.rect(x, y, 1.0, h, border));
+        draws.push(self.rect(x + w - 1.0, y, 1.0, h, border));
+    }
+
+    /// Push bitmap text draw calls using a `GpuBitmapFont` atlas.
+    pub fn push_text<'a>(
+        draws: &mut Vec<UiDrawCall<'a>>,
+        font: &'a GpuBitmapFont,
+        x: f32,
+        y: f32,
+        scale: f32,
+        color: [f32; 4],
+        text: &str,
+    ) {
+        let mut cx = x;
+        for ch in text.chars() {
+            if ch == ' ' {
+                cx += font.space_advance * scale;
+                continue;
+            }
+            if let Some(idx) = BitmapFont::char_to_glyph_index(ch) {
+                if let Some(g) = font.entries.get(idx) {
+                    if g.width > 0.0 && g.height > 0.0 {
+                        draws.push(UiDrawCall {
+                            sprite: &font.atlas,
+                            x: cx,
+                            y: y + g.offset_y * scale,
+                            w: g.width * scale,
+                            h: g.height * scale,
+                            uv: [g.u0, g.v0, g.u1, g.v1],
+                            color,
+                        });
+                    }
+                    cx += (g.width + font.letter_spacing) * scale;
+                    continue;
+                }
+            }
+            cx += font.space_advance * scale;
+        }
+    }
+
+    /// Push bitmap text with a crisp 1px dark drop shadow for legibility over 3D scenes & art.
+    pub fn push_text_shadow<'a>(
+        draws: &mut Vec<UiDrawCall<'a>>,
+        font: &'a GpuBitmapFont,
+        x: f32,
+        y: f32,
+        scale: f32,
+        color: [f32; 4],
+        text: &str,
+    ) {
+        Self::push_text(
+            draws,
+            font,
+            x + 1.0,
+            y + 1.0,
+            scale,
+            [0.02, 0.02, 0.03, color[3] * 0.9],
+            text,
+        );
+        Self::push_text(draws, font, x, y, scale, color, text);
+    }
+
+    /// Packs a Sir-Tech `.STI` `BitmapFont` into a single normalized white-tintable GPU atlas.
+    pub fn upload_bitmap_font(
+        &self,
+        device: &wgpu::Device,
+        queue: &wgpu::Queue,
+        label: &str,
+        font: &BitmapFont,
+    ) -> GpuBitmapFont {
+        let pad = 2u32;
+        let atlas_w = 512u32;
+
+        // First pass: measure max luminance across opaque pixels so tinting stays vibrant.
+        let mut max_lum = 1u8;
+        for g in &font.glyphs {
+            for px in g.rgba.chunks_exact(4) {
+                if px[3] > 0 {
+                    let lum = px[0].max(px[1]).max(px[2]);
+                    if lum > max_lum {
+                        max_lum = lum;
+                    }
+                }
+            }
+        }
+        let lum_scale = 255.0 / (max_lum as f32).max(1.0);
+
+        // Layout glyphs in rows inside `atlas_w`.
+        let mut cursor_x = pad;
+        let mut cursor_y = pad;
+        let mut row_h = 0u32;
+        let mut placements = Vec::with_capacity(font.glyphs.len());
+        for g in &font.glyphs {
+            let gw = g.width;
+            let gh = g.height;
+            if cursor_x + gw + pad > atlas_w {
+                cursor_x = pad;
+                cursor_y += row_h + pad;
+                row_h = 0;
+            }
+            placements.push((cursor_x, cursor_y, gw, gh));
+            cursor_x += gw + pad;
+            row_h = row_h.max(gh);
+        }
+        let atlas_h = (cursor_y + row_h + pad).next_power_of_two().max(32);
+        let mut pixels = vec![0u8; (atlas_w * atlas_h * 4) as usize];
+
+        let mut entries = Vec::with_capacity(font.glyphs.len());
+        let line_h = font.line_height as f32;
+        for (g, &(px_x, px_y, gw, gh)) in font.glyphs.iter().zip(placements.iter()) {
+            for y in 0..gh {
+                for x in 0..gw {
+                    let src_idx = ((y * gw + x) * 4) as usize;
+                    if src_idx + 3 >= g.rgba.len() {
+                        continue;
+                    }
+                    let a = g.rgba[src_idx + 3];
+                    if a == 0 {
+                        continue;
+                    }
+                    // Convert glyph brightness to white-normalized luminance so vertex color tints cleanly.
+                    let raw_lum = g.rgba[src_idx]
+                        .max(g.rgba[src_idx + 1])
+                        .max(g.rgba[src_idx + 2]) as f32;
+                    let norm = ((raw_lum * lum_scale).clamp(48.0, 255.0)) as u8;
+                    let dst_idx = (((px_y + y) * atlas_w + (px_x + x)) * 4) as usize;
+                    pixels[dst_idx] = norm;
+                    pixels[dst_idx + 1] = norm;
+                    pixels[dst_idx + 2] = norm;
+                    pixels[dst_idx + 3] = a;
+                }
+            }
+            // Bottom-align shorter glyphs slightly to baseline unless offset_y already positions them.
+            let offset_y = if g.y_offset != 0 {
+                g.y_offset as f32
+            } else {
+                (line_h - gh as f32).max(0.0) * 0.5
+            };
+            entries.push(GlyphAtlasEntry {
+                u0: px_x as f32 / atlas_w as f32,
+                v0: px_y as f32 / atlas_h as f32,
+                u1: (px_x + gw) as f32 / atlas_w as f32,
+                v1: (px_y + gh) as f32 / atlas_h as f32,
+                width: gw as f32,
+                height: gh as f32,
+                offset_y,
+            });
+        }
+
+        let atlas_frame = RgbaFrame {
+            width: atlas_w,
+            height: atlas_h,
+            x_offset: 0,
+            y_offset: 0,
+            rgba: pixels,
+        };
+        let atlas = Self::upload_frame_with_sampler(
+            device,
+            queue,
+            &self.bind_group_layout,
+            &self.nearest_sampler,
+            label,
+            &atlas_frame,
+        );
+
+        GpuBitmapFont {
+            atlas,
+            entries,
+            line_height: line_h,
+            space_advance: font.space_advance as f32,
+            letter_spacing: font.letter_spacing as f32,
         }
     }
 
@@ -133,6 +454,24 @@ impl Ui2dRenderer {
         &self,
         device: &wgpu::Device,
         queue: &wgpu::Queue,
+        label: &str,
+        frame: &RgbaFrame,
+    ) -> GpuSprite {
+        Self::upload_frame_with_sampler(
+            device,
+            queue,
+            &self.bind_group_layout,
+            &self.sampler,
+            label,
+            frame,
+        )
+    }
+
+    fn upload_frame_with_sampler(
+        device: &wgpu::Device,
+        queue: &wgpu::Queue,
+        bind_group_layout: &wgpu::BindGroupLayout,
+        sampler: &wgpu::Sampler,
         label: &str,
         frame: &RgbaFrame,
     ) -> GpuSprite {
@@ -178,7 +517,7 @@ impl Ui2dRenderer {
         let view = texture.create_view(&wgpu::TextureViewDescriptor::default());
         let bind_group = device.create_bind_group(&wgpu::BindGroupDescriptor {
             label: Some(label),
-            layout: &self.bind_group_layout,
+            layout: bind_group_layout,
             entries: &[
                 wgpu::BindGroupEntry {
                     binding: 0,
@@ -186,7 +525,7 @@ impl Ui2dRenderer {
                 },
                 wgpu::BindGroupEntry {
                     binding: 1,
-                    resource: wgpu::BindingResource::Sampler(&self.sampler),
+                    resource: wgpu::BindingResource::Sampler(sampler),
                 },
             ],
         });
@@ -224,6 +563,7 @@ impl Ui2dRenderer {
         ))
     }
 
+    /// Renders full-screen 2D UI (clearing the framebuffer first).
     pub fn render(
         &self,
         device: &wgpu::Device,
@@ -232,6 +572,35 @@ impl Ui2dRenderer {
         win_w: u32,
         win_h: u32,
         draws: &[UiDrawCall<'_>],
+    ) {
+        self.render_internal(device, encoder, target_view, win_w, win_h, draws, true);
+    }
+
+    /// Renders 2D HUD / modals transparently on top of an already-rendered 3D scene.
+    pub fn render_overlay(
+        &self,
+        device: &wgpu::Device,
+        encoder: &mut wgpu::CommandEncoder,
+        target_view: &wgpu::TextureView,
+        win_w: u32,
+        win_h: u32,
+        draws: &[UiDrawCall<'_>],
+    ) {
+        if draws.is_empty() {
+            return;
+        }
+        self.render_internal(device, encoder, target_view, win_w, win_h, draws, false);
+    }
+
+    fn render_internal(
+        &self,
+        device: &wgpu::Device,
+        encoder: &mut wgpu::CommandEncoder,
+        target_view: &wgpu::TextureView,
+        win_w: u32,
+        win_h: u32,
+        draws: &[UiDrawCall<'_>],
+        clear: bool,
     ) {
         let (ox, oy, vw, vh) = Self::letterbox_rect(win_w as f32, win_h as f32);
         let sx = vw / VIRTUAL_WIDTH;
@@ -245,13 +614,15 @@ impl Ui2dRenderer {
             let x1 = ((ox + (d.x + d.w) * sx) / wf) * 2.0 - 1.0;
             let y0 = 1.0 - ((oy + d.y * sy) / hf) * 2.0;
             let y1 = 1.0 - ((oy + (d.y + d.h) * sy) / hf) * 2.0;
+            let [u0, v0, u1, v1] = d.uv;
+            let c = d.color;
             vertices.extend_from_slice(&[
-                UiVertex { pos: [x0, y0], uv: [0.0, 0.0] },
-                UiVertex { pos: [x1, y0], uv: [1.0, 0.0] },
-                UiVertex { pos: [x1, y1], uv: [1.0, 1.0] },
-                UiVertex { pos: [x0, y0], uv: [0.0, 0.0] },
-                UiVertex { pos: [x1, y1], uv: [1.0, 1.0] },
-                UiVertex { pos: [x0, y1], uv: [0.0, 1.0] },
+                UiVertex { pos: [x0, y0], uv: [u0, v0], color: c },
+                UiVertex { pos: [x1, y0], uv: [u1, v0], color: c },
+                UiVertex { pos: [x1, y1], uv: [u1, v1], color: c },
+                UiVertex { pos: [x0, y0], uv: [u0, v0], color: c },
+                UiVertex { pos: [x1, y1], uv: [u1, v1], color: c },
+                UiVertex { pos: [x0, y1], uv: [u0, v1], color: c },
             ]);
         }
 
@@ -261,18 +632,24 @@ impl Ui2dRenderer {
             usage: wgpu::BufferUsages::VERTEX,
         });
 
+        let load_op = if clear {
+            wgpu::LoadOp::Clear(wgpu::Color {
+                r: 0.02,
+                g: 0.02,
+                b: 0.03,
+                a: 1.0,
+            })
+        } else {
+            wgpu::LoadOp::Load
+        };
+
         let mut pass = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
-            label: Some("ui2d_pass"),
+            label: Some(if clear { "ui2d_pass" } else { "ui2d_overlay_pass" }),
             color_attachments: &[Some(wgpu::RenderPassColorAttachment {
                 view: target_view,
                 resolve_target: None,
                 ops: wgpu::Operations {
-                    load: wgpu::LoadOp::Clear(wgpu::Color {
-                        r: 0.02,
-                        g: 0.02,
-                        b: 0.03,
-                        a: 1.0,
-                    }),
+                    load: load_op,
                     store: wgpu::StoreOp::Store,
                 },
             })],
@@ -283,10 +660,19 @@ impl Ui2dRenderer {
 
         pass.set_pipeline(&self.pipeline);
         pass.set_vertex_buffer(0, vb.slice(..));
-        for (i, d) in draws.iter().enumerate() {
-            pass.set_bind_group(0, &d.sprite.bind_group, &[]);
-            let start = (i * 6) as u32;
-            pass.draw(start..start + 6, 0..1);
+
+        // Batch consecutive draws sharing the exact same bind group pointer!
+        let mut i = 0;
+        while i < draws.len() {
+            let bg = &draws[i].sprite.bind_group;
+            let bg_ptr = bg as *const wgpu::BindGroup;
+            let start_draw = i;
+            i += 1;
+            while i < draws.len() && (&draws[i].sprite.bind_group as *const wgpu::BindGroup) == bg_ptr {
+                i += 1;
+            }
+            pass.set_bind_group(0, bg, &[]);
+            pass.draw((start_draw * 6) as u32..(i * 6) as u32, 0..1);
         }
     }
 }

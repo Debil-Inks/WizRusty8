@@ -19,4 +19,5 @@ winit.workspace = true
 wiz8-audio.workspace = true
 wiz8-formats.workspace = true
 wiz8-render.workspace = true
+wiz8-rules.workspace = true
 wiz8-vfs.workspace = true

@@ -1,0 +1,75 @@
+====================================================================
+  WizRusty8 — Controls & Launch Guide (Milestone 3)
+====================================================================
+
+LAUNCH COMMANDS (PowerShell in d:\AntigravityFolder\Wizardry8Redo)
+--------------------------------------------------------------------
+  .\target\release\wizardry8-redo.exe
+      Launch into the Wizardry 8 Main Menu (defaults to E:\GOG Games\Wizardry 8).
+
+  .\target\release\wizardry8-redo.exe --party-creation
+      Jump straight into the interactive Party Creation screen.
+
+  .\target\release\wizardry8-redo.exe --level MONASTERY1
+      Jump straight into a specific 3D level (e.g. MONASTERY1, ARNIKA2,
+      TRYNNIE1, RAPAXEXTERIOR, ASCENSION).
+
+  .\target\release\wizardry8-redo.exe --list-levels
+      Print all 34 playable levels discovered in LEVELS.SLF.
+
+  .\target\release\wizardry8-redo.exe --headless-check
+      Verify VFS, all 5 RPG .DBS databases, .STI fonts, 34 levels,
+      35 waypoint graphs & 1,087 .MON models.
+
+  .\target\release\wizardry8-redo.exe --data-dir "E:\GOG Games\Wizardry 8"
+      Override your local Wizardry 8 installation folder (or set WIZ8_DATA_DIR).
+
+MAIN MENU CONTROLS
+--------------------------------------------------------------------
+  Left Click           Activate hovered menu button
+                       (New Game opens Party Creation!)
+  Up / Down Arrows     Highlight menu button
+  Enter / Space        Activate highlighted button
+  C                    Open Party Creation screen directly
+  M                    Mute / unmute music
+  Esc                  Quit
+
+PARTY CREATION CONTROLS (6-HERO ROSTER BUILDER)
+--------------------------------------------------------------------
+  1 - 6 (or Click)     Select party slot (Hero 1..6)
+  R                    Cycle Race (all 11 Wizardry 8 races)
+  X                    Toggle Gender (Male / Female)
+  F                    Cycle Profession (all 15 Wizardry 8 classes)
+  T                    Cycle authentic .STI Portrait for current race/gender
+  Up / Down Arrows     Select Attribute (STR, INT, PIE, VIT, DEX, SPD, SEN)
+  Left / Right (+ / -) Subtract / Add Bonus Points to selected attribute
+  Enter                Start adventure in Lower Monastery with your party
+  M                    Mute / unmute music
+  Esc                  Return to Main Menu
+
+3D WORLD CONTROLS (WALK & FLY MODES)
+--------------------------------------------------------------------
+  W / A / S / D        Walk / Strafe (floor & wall collision in Walk Mode)
+  Left or Right Drag   Mouse look around
+  Arrow Keys           Turn / pitch camera (or scroll active DB browser)
+  Space                Jump (Walk Mode) / Ascend (Free-Fly Mode)
+  Q or Left Ctrl       Descend (Free-Fly Mode)
+  Shift                Sprint (Walk Mode) / 4x speed (Free-Fly Mode)
+  G                    Toggle Walk Mode (gravity + collision) <-> Free-Fly Mode
+  N                    Teleport to next Named Position Point / Landmark
+                       (e.g. NP_ViMon, spiderman, location_roach01 in Monastery)
+  [ / ]                Cycle through all 34 Wizardry 8 levels live
+  M                    Mute / unmute zone soundtrack
+  Esc                  Close active overlay / Return to Main Menu
+
+IN-WORLD RPG OVERLAYS & DATABASE BROWSERS (MILESTONE 3)
+--------------------------------------------------------------------
+  1 - 6                Select active hero in sidebar / Party Sheet
+  C                    Open Party Creation screen to edit party
+  P                    Toggle Party Sheet modal (stats, resistances, starter kit)
+  I                    Toggle ITEMS.DBS browser (all 819 items)
+  B                    Toggle SPELLTABLES.DBS browser (all 150 spells)
+  O                    Toggle MONSTERS.DBS bestiary (all 595 foes + NPC/Fact totals)
+  H                    Toggle on-screen Controls Help overlay
+  U                    Toggle on-screen HUD & right-edge party portrait sidebar
+  Up / Down / PgUp / PgDn   Scroll rows in Items, Spells, or Bestiary modals

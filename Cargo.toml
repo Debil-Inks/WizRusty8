@@ -3,6 +3,7 @@ resolver = "2"
 members = [
     "crates/wiz8-vfs",
     "crates/wiz8-formats",
+    "crates/wiz8-rules",
     "crates/wiz8-audio",
     "crates/wiz8-render",
     "crates/wiz8-app",
@@ -28,5 +29,6 @@ winit = "0.30"
 
 wiz8-vfs = { path = "crates/wiz8-vfs" }
 wiz8-formats = { path = "crates/wiz8-formats" }
+wiz8-rules = { path = "crates/wiz8-rules" }
 wiz8-audio = { path = "crates/wiz8-audio" }
 wiz8-render = { path = "crates/wiz8-render" }

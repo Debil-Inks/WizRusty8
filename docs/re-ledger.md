@@ -97,9 +97,25 @@ All binary observations below were collected from the shipped GOG Windows instal
   - Material table: identical to `.PVL` (`u16 count`, `298`/`282` byte records).
 - **`.MLS` Manifests:** Plain-text creature config (`scalefactor`, `walkradius`, `movementrate`, `IDLE`, `WALK`, `ATTACK_CLOSE`, `SOUND_FRAME` triggers).
 
+## Verified File Formats (Milestone 3)
+
+### 9. Core RPG Databases (`Data\Databases\*.DBS`, with `PATCH.001` overlay)
+- **`ITEMS.DBS`** (`FUN_0054a400`, `ev_edd1a765...`, `220,315` bytes): `count: u32` (`819`), followed by `count * 0x10d` (**269 bytes**/record): UTF-16LE name (`0..60`), `graphic_id: u16` (`60..62`), `category: u8` (`62`), `subcategory: u8` (`63`), `min_damage: u8` (`76`), `max_damage: u8` (`77`), `armor_class: u8` (`98`), `class_mask: u16` (`118..120`), `race_mask: u16` (`120..122`), `price: u32` (`134..138`), `weight_tenths: u16` (`138..140`).
+- **`SPELLTABLES.DBS`** (`FUN_004acc10`, `ev_25834c91...`, `105,608` bytes): `count: u32` (`150`), `version: u32` (`1`), followed by `count * 704` bytes (`0x101` skipped editor prefix + `0x1bf` runtime struct): ASCII name (`257..289`), `sp_cost: u8` (`330`), `level: u8` (`343`, `1..7`), UTF-16LE name (`412..476`), `target_mode: u32` (`560..564`), `realm_id: u32` (`564..568`, `0=Fire, 1=Water, 2=Air, 3=Earth, 4=Mental, 5=Divine`), ASCII VFX tag (`588..636`).
+- **`MONSTERS.DBS`** (`FUN_0054a760`, `ev_c6152337...`, `394,489` bytes): `count: u32` (`595`), followed by `count * 0x297` (**663 bytes**/record): UTF-16LE singular/plural/unidentified names (`0..192`), `hp: u16` (`214..216`), `stamina: u16` (`218..220`), null-terminated ASCII `.MLS` model stem (`393..441`, e.g. `higardi_monk`, `slime_green`).
+- **`NPC.DBS`** (`FUN_0054aac0`, `ev_8640a1d9...`, `118,674` bytes — verified **byte-exact to EOF `118,674/118,674`**): `count: u32` (`146`), each record has fixed `0x309` (**777 bytes**: `version: u16` at `0..2`, UTF-16LE name at `4..68`, `flag_9d: u8` at `0x9d`), followed when `flag_9d == 0 && version > 1` by `shop_count: u32` and `shop_count * 6` shop inventory bytes.
+- **`FACT.DBS`** (`FUN_0054ad00`, `ev_888a027b...`, `380,908` bytes): `count: u32` (`807`), followed by `count * 0x1d8` (**472 bytes**/record): `id: u32` (`0..4`), null-terminated ASCII fact identifier (`4..`, starting with `FACT_NONE`).
+
+### 10. Sir-Tech `.STI` Bitmap Fonts & Portraits
+- **Fonts (`Data\Fonts\*.STI`):** `LARGEFONT.STI` (93 glyphs, 17px), `WIZ_TEXT_FONT.STI` (154 glyphs, 11px). Visually verified glyph-index mapping (`0..=92`): `0..=25` = `'A'..='Z'`, `26..=51` = `'a'..='z'`, `52..=61` = `'0'..='9'`, `62..=92` = punctuation (`!@#$%^&*()-_+=|\{}[]:;"'<>,.?/\``).
+- **Portraits (`Data\Portraits\Large\*.STI`):** 80 uncompressed 16-bit RGB565 portraits (`144x180`) named by race/gender prefix (`LDWARFMM`, `LELFF1`, `LDRACFF`, etc.), paired with `Data\Party Generation\BACK.STI`.
+
+### 11. Clean-Room Design Boundaries (Milestone 3)
+- `crates/wiz8-rules` implements clean-room Wizardry 8 racial base attributes, gender adjustments, profession eligibility minimums, resistances, and Level 1 HP/Stamina/SP formulas (not copied from `Wiz8.exe` tables).
+
 ## Open Unknowns for Future Milestones
 - `.PVL` placed props/triggers/automap full runtime interaction (doors, chests, switches, zone transitions).
 - `.OCT` octree spatial partitioning & ray/visibility culling.
-- `.DBS` full field layouts for `ITEMS.DBS`, `SPELLTABLES.DBS`, `MONSTERS.DBS`, `NPC.DBS`, `FACT.DBS`, `ENCOUNTERTABLES.DBS`.
+- Remaining `.DBS` tables (`ENCOUNTERTABLES.DBS`, `SKILLS.DBS`, spell effect formulas) and combat/hit resolution.
 - `.NSF` NPC script bytecode & dialogue/quest state machine.
 - Save-game binary format (`Saves\*.SAV`).

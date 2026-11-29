@@ -1,7 +1,13 @@
+pub mod fact_db;
+pub mod font;
 pub mod ifl;
+pub mod items_db;
 pub mod levels_db;
 pub mod mon;
+pub mod monsters_db;
+pub mod npc_db;
 pub mod pvl;
+pub mod spells_db;
 pub mod sti;
 pub mod strings;
 pub mod wpt;
@@ -91,5 +97,54 @@ mod tests {
             parsed_mons >= 1080,
             "expected >=1080 parsed MON files, got {parsed_mons}"
         );
+
+        // 7. Milestone 3 core RPG databases (.DBS)
+        let items = items_db::ItemsDb::parse(&vfs.read("Data/Databases/ITEMS.DBS").unwrap()).unwrap();
+        assert_eq!(items.items.len(), 819);
+        assert_eq!(items.items[0].name, "Dagger");
+        assert_eq!(items.items[0].price, 15);
+        assert_eq!(items.items[0].min_damage, 1);
+        assert_eq!(items.items[0].max_damage, 4);
+
+        let spells =
+            spells_db::SpellsDb::parse(&vfs.read("Data/Databases/SPELLTABLES.DBS").unwrap())
+                .unwrap();
+        assert_eq!(spells.spells.len(), 150);
+        let fireball = spells
+            .spells
+            .iter()
+            .find(|s| s.name == "Fireball")
+            .expect("Fireball in SPELLTABLES.DBS");
+        assert_eq!(fireball.level, 3);
+        assert_eq!(fireball.sp_cost, 6);
+        assert_eq!(fireball.realm, spells_db::SpellRealm::Fire);
+
+        let monsters =
+            monsters_db::MonstersDb::parse(&vfs.read("Data/Databases/MONSTERS.DBS").unwrap())
+                .unwrap();
+        assert_eq!(monsters.monsters.len(), 595);
+        assert_eq!(monsters.monsters[0].name, "Lay Brother");
+        assert_eq!(monsters.monsters[0].model_stem, "higardi_monk");
+
+        let npc_bytes = vfs.read("Data/Databases/NPC.DBS").unwrap();
+        let npcs = npc_db::NpcDb::parse(&npc_bytes).unwrap();
+        assert_eq!(npcs.npcs.len(), 146);
+        assert_eq!(npcs.bytes_consumed, npc_bytes.len());
+
+        let facts = fact_db::FactDb::parse(&vfs.read("Data/Databases/FACT.DBS").unwrap()).unwrap();
+        assert_eq!(facts.facts.len(), 807);
+        assert_eq!(facts.facts[0].name, "FACT_NONE");
+
+        // 8. Sir-Tech .STI bitmap fonts
+        let large_font =
+            font::BitmapFont::parse(&vfs.read("Data/Fonts/LARGEFONT.STI").unwrap()).unwrap();
+        assert_eq!(large_font.glyphs.len(), 93);
+        assert!(large_font.glyph('A').is_some());
+        assert!(large_font.glyph('9').is_some());
+
+        let text_font =
+            font::BitmapFont::parse(&vfs.read("Data/Fonts/WIZ_TEXT_FONT.STI").unwrap()).unwrap();
+        assert!(text_font.glyphs.len() >= 93);
+        assert!(text_font.measure_width("Wizardry 8") > 30.0);
     }
 }

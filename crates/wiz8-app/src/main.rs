@@ -1,5 +1,11 @@
+mod rpg_ui;
+
 use clap::Parser;
 use glam::Vec3;
+use rpg_ui::{
+    build_party_creation_draws, build_world_overlay_draws, RpgDatabases, RpgUiAssets, RpgUiState,
+    WorldOverlay, BROWSER_PAGE_ROWS,
+};
 use std::collections::HashSet;
 use std::path::PathBuf;
 use std::sync::Arc;
@@ -11,21 +17,28 @@ use winit::event_loop::{ActiveEventLoop, EventLoop};
 use winit::keyboard::{KeyCode, PhysicalKey};
 use winit::window::{Window, WindowId};
 use wiz8_audio::{music_for_level, AudioEngine};
+use wiz8_formats::fact_db::FactDb;
+use wiz8_formats::font::BitmapFont;
+use wiz8_formats::items_db::ItemsDb;
 use wiz8_formats::levels_db::LevelsDb;
 use wiz8_formats::mon::parse_mon;
+use wiz8_formats::monsters_db::MonstersDb;
+use wiz8_formats::npc_db::NpcDb;
 use wiz8_formats::pvl::PvlLevel;
+use wiz8_formats::spells_db::SpellsDb;
 use wiz8_formats::sti::StiImage;
 use wiz8_formats::strings::StringTable;
 use wiz8_formats::wpt::WptGraph;
 use wiz8_render::collision::{EYE_HEIGHT, GRAVITY, JUMP_VELOCITY, MAX_STEP_UP, PLAYER_RADIUS};
 use wiz8_render::ui2d::{GpuSprite, Ui2dRenderer, UiDrawCall, VIRTUAL_HEIGHT, VIRTUAL_WIDTH};
 use wiz8_render::world3d::{FlyCamera, GpuLevelScene, World3dRenderer};
+use wiz8_rules::{AttributeKind, Party};
 use wiz8_vfs::Wiz8Vfs;
 
 #[derive(Parser, Debug)]
 #[command(
     name = "wizardry8-redo",
-    about = "WizRusty8 — Clean-room Rust engine for Wizardry 8 (Milestone 2: Walk Collision, Fog, Animated IFLs & .MON Creatures)"
+    about = "WizRusty8 — Clean-room Rust engine for Wizardry 8 (Milestone 3: .DBS Databases, .STI Fonts, Party Creation & In-World HUD)"
 )]
 struct Cli {
     /// Path to your local Wizardry 8 installation (contains Data/, Levels/, Patches/).
@@ -37,11 +50,15 @@ struct Cli {
     #[arg(long)]
     level: Option<String>,
 
+    /// Start directly in the interactive Party Creation screen.
+    #[arg(long)]
+    party_creation: bool,
+
     /// List all 34 discovered Wizardry 8 levels and exit.
     #[arg(long)]
     list_levels: bool,
 
-    /// Verify all core assets, 34 PVL levels, 35 WPT waypoints, and .MON models headlessly.
+    /// Verify all core assets, 34 PVL levels, 35 WPT waypoints, .MON models, and .DBS databases headlessly.
     #[arg(long)]
     headless_check: bool,
 }
@@ -49,6 +66,7 @@ struct Cli {
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum AppScreen {
     MainMenu,
+    PartyCreation,
     World3d,
 }
 
@@ -75,16 +93,21 @@ struct GpuState {
     ui: Ui2dRenderer,
     world: World3dRenderer,
     menu: MainMenuAssets,
+    rpg_ui: RpgUiAssets,
     scene: Option<GpuLevelScene>,
 }
 
 struct Wiz8App {
     vfs: Wiz8Vfs,
     audio: AudioEngine,
+    dbs: RpgDatabases,
+    party: Party,
+    ui_state: RpgUiState,
     level_keys: Vec<String>,
     current_level_idx: usize,
     current_landmark_idx: usize,
     initial_level: Option<String>,
+    start_party_creation: bool,
     screen: AppScreen,
     walk_mode: bool,
     gpu: Option<GpuState>,
@@ -99,20 +122,25 @@ struct Wiz8App {
 }
 
 impl Wiz8App {
-    fn new(vfs: Wiz8Vfs, initial_level: Option<String>) -> Self {
+    fn new(vfs: Wiz8Vfs, initial_level: Option<String>, start_party_creation: bool) -> Self {
         let level_keys = vfs.list("Levels/", Some(".PVL"));
         let default_idx = level_keys
             .iter()
             .position(|k| k.contains("MONASTERY1"))
             .unwrap_or(0);
+        let dbs = RpgDatabases::load(&vfs);
         let now = Instant::now();
         Self {
             vfs,
             audio: AudioEngine::new(),
+            dbs,
+            party: Party::default_starter(),
+            ui_state: RpgUiState::default(),
             level_keys,
             current_level_idx: default_idx,
             current_landmark_idx: 0,
             initial_level,
+            start_party_creation,
             screen: AppScreen::MainMenu,
             walk_mode: true,
             gpu: None,
@@ -134,7 +162,12 @@ impl Wiz8App {
         match self.screen {
             AppScreen::MainMenu => {
                 gpu.window
-                    .set_title("WizRusty8 — Main Menu — Click a button or press Enter");
+                    .set_title("WizRusty8 — Main Menu — Click New Game (Party Creation) or press C / Enter");
+            }
+            AppScreen::PartyCreation => {
+                gpu.window.set_title(
+                    "WizRusty8 — Party Creation — 1-6 Hero | R Race | X Gender | F Class | T Portrait | Arrows +/- | Enter Start",
+                );
             }
             AppScreen::World3d => {
                 if let Some(scene) = &gpu.scene {
@@ -145,7 +178,7 @@ impl Wiz8App {
                         .map(|(n, _)| n.as_str())
                         .unwrap_or("Spawn");
                     gpu.window.set_title(&format!(
-                        "WizRusty8 [{mode}] — {} [{}/{}] — {} ({} tris, {} MON) — WASD+Drag | G Walk/Fly | N Landmark | [/] Level | Esc Menu",
+                        "WizRusty8 [{mode}] — {} [{}/{}] — {} ({} tris, {} MON) — P Party | I Items | B Spells | O Bestiary | H Help",
                         scene.name,
                         self.current_level_idx + 1,
                         self.level_keys.len(),
@@ -187,6 +220,7 @@ impl Wiz8App {
                     gpu.scene = Some(scene);
                 }
                 self.screen = AppScreen::World3d;
+                self.ui_state.overlay = WorldOverlay::None;
                 self.update_window_title();
                 self.audio.play_music_from_vfs(&self.vfs, music_for_level(&key));
             }
@@ -230,9 +264,15 @@ impl Wiz8App {
             .play_music_from_vfs(&self.vfs, "Data/Music/Main Menu Theme.mp3");
     }
 
+    fn enter_party_creation(&mut self) {
+        self.screen = AppScreen::PartyCreation;
+        self.mouse_dragging = false;
+        self.update_window_title();
+    }
+
     fn activate_menu_button(&mut self, idx: usize, event_loop: &ActiveEventLoop) {
         match idx {
-            0 => self.load_level_matching("MONASTERY1"),
+            0 => self.enter_party_creation(),
             1 => self.load_level_matching("ARNIKA2"),
             2 => self.load_level_matching("TRYNNIE1"),
             3 => {
@@ -245,8 +285,17 @@ impl Wiz8App {
         }
     }
 
+    fn active_browser_total(&self) -> usize {
+        match self.ui_state.overlay {
+            WorldOverlay::Items => self.dbs.items.items.len(),
+            WorldOverlay::Spells => self.dbs.spells.spells.len(),
+            WorldOverlay::Monsters => self.dbs.monsters.monsters.len(),
+            _ => 0,
+        }
+    }
+
     fn update_camera(&mut self, dt: f32) {
-        if self.screen != AppScreen::World3d {
+        if self.screen != AppScreen::World3d || self.ui_state.overlay != WorldOverlay::None {
             return;
         }
         let turn_speed = 1.8 * dt;
@@ -303,7 +352,6 @@ impl Wiz8App {
                     .collider
                     .slide_horizontal(feet, desired_feet, PLAYER_RADIUS);
 
-                // Vertical gravity + floor snapping
                 self.camera.velocity_y -= GRAVITY * dt;
                 resolved.y += self.camera.velocity_y * dt;
 
@@ -385,21 +433,21 @@ impl Wiz8App {
 
         match self.screen {
             AppScreen::MainMenu => {
-                let mut draws = Vec::with_capacity(8);
-                draws.push(UiDrawCall {
-                    sprite: &gpu.menu.bg,
-                    x: 0.0,
-                    y: 0.0,
-                    w: VIRTUAL_WIDTH,
-                    h: VIRTUAL_HEIGHT,
-                });
-                draws.push(UiDrawCall {
-                    sprite: &gpu.menu.panel,
-                    x: (VIRTUAL_WIDTH - gpu.menu.panel.width as f32) * 0.5,
-                    y: 175.0,
-                    w: gpu.menu.panel.width as f32,
-                    h: gpu.menu.panel.height as f32,
-                });
+                let mut draws = Vec::with_capacity(16);
+                draws.push(UiDrawCall::sprite(
+                    &gpu.menu.bg,
+                    0.0,
+                    0.0,
+                    VIRTUAL_WIDTH,
+                    VIRTUAL_HEIGHT,
+                ));
+                draws.push(UiDrawCall::sprite(
+                    &gpu.menu.panel,
+                    (VIRTUAL_WIDTH - gpu.menu.panel.width as f32) * 0.5,
+                    175.0,
+                    gpu.menu.panel.width as f32,
+                    gpu.menu.panel.height as f32,
+                ));
                 let btn_count = gpu.menu.btn_normal.len();
                 for i in 0..btn_count {
                     let sprite = if self.pressed_btn == Some(i) {
@@ -409,14 +457,35 @@ impl Wiz8App {
                     } else {
                         &gpu.menu.btn_normal[i]
                     };
-                    draws.push(UiDrawCall {
+                    draws.push(UiDrawCall::sprite(
                         sprite,
-                        x: MENU_BTN_X,
-                        y: MENU_BTN_Y0 + (i as f32) * MENU_BTN_STEP_Y,
-                        w: MENU_BTN_W,
-                        h: MENU_BTN_H,
-                    });
+                        MENU_BTN_X,
+                        MENU_BTN_Y0 + (i as f32) * MENU_BTN_STEP_Y,
+                        MENU_BTN_W,
+                        MENU_BTN_H,
+                    ));
                 }
+                Ui2dRenderer::push_text_shadow(
+                    &mut draws,
+                    &gpu.rpg_ui.font_small,
+                    176.0,
+                    456.0,
+                    1.0,
+                    rpg_ui::COL_GOLD,
+                    "WizRusty8 M3  |  New Game -> Party Creation  |  [C] Party Builder",
+                );
+                gpu.ui.render(
+                    &gpu.device,
+                    &mut encoder,
+                    &view,
+                    gpu.config.width,
+                    gpu.config.height,
+                    &draws,
+                );
+            }
+            AppScreen::PartyCreation => {
+                let draws =
+                    build_party_creation_draws(&gpu.ui, &gpu.rpg_ui, &self.party, &self.ui_state);
                 gpu.ui.render(
                     &gpu.device,
                     &mut encoder,
@@ -427,7 +496,9 @@ impl Wiz8App {
                 );
             }
             AppScreen::World3d => {
+                let mut level_name = String::from("World");
                 if let Some(scene) = &mut gpu.scene {
+                    level_name = scene.name.clone();
                     gpu.world.render(
                         &gpu.queue,
                         &mut encoder,
@@ -437,6 +508,23 @@ impl Wiz8App {
                         anim_time,
                     );
                 }
+                let overlay_draws = build_world_overlay_draws(
+                    &gpu.ui,
+                    &gpu.rpg_ui,
+                    &self.dbs,
+                    &self.party,
+                    &self.ui_state,
+                    &level_name,
+                    self.walk_mode,
+                );
+                gpu.ui.render_overlay(
+                    &gpu.device,
+                    &mut encoder,
+                    &view,
+                    gpu.config.width,
+                    gpu.config.height,
+                    &overlay_draws,
+                );
             }
         }
 
@@ -463,6 +551,18 @@ fn load_sti_sprites(
         .enumerate()
         .map(|(i, f)| ui.upload_frame(device, queue, &format!("{path}#{i}"), f))
         .collect()
+}
+
+fn slot_from_digit_key(code: KeyCode) -> Option<usize> {
+    match code {
+        KeyCode::Digit1 => Some(0),
+        KeyCode::Digit2 => Some(1),
+        KeyCode::Digit3 => Some(2),
+        KeyCode::Digit4 => Some(3),
+        KeyCode::Digit5 => Some(4),
+        KeyCode::Digit6 => Some(5),
+        _ => None,
+    }
 }
 
 impl ApplicationHandler for Wiz8App {
@@ -519,7 +619,7 @@ impl ApplicationHandler for Wiz8App {
         };
         surface.configure(&device, &config);
 
-        let ui = Ui2dRenderer::new(&device, format);
+        let ui = Ui2dRenderer::new(&device, &queue, format);
         let world = World3dRenderer::new(&device, format, config.width, config.height);
 
         let bg = load_sti_sprites(&self.vfs, &ui, &device, &queue, "Data/Options/INTRO_BG_MENU.STI")
@@ -547,6 +647,7 @@ impl ApplicationHandler for Wiz8App {
             &queue,
             "Data/Options/INTROTEXT_DEPRESSED.STI",
         );
+        let rpg_ui = RpgUiAssets::load(&self.vfs, &ui, &device, &queue);
 
         self.gpu = Some(GpuState {
             window: window.clone(),
@@ -563,10 +664,15 @@ impl ApplicationHandler for Wiz8App {
                 btn_highlight,
                 btn_depressed,
             },
+            rpg_ui,
             scene: None,
         });
 
-        if let Some(level_arg) = self.initial_level.clone() {
+        if self.start_party_creation {
+            self.enter_party_creation();
+            self.audio
+                .play_music_from_vfs(&self.vfs, "Data/Music/Main Menu Theme.mp3");
+        } else if let Some(level_arg) = self.initial_level.clone() {
             self.load_level_matching(&level_arg);
         } else {
             self.enter_main_menu();
@@ -597,52 +703,204 @@ impl ApplicationHandler for Wiz8App {
                     match event.state {
                         ElementState::Pressed => {
                             let fresh = self.keys_down.insert(code);
-                            match (self.screen, code) {
-                                (_, KeyCode::KeyM) if fresh => {
-                                    self.audio.toggle_mute();
+                            if code == KeyCode::KeyM && fresh {
+                                self.audio.toggle_mute();
+                                return;
+                            }
+                            match self.screen {
+                                AppScreen::MainMenu => match code {
+                                    KeyCode::Escape if fresh => event_loop.exit(),
+                                    KeyCode::KeyC if fresh => self.enter_party_creation(),
+                                    KeyCode::ArrowDown => {
+                                        let next = self.hovered_btn.map(|i| (i + 1) % 6).unwrap_or(0);
+                                        self.hovered_btn = Some(next);
+                                    }
+                                    KeyCode::ArrowUp => {
+                                        let prev = self.hovered_btn.map(|i| (i + 5) % 6).unwrap_or(0);
+                                        self.hovered_btn = Some(prev);
+                                    }
+                                    KeyCode::Enter | KeyCode::Space if fresh => {
+                                        let btn = self.hovered_btn.unwrap_or(0);
+                                        self.activate_menu_button(btn, event_loop);
+                                    }
+                                    _ => {}
+                                },
+                                AppScreen::PartyCreation => {
+                                    if let Some(slot) = slot_from_digit_key(code) {
+                                        if slot < self.party.members.len() {
+                                            self.ui_state.selected_slot = slot;
+                                        }
+                                        return;
+                                    }
+                                    match code {
+                                        KeyCode::Escape if fresh => self.enter_main_menu(),
+                                        KeyCode::Enter if fresh => {
+                                            self.load_level_matching("MONASTERY1");
+                                        }
+                                        KeyCode::ArrowUp => {
+                                            let n = AttributeKind::ALL.len();
+                                            self.ui_state.selected_attr =
+                                                (self.ui_state.selected_attr + n - 1) % n;
+                                        }
+                                        KeyCode::ArrowDown => {
+                                            let n = AttributeKind::ALL.len();
+                                            self.ui_state.selected_attr =
+                                                (self.ui_state.selected_attr + 1) % n;
+                                        }
+                                        KeyCode::ArrowRight | KeyCode::Equal => {
+                                            if let Some(hero) =
+                                                self.party.members.get_mut(self.ui_state.selected_slot)
+                                            {
+                                                let kind =
+                                                    AttributeKind::ALL[self.ui_state.selected_attr];
+                                                hero.adjust_attribute(kind, 1);
+                                            }
+                                        }
+                                        KeyCode::ArrowLeft | KeyCode::Minus => {
+                                            if let Some(hero) =
+                                                self.party.members.get_mut(self.ui_state.selected_slot)
+                                            {
+                                                let kind =
+                                                    AttributeKind::ALL[self.ui_state.selected_attr];
+                                                hero.adjust_attribute(kind, -1);
+                                            }
+                                        }
+                                        KeyCode::KeyR if fresh => {
+                                            if let Some(hero) =
+                                                self.party.members.get_mut(self.ui_state.selected_slot)
+                                            {
+                                                let next_race = hero.race.next();
+                                                hero.set_race_and_gender(next_race, hero.gender);
+                                            }
+                                        }
+                                        KeyCode::KeyX if fresh => {
+                                            if let Some(hero) =
+                                                self.party.members.get_mut(self.ui_state.selected_slot)
+                                            {
+                                                let next_gender = hero.gender.toggle();
+                                                hero.set_race_and_gender(hero.race, next_gender);
+                                            }
+                                        }
+                                        KeyCode::KeyF if fresh => {
+                                            if let Some(hero) =
+                                                self.party.members.get_mut(self.ui_state.selected_slot)
+                                            {
+                                                let next_prof = hero.profession.next();
+                                                hero.set_profession(next_prof);
+                                            }
+                                        }
+                                        KeyCode::KeyT if fresh => {
+                                            if let Some(hero) =
+                                                self.party.members.get_mut(self.ui_state.selected_slot)
+                                            {
+                                                hero.portrait_variant =
+                                                    hero.portrait_variant.wrapping_add(1);
+                                            }
+                                        }
+                                        _ => {}
+                                    }
                                 }
-                                (AppScreen::MainMenu, KeyCode::Escape) if fresh => {
-                                    event_loop.exit()
+                                AppScreen::World3d => {
+                                    if let Some(slot) = slot_from_digit_key(code) {
+                                        if slot < self.party.members.len() {
+                                            self.ui_state.selected_slot = slot;
+                                        }
+                                        return;
+                                    }
+                                    // Modal scroll handling when a DB browser is open
+                                    if matches!(
+                                        self.ui_state.overlay,
+                                        WorldOverlay::Items
+                                            | WorldOverlay::Spells
+                                            | WorldOverlay::Monsters
+                                    ) {
+                                        let total = self.active_browser_total();
+                                        match code {
+                                            KeyCode::ArrowDown => {
+                                                self.ui_state.scroll_list(1, total, BROWSER_PAGE_ROWS);
+                                                return;
+                                            }
+                                            KeyCode::ArrowUp => {
+                                                self.ui_state.scroll_list(-1, total, BROWSER_PAGE_ROWS);
+                                                return;
+                                            }
+                                            KeyCode::PageDown => {
+                                                self.ui_state.scroll_list(
+                                                    BROWSER_PAGE_ROWS as isize,
+                                                    total,
+                                                    BROWSER_PAGE_ROWS,
+                                                );
+                                                return;
+                                            }
+                                            KeyCode::PageUp => {
+                                                self.ui_state.scroll_list(
+                                                    -(BROWSER_PAGE_ROWS as isize),
+                                                    total,
+                                                    BROWSER_PAGE_ROWS,
+                                                );
+                                                return;
+                                            }
+                                            _ => {}
+                                        }
+                                    }
+
+                                    match code {
+                                        KeyCode::Escape if fresh => {
+                                            if self.ui_state.overlay != WorldOverlay::None {
+                                                self.ui_state.overlay = WorldOverlay::None;
+                                            } else {
+                                                self.enter_main_menu();
+                                            }
+                                        }
+                                        KeyCode::KeyC if fresh => self.enter_party_creation(),
+                                        KeyCode::KeyP if fresh => {
+                                            self.ui_state.toggle_overlay(WorldOverlay::Party);
+                                        }
+                                        KeyCode::KeyI if fresh => {
+                                            self.ui_state.toggle_overlay(WorldOverlay::Items);
+                                        }
+                                        KeyCode::KeyB if fresh => {
+                                            self.ui_state.toggle_overlay(WorldOverlay::Spells);
+                                        }
+                                        KeyCode::KeyO if fresh => {
+                                            self.ui_state.toggle_overlay(WorldOverlay::Monsters);
+                                        }
+                                        KeyCode::KeyH if fresh => {
+                                            self.ui_state.toggle_overlay(WorldOverlay::Help);
+                                        }
+                                        KeyCode::KeyU if fresh => {
+                                            self.ui_state.show_hud = !self.ui_state.show_hud;
+                                        }
+                                        KeyCode::KeyG if fresh => {
+                                            self.walk_mode = !self.walk_mode;
+                                            self.camera.velocity_y = 0.0;
+                                            self.update_window_title();
+                                        }
+                                        KeyCode::KeyN if fresh => {
+                                            self.cycle_landmark();
+                                        }
+                                        KeyCode::Space
+                                            if fresh
+                                                && self.walk_mode
+                                                && self.camera.grounded
+                                                && self.ui_state.overlay == WorldOverlay::None =>
+                                        {
+                                            self.camera.velocity_y = JUMP_VELOCITY;
+                                            self.camera.grounded = false;
+                                        }
+                                        KeyCode::BracketRight if fresh => {
+                                            let next =
+                                                (self.current_level_idx + 1) % self.level_keys.len();
+                                            self.load_level_by_idx(next);
+                                        }
+                                        KeyCode::BracketLeft if fresh => {
+                                            let len = self.level_keys.len();
+                                            let prev = (self.current_level_idx + len - 1) % len;
+                                            self.load_level_by_idx(prev);
+                                        }
+                                        _ => {}
+                                    }
                                 }
-                                (AppScreen::MainMenu, KeyCode::ArrowDown) => {
-                                    let next = self.hovered_btn.map(|i| (i + 1) % 6).unwrap_or(0);
-                                    self.hovered_btn = Some(next);
-                                }
-                                (AppScreen::MainMenu, KeyCode::ArrowUp) => {
-                                    let prev = self.hovered_btn.map(|i| (i + 5) % 6).unwrap_or(0);
-                                    self.hovered_btn = Some(prev);
-                                }
-                                (AppScreen::MainMenu, KeyCode::Enter | KeyCode::Space) if fresh => {
-                                    let btn = self.hovered_btn.unwrap_or(0);
-                                    self.activate_menu_button(btn, event_loop);
-                                }
-                                (AppScreen::World3d, KeyCode::Escape) if fresh => {
-                                    self.enter_main_menu();
-                                }
-                                (AppScreen::World3d, KeyCode::KeyG) if fresh => {
-                                    self.walk_mode = !self.walk_mode;
-                                    self.camera.velocity_y = 0.0;
-                                    self.update_window_title();
-                                }
-                                (AppScreen::World3d, KeyCode::KeyN) if fresh => {
-                                    self.cycle_landmark();
-                                }
-                                (AppScreen::World3d, KeyCode::Space)
-                                    if fresh && self.walk_mode && self.camera.grounded =>
-                                {
-                                    self.camera.velocity_y = JUMP_VELOCITY;
-                                    self.camera.grounded = false;
-                                }
-                                (AppScreen::World3d, KeyCode::BracketRight) if fresh => {
-                                    let next = (self.current_level_idx + 1) % self.level_keys.len();
-                                    self.load_level_by_idx(next);
-                                }
-                                (AppScreen::World3d, KeyCode::BracketLeft) if fresh => {
-                                    let len = self.level_keys.len();
-                                    let prev = (self.current_level_idx + len - 1) % len;
-                                    self.load_level_by_idx(prev);
-                                }
-                                _ => {}
                             }
                         }
                         ElementState::Released => {
@@ -673,7 +931,10 @@ impl ApplicationHandler for Wiz8App {
                             None
                         });
                     }
-                } else if self.mouse_dragging {
+                } else if self.screen == AppScreen::World3d
+                    && self.mouse_dragging
+                    && self.ui_state.overlay == WorldOverlay::None
+                {
                     if let Some((lx, ly)) = self.last_mouse {
                         let dx = (position.x - lx) as f32;
                         let dy = (position.y - ly) as f32;
@@ -693,6 +954,26 @@ impl ApplicationHandler for Wiz8App {
                             if let Some(btn) = self.pressed_btn.take() {
                                 if self.hovered_btn == Some(btn) {
                                     self.activate_menu_button(btn, event_loop);
+                                }
+                            }
+                        }
+                    }
+                } else if self.screen == AppScreen::PartyCreation
+                    && button == MouseButton::Left
+                    && state == ElementState::Pressed
+                {
+                    if let (Some(gpu), Some((mx, my))) = (&self.gpu, self.last_mouse) {
+                        if let Some((vx, vy)) = Ui2dRenderer::window_to_virtual(
+                            mx as f32,
+                            my as f32,
+                            gpu.config.width as f32,
+                            gpu.config.height as f32,
+                        ) {
+                            // Clicking a party roster card on the left selects that hero
+                            if (18.0..=194.0).contains(&vx) && vy >= 72.0 {
+                                let slot = ((vy - 72.0) / 58.0) as usize;
+                                if slot < self.party.members.len() {
+                                    self.ui_state.selected_slot = slot;
                                 }
                             }
                         }
@@ -728,6 +1009,56 @@ fn run_headless_check(vfs: &Wiz8Vfs) {
         "LEVELS.DBS: {} entries (sample[0] = {:?})",
         levels_db.entries.len(),
         levels_db.entries.first().map(|e| &e.display_name)
+    );
+    let items_db = ItemsDb::parse(&vfs.read("Data/Databases/ITEMS.DBS").unwrap()).unwrap();
+    println!(
+        "ITEMS.DBS: {} items (sample[0] = {:?}, {} gold)",
+        items_db.items.len(),
+        items_db.items.first().map(|i| &i.name),
+        items_db.items.first().map(|i| i.price).unwrap_or(0)
+    );
+    let spells_db =
+        SpellsDb::parse(&vfs.read("Data/Databases/SPELLTABLES.DBS").unwrap()).unwrap();
+    println!(
+        "SPELLTABLES.DBS: {} spells (version {})",
+        spells_db.spells.len(),
+        spells_db.version
+    );
+    let monsters_db =
+        MonstersDb::parse(&vfs.read("Data/Databases/MONSTERS.DBS").unwrap()).unwrap();
+    println!(
+        "MONSTERS.DBS: {} monsters (sample[0] = {:?} -> {}.MLS)",
+        monsters_db.monsters.len(),
+        monsters_db.monsters.first().map(|m| &m.name),
+        monsters_db
+            .monsters
+            .first()
+            .map(|m| m.model_stem.as_str())
+            .unwrap_or("")
+    );
+    let npc_bytes = vfs.read("Data/Databases/NPC.DBS").unwrap();
+    let npcs_db = NpcDb::parse(&npc_bytes).unwrap();
+    println!(
+        "NPC.DBS: {} NPCs ({}/{} bytes exact)",
+        npcs_db.npcs.len(),
+        npcs_db.bytes_consumed,
+        npc_bytes.len()
+    );
+    let facts_db = FactDb::parse(&vfs.read("Data/Databases/FACT.DBS").unwrap()).unwrap();
+    println!(
+        "FACT.DBS: {} facts (sample[0] = {:?})",
+        facts_db.facts.len(),
+        facts_db.facts.first().map(|f| &f.name)
+    );
+    let large_font = BitmapFont::parse(&vfs.read("Data/Fonts/LARGEFONT.STI").unwrap()).unwrap();
+    let text_font =
+        BitmapFont::parse(&vfs.read("Data/Fonts/WIZ_TEXT_FONT.STI").unwrap()).unwrap();
+    println!(
+        "Fonts verified: LARGEFONT.STI ({} glyphs, {}px), WIZ_TEXT_FONT.STI ({} glyphs, {}px)",
+        large_font.glyphs.len(),
+        large_font.line_height,
+        text_font.glyphs.len(),
+        text_font.line_height
     );
     let bg = StiImage::parse(&vfs.read("Data/Options/INTRO_BG_MENU.STI").unwrap()).unwrap();
     println!(
@@ -781,6 +1112,12 @@ fn run_headless_check(vfs: &Wiz8Vfs) {
         }
     }
     println!("MON 3D Models verified: {mon_ok}/{mon_non_empty}");
+    let party = Party::default_starter();
+    println!(
+        "Default Party verified: {} heroes (all eligible: {})",
+        party.members.len(),
+        party.members.iter().all(|h| h.is_profession_valid())
+    );
 }
 
 fn main() {
@@ -809,7 +1146,7 @@ fn main() {
         return;
     }
 
-    let event_loop = EventLoop::new().expect("create event loop");
-    let mut app = Wiz8App::new(vfs, cli.level);
+    let event_loop = EventLoop::new().expect("create winit event loop");
+    let mut app = Wiz8App::new(vfs, cli.level, cli.party_creation);
     event_loop.run_app(&mut app).expect("run event loop");
 }
