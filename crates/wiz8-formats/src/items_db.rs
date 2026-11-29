@@ -78,11 +78,13 @@ impl ItemRecord {
             14 => "Gadget",
             15 => "Bomb/Stix",
             16 => "Potion",
-            17 => "Scroll",
+            17 => "Misc",
             18 => "Powder",
             19 => "Spellbook",
-            20 => "Key",
+            20 => "Scroll",
             21 => "Quest/Misc",
+            22 => "Other",
+            23 => "Key",
             _ => "Other",
         }
     }

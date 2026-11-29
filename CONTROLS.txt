@@ -1,5 +1,5 @@
 ====================================================================
-  WizRusty8 — Controls & Launch Guide (Milestone 10)
+  WizRusty8 — Controls & Launch Guide (Milestone 11)
 ====================================================================
 
 LAUNCH COMMANDS (PowerShell in d:\AntigravityFolder\Wizardry8Redo)
@@ -88,6 +88,7 @@ MILESTONE 4–10 GAMEPLAY: FORMATION, 3D COMBAT, SKILLS, QUESTS, LOCKS & SHOPS
                        Torso, Legs, Hands/Feet, Cloak/Ring — 1-6 Hero, Click/Enter)
   R                    Camp & Rest (restore full Party HP, Stamina & SP)
   F5                   Quicksave (saves/quicksave.w8s - W8RS v4 incl. Formation!)
+  F6                   Cycle Time of Day (Dawn / Day / Dusk / Night 3D Sky Dome!)
   F9                   Quickload (restores level, pose, party, 7-slot gear & facts)
 
 LIVE 3D PHASE-BASED COMBAT CONTROLS (WHEN IN COMBAT)

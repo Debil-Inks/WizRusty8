@@ -7,9 +7,11 @@ pub struct AudioEngine {
     _stream: Option<OutputStream>,
     handle: Option<OutputStreamHandle>,
     music_sink: Option<Sink>,
+    ambient_sink: Option<Sink>,
     muted: bool,
     volume: f32,
     current_track: Option<String>,
+    current_ambient: Option<String>,
 }
 
 impl AudioEngine {
@@ -21,9 +23,11 @@ impl AudioEngine {
                     _stream: Some(stream),
                     handle: Some(handle),
                     music_sink: None,
+                    ambient_sink: None,
                     muted: false,
                     volume: 0.45,
                     current_track: None,
+                    current_ambient: None,
                 }
             }
             Err(e) => {
@@ -32,9 +36,11 @@ impl AudioEngine {
                     _stream: None,
                     handle: None,
                     music_sink: None,
+                    ambient_sink: None,
                     muted: true,
                     volume: 0.0,
                     current_track: None,
+                    current_ambient: None,
                 }
             }
         }
@@ -96,10 +102,54 @@ impl AudioEngine {
         }
     }
 
+    /// Plays a looping environmental ambient WAV from `SOUND.SLF` (beach waves, swamp, wind, cave drips).
+    pub fn play_ambient_from_vfs(&mut self, vfs: &Wiz8Vfs, virtual_path: &str) {
+        if self.current_ambient.as_deref() == Some(virtual_path) {
+            return;
+        }
+        let Some(handle) = &self.handle else {
+            return;
+        };
+        let bytes = match vfs.read(virtual_path) {
+            Ok(b) => b,
+            Err(e) => {
+                log::warn!("Could not load ambient '{virtual_path}': {e}");
+                return;
+            }
+        };
+        let decoder = match Decoder::new(Cursor::new(bytes)) {
+            Ok(d) => d.repeat_infinite(),
+            Err(e) => {
+                log::warn!("Could not decode ambient '{virtual_path}': {e}");
+                return;
+            }
+        };
+        if let Some(old) = self.ambient_sink.take() {
+            old.stop();
+        }
+        if let Ok(sink) = Sink::try_new(handle) {
+            sink.set_volume(if self.muted { 0.0 } else { self.volume * 0.35 });
+            sink.append(decoder);
+            self.ambient_sink = Some(sink);
+            self.current_ambient = Some(virtual_path.to_string());
+            log::info!("Playing ambient loop: {virtual_path}");
+        }
+    }
+
+    pub fn stop_ambient(&mut self) {
+        if let Some(old) = self.ambient_sink.take() {
+            old.stop();
+        }
+        self.current_ambient = None;
+    }
+
     pub fn toggle_mute(&mut self) -> bool {
         self.muted = !self.muted;
         if let Some(sink) = &self.music_sink {
             sink.set_volume(if self.muted { 0.0 } else { self.volume });
+        }
+        if let Some(sink) = &self.ambient_sink {
+            sink.set_volume(if self.muted { 0.0 } else { self.volume * 0.35 });
         }
         self.muted
     }
@@ -183,6 +233,27 @@ impl SfxKind {
 impl Default for AudioEngine {
     fn default() -> Self {
         Self::new()
+    }
+}
+
+/// Maps a Wizardry 8 level VFS key to a verified looping `SOUND.SLF` ambient WAV.
+pub fn ambient_for_level(level_key: &str) -> &'static str {
+    let u = level_key.to_ascii_uppercase();
+    if u.contains("MONASTERY1") || u.contains("BAYJIN") {
+        "Data/Sound/AMBIENTS/AMB WATER BEACH 01.WAV"
+    } else if u.contains("SWAMP") {
+        "Data/Sound/AMBIENTS/AMB SWAMP 01.WAV"
+    } else if u.contains("ARNIKA")
+        || u.contains("TRYNNIE")
+        || u.contains("CONNECTIVE")
+        || u.contains("CAMP")
+        || u.contains("MOUNTAINPASS")
+        || u.contains("RAPAXEXTERIOR")
+        || u.contains("ASCENSION")
+    {
+        "Data/Sound/AMBIENTS/AMB WIND 01.WAV"
+    } else {
+        "Data/Sound/AMBIENTS/AMB WATER DRIPPING IN CAVE.WAV"
     }
 }
 

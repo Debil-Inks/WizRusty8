@@ -85,6 +85,10 @@ impl InventoryItem {
         }
     }
 
+    pub fn is_key(&self) -> bool {
+        self.category == 23 || self.name.to_ascii_lowercase().contains("key")
+    }
+
     pub fn is_consumable_heal(&self) -> bool {
         let lower = self.name.to_ascii_lowercase();
         (self.category == 16 && (lower.contains("heal") || lower.contains("cure") || lower.contains("restor") || lower.contains("potion")))
@@ -116,6 +120,8 @@ impl InventoryItem {
             }
         } else if self.armor_class != 0 {
             format!("AC {:+}", self.armor_class)
+        } else if self.is_key() {
+            "KEY".to_string()
         } else if self.is_consumable_heal() {
             "HEAL +30 HP".to_string()
         } else {

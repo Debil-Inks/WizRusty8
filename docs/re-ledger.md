@@ -199,6 +199,18 @@ All binary observations below were collected from the shipped GOG Windows instal
   - `rec[228]` (`u8`): primary attack rating; `rec[229]` (`u8`): attacks/swings per round (`1..3`).
   - `rec[385..389]` (`u32`): exact XP value (`Swarming Roach = 390`, `Wolf Spider = 2,050`, `Pustulant Slime = 2,670`, `Lay Brother = 3,619`, `Savant Trooper = 6,263`, `Gregor = 8,061`, `Steelhide = 20,036`, `Nebdar = 466,290`).
 
+## Verified Keys, Scrolls & Ambient Audio Loops (Milestone 11)
+
+### 26. `ITEMS.DBS` Keys (`cat=23`), Scrolls (`cat=20`) & `SOUND.SLF` Looping Ambients
+- Verified directly against `Data/Databases/ITEMS.DBS`:
+  - `cat=20` (`sub=33`) = Scrolls (`#384 Scroll of Magic Screen`, `#389 Scroll of Knock Knock`, `#396 Scroll of Fireball`, `#408 Scroll of Heal All`).
+  - `cat=23` (`sub=35`) = Keys (`#421 Key of Serenity`, `#433 Tarnished Brass Key`, `#446 Storage Key`, `#454 Portcullis Key`, `#571 Sea Cave Gate Key`, `#588 Wheel Key`).
+- Verified directly against `Data/Sound/SOUND.SLF` (`AMBIENTS/`):
+  - `AMBIENTS/AMB WATER BEACH 01.WAV` (`330,796` bytes — Lower Monastery / Bayjin shoreline)
+  - `AMBIENTS/AMB SWAMP 01.WAV` (`319,600` bytes — Swamp)
+  - `AMBIENTS/AMB WIND 01.WAV` (`405,342` bytes — Arnika / Trynton / Mountain outdoor zones)
+  - `AMBIENTS/AMB WATER DRIPPING IN CAVE.WAV` (`239,658` bytes — underground caves & dungeons)
+
 ## Open Unknowns for Future Milestones
 - `.PVL` placed triggers/switches/zone-portal geometry & automatic level transitions.
 - `.OCT` octree spatial partitioning & frustum/portal visibility culling.

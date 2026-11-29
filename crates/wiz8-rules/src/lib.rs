@@ -22,7 +22,7 @@ pub use inventory::{Equipment, EquipmentSlot, InventoryItem};
 pub use lockpick::{LockpickOutcome, LockpickState, TrapKind};
 pub use party::{AttributeKind, Attributes, Character, Party};
 pub use professions::{Profession, SpellSchool};
-pub use quests::{QuestEntry, QuestJournal, QuestStatus};
+pub use quests::{find_nsf_quest_reward, NsfQuestReward, QuestEntry, QuestJournal, QuestStatus};
 pub use races::{Gender, Race, Resistances};
 pub use rpc::{find_rpc_for_nsf, RpcTemplate, ICONIC_RPCS};
 pub use save::SaveSnapshot;

@@ -27,7 +27,7 @@ use winit::event::{ElementState, MouseButton, MouseScrollDelta, WindowEvent};
 use winit::event_loop::{ActiveEventLoop, EventLoop};
 use winit::keyboard::{KeyCode, PhysicalKey};
 use winit::window::{Window, WindowId};
-use wiz8_audio::{music_for_level, AudioEngine, SfxKind};
+use wiz8_audio::{ambient_for_level, music_for_level, AudioEngine, SfxKind};
 use wiz8_formats::fact_db::FactDb;
 use wiz8_formats::font::BitmapFont;
 use wiz8_formats::items_db::ItemsDb;
@@ -45,9 +45,9 @@ use wiz8_render::collision::{EYE_HEIGHT, GRAVITY, JUMP_VELOCITY, MAX_STEP_UP, PL
 use wiz8_render::ui2d::{GpuSprite, Ui2dRenderer, UiDrawCall, VIRTUAL_HEIGHT, VIRTUAL_WIDTH};
 use wiz8_render::world3d::{FlyCamera, GpuLevelScene, InteractableKind, World3dRenderer};
 use wiz8_rules::{
-    find_rpc_for_nsf, AttributeKind, CombatEnemy, CombatOutcome, CombatSpell, CombatState,
-    EnemyAbility, EnemyRange, FormationZone, InventoryItem, LockpickOutcome, LockpickState, Party,
-    PlannedAction, QuestJournal, SaveSnapshot, SkillKind,
+    find_nsf_quest_reward, find_rpc_for_nsf, AttributeKind, CombatEnemy, CombatOutcome,
+    CombatSpell, CombatState, EnemyAbility, EnemyRange, FormationZone, InventoryItem,
+    LockpickOutcome, LockpickState, Party, PlannedAction, QuestJournal, SaveSnapshot, SkillKind,
 };
 use wiz8_vfs::Wiz8Vfs;
 
@@ -89,8 +89,8 @@ enum AppScreen {
 #[derive(Debug, Clone)]
 enum NearbyTarget {
     Chest { idx: usize, name: String, locked: bool },
-    Door { idx: usize, name: String, locked: bool },
-    Switch { idx: usize, name: String },
+    Door { idx: usize, name: String, locked: bool, required_key: Option<String> },
+    Switch { idx: usize, name: String, position: Vec3 },
     ZonePortal { name: String, target_level: String },
     Npc { label: String },
     Enemy { idx: usize, label: String, mon_key: String },
@@ -321,6 +321,8 @@ impl Wiz8App {
                 }
                 self.update_window_title();
                 self.audio.play_music_from_vfs(&self.vfs, music_for_level(&key));
+                self.audio
+                    .play_ambient_from_vfs(&self.vfs, ambient_for_level(&key));
             }
             Err(e) => {
                 log::error!("Failed to load level {key}: {e}");
@@ -358,9 +360,27 @@ impl Wiz8App {
     fn enter_main_menu(&mut self) {
         self.screen = AppScreen::MainMenu;
         self.mouse_dragging = false;
+        self.audio.stop_ambient();
         self.update_window_title();
         self.audio
             .play_music_from_vfs(&self.vfs, "Data/Music/Main Menu Theme.mp3");
+    }
+
+    fn item_from_db_id(&self, id: usize) -> Option<InventoryItem> {
+        let rec = self.dbs.items.get(id)?;
+        Some(InventoryItem {
+            item_id: rec.id,
+            name: rec.name.clone(),
+            category: rec.category,
+            range: rec.range,
+            initiative: rec.initiative,
+            to_hit: rec.to_hit,
+            min_damage: rec.min_damage,
+            max_damage: rec.max_damage,
+            armor_class: rec.armor_class,
+            price: rec.price,
+            weight_tenths: rec.weight_tenths,
+        })
     }
 
     fn enter_party_creation(&mut self) {
@@ -464,10 +484,12 @@ impl Wiz8App {
                         idx: i,
                         name: ch.name.clone(),
                         locked: *locked,
+                        required_key: ch.required_key.clone(),
                     },
                     InteractableKind::Switch => NearbyTarget::Switch {
                         idx: i,
                         name: ch.name.clone(),
+                        position: ch.position,
                     },
                     InteractableKind::ZonePortal { target_level } => NearbyTarget::ZonePortal {
                         name: ch.name.clone(),
@@ -514,9 +536,22 @@ impl Wiz8App {
                     format!("[F] Open {name} ({meters:.1}m)")
                 }
             }
-            NearbyTarget::Door { name, locked, .. } => {
+            NearbyTarget::Door {
+                name,
+                locked,
+                required_key,
+                ..
+            } => {
                 if locked {
-                    format!("[F] Pick Locked Door: {name} ({meters:.1}m)")
+                    if let Some(k) = required_key {
+                        if self.party.has_key(&k) {
+                            format!("[F] Unlock {name} with {k} ({meters:.1}m)")
+                        } else {
+                            format!("[F] Pick Lock: {name} (or {k}, {meters:.1}m)")
+                        }
+                    } else {
+                        format!("[F] Pick Locked Door: {name} ({meters:.1}m)")
+                    }
                 } else {
                     format!("[F] Open Door: {name} ({meters:.1}m)")
                 }
@@ -549,24 +584,48 @@ impl Wiz8App {
                     self.loot_chest_by_idx(idx, &name, false);
                 }
             }
-            NearbyTarget::Door { idx, name, locked } => {
+            NearbyTarget::Door {
+                idx,
+                name,
+                locked,
+                required_key,
+            } => {
                 if locked {
-                    self.start_lockpick_for(idx, &name, true);
+                    if let Some(key_name) = required_key.filter(|k| self.party.has_key(k)) {
+                        self.open_door_by_idx(idx, &name);
+                        self.show_toast(format!("Used {key_name} to unlock & open {name}!"));
+                    } else {
+                        self.start_lockpick_for(idx, &name, true);
+                    }
                 } else {
                     self.open_door_by_idx(idx, &name);
                 }
             }
-            NearbyTarget::Switch { idx, name } => {
+            NearbyTarget::Switch {
+                idx,
+                name,
+                position,
+            } => {
+                let mut linked_door: Option<(String, String)> = None;
                 if let Some(scene) = self.gpu.as_mut().and_then(|g| g.scene.as_mut()) {
                     if let Some(sw) = scene.interactables.get_mut(idx) {
                         sw.opened = true;
                         self.opened_chests.insert(sw.id.clone());
                     }
+                    linked_door = scene.open_nearest_locked_door(position);
                 }
                 self.audio.play_sfx(&self.vfs, SfxKind::LeverPull);
                 self.journal
                     .set_fact(9002, "WIZ8_MONASTERY_LOCK_OPENED");
-                self.show_toast(format!("Pulled {name}! A distant mechanism clicks open."));
+                if let Some((door_id, door_name)) = linked_door {
+                    self.opened_chests.insert(door_id);
+                    self.audio.play_sfx(&self.vfs, SfxKind::DoorOpen);
+                    self.show_toast(format!(
+                        "Pulled {name}! Linked door '{door_name}' swings open!"
+                    ));
+                } else {
+                    self.show_toast(format!("Pulled {name}! A distant mechanism clicks open."));
+                }
             }
             NearbyTarget::ZonePortal { name, target_level } => {
                 self.audio.play_sfx(&self.vfs, SfxKind::DoorOpen);
@@ -614,9 +673,16 @@ impl Wiz8App {
         self.party.gold += gold_bonus;
         let loot_name = loot.name.clone();
         self.party.backpack.push(loot);
+        let mut found_wheel_key = false;
         if name.to_ascii_lowercase().contains("starter") {
             self.journal
                 .set_fact(9001, "WIZ8_MONASTERY_STARTER_LOOTED");
+            if !self.party.has_key("Wheel Key") {
+                if let Some(key_item) = self.item_from_db_id(588) {
+                    self.party.backpack.push(key_item);
+                    found_wheel_key = true;
+                }
+            }
         }
         if bonus_locked {
             self.journal.set_fact(9002, "WIZ8_MONASTERY_LOCK_OPENED");
@@ -628,9 +694,15 @@ impl Wiz8App {
             }
         }
         self.audio.play_sfx(&self.vfs, SfxKind::ChestOpen);
-        self.show_toast(format!(
-            "Opened {name}! Found {loot_name} & +{gold_bonus} Gold!"
-        ));
+        if found_wheel_key {
+            self.show_toast(format!(
+                "Opened {name}! Found {loot_name}, Wheel Key & +{gold_bonus} Gold!"
+            ));
+        } else {
+            self.show_toast(format!(
+                "Opened {name}! Found {loot_name} & +{gold_bonus} Gold!"
+            ));
+        }
     }
 
     fn open_door_by_idx(&mut self, idx: usize, name: &str) {
@@ -697,8 +769,25 @@ impl Wiz8App {
         let key = self.nsf_keys[idx].clone();
         if let Ok(bytes) = self.vfs.read(&key) {
             if let Ok(script) = NsfScript::parse(&key, &bytes) {
-                if key.to_ascii_uppercase().contains("NPC_MYLES") {
-                    self.journal.set_fact(28, "FACT_ARNIKA_MYLES_MEET_ONCE");
+                // Real .NSF quest scripting & FACT.DBS reward hooks!
+                if let Some(rew) = find_nsf_quest_reward(&key) {
+                    if self.journal.set_fact(rew.fact_id, rew.fact_name) {
+                        self.party.gold += rew.gold;
+                        for h in &mut self.party.members {
+                            if h.hp > 0 {
+                                h.award_xp(rew.xp_each);
+                            }
+                        }
+                        if let Some(item_id) = rew.reward_item_id {
+                            if let Some(it) = self.item_from_db_id(item_id) {
+                                if !self.party.has_key(&it.name) {
+                                    self.party.backpack.push(it);
+                                }
+                            }
+                        }
+                        self.audio.play_sfx(&self.vfs, SfxKind::LevelUp);
+                        self.show_toast(rew.message);
+                    }
                 }
                 self.dialogue = Some(DialogueSession::from_script(script, idx));
                 self.ui_state.overlay = WorldOverlay::Dialogue;
@@ -1373,11 +1462,11 @@ impl Wiz8App {
                 Ui2dRenderer::push_text_shadow(
                     &mut draws,
                     &gpu.rpg_ui.font_small,
-                    48.0,
+                    44.0,
                     456.0,
                     1.0,
                     rpg_ui::COL_GOLD,
-                    "WizRusty8 M10 | Live 3D Combat, 5-Zone Formation, Real DBS Stats & 3D Doors",
+                    "WizRusty8 M11 | Living World: Keys, Switches, Sky Domes, Ambients & 3D Combat",
                 );
                 gpu.ui.render(
                     &gpu.device,
@@ -1404,6 +1493,9 @@ impl Wiz8App {
                 let mut level_name = String::from("World");
                 if let Some(scene) = &mut gpu.scene {
                     level_name = scene.name.clone();
+                    if scene.is_outdoor {
+                        scene.sky_time_hours = (scene.sky_time_hours + dt * 0.04).rem_euclid(24.0);
+                    }
                     if self.ui_state.overlay == WorldOverlay::None
                         || self.ui_state.overlay == WorldOverlay::Combat
                     {
@@ -2344,6 +2436,15 @@ impl ApplicationHandler for Wiz8App {
                                             }
                                         }
                                         KeyCode::F5 if fresh => self.quicksave(),
+                                        KeyCode::F6 if fresh => {
+                                            if let Some(scene) = self.gpu.as_mut().and_then(|g| g.scene.as_mut()) {
+                                                let lbl = scene.advance_time_of_day();
+                                                self.audio.play_sfx(&self.vfs, SfxKind::UiClick);
+                                                self.show_toast(format!(
+                                                    "Time of Day: {lbl} (3D Sky Dome & horizon lighting updated)"
+                                                ));
+                                            }
+                                        }
                                         KeyCode::F9 if fresh => self.quickload(),
                                         KeyCode::Tab if fresh => {
                                             self.show_minimap = !self.show_minimap;

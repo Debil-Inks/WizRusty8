@@ -37,6 +37,74 @@ impl Default for QuestJournal {
     }
 }
 
+/// Verified `.NSF` NPC quest reward & `FACT.DBS` hook (Milestone 11).
+#[derive(Debug, Clone, Copy)]
+pub struct NsfQuestReward {
+    pub nsf_stem: &'static str,
+    pub fact_id: u32,
+    pub fact_name: &'static str,
+    pub xp_each: u32,
+    pub gold: u32,
+    /// Optional real `ITEMS.DBS` item ID (e.g. `#588` Wheel Key, `#433` Tarnished Brass Key, `#446` Storage Key).
+    pub reward_item_id: Option<usize>,
+    pub message: &'static str,
+}
+
+pub const NSF_QUEST_REWARDS: &[NsfQuestReward] = &[
+    NsfQuestReward {
+        nsf_stem: "NPC_VI",
+        fact_id: 193,
+        fact_name: "FACT_VI_RESCUED",
+        xp_each: 200,
+        gold: 75,
+        reward_item_id: Some(588), // Wheel Key
+        message: "Vi Domina hands you the Wheel Key for the Monastery gate (+200 XP, +75g)!",
+    },
+    NsfQuestReward {
+        nsf_stem: "NPC_MYLES",
+        fact_id: 28,
+        fact_name: "FACT_ARNIKA_MYLES_MEET_ONCE",
+        xp_each: 250,
+        gold: 120,
+        reward_item_id: Some(433), // Tarnished Brass Key
+        message: "Myles slips you a Tarnished Brass Key for prison/cell locks (+250 XP, +120g)!",
+    },
+    NsfQuestReward {
+        nsf_stem: "NPC_BURZ",
+        fact_id: 9010,
+        fact_name: "WIZ8_BURZ_TRYNTON_GIFT",
+        xp_each: 300,
+        gold: 100,
+        reward_item_id: Some(446), // Storage Key
+        message: "Burz shares Trynton intel and a Storage Key for vaults/safes (+300 XP, +100g)!",
+    },
+    NsfQuestReward {
+        nsf_stem: "NPC_ANTONE",
+        fact_id: 9011,
+        fact_name: "WIZ8_ANTONE_ARMORY_TIP",
+        xp_each: 350,
+        gold: 150,
+        reward_item_id: Some(454), // Portcullis Key
+        message: "Antone gives you a Portcullis Key for castle gates (+350 XP, +150g)!",
+    },
+    NsfQuestReward {
+        nsf_stem: "NPC_RFS81A",
+        fact_id: 68,
+        fact_name: "FACT_RFS81_HAS_BEEN_FIXED",
+        xp_each: 450,
+        gold: 0,
+        reward_item_id: Some(421), // Key of Serenity
+        message: "RFS-81 transfers the Key of Serenity & diagnostic data (+450 XP)!",
+    },
+];
+
+pub fn find_nsf_quest_reward(nsf_key: &str) -> Option<&'static NsfQuestReward> {
+    let upper = nsf_key.to_ascii_uppercase();
+    NSF_QUEST_REWARDS
+        .iter()
+        .find(|r| upper.contains(r.nsf_stem))
+}
+
 impl QuestJournal {
     pub fn new() -> Self {
         Self {

@@ -565,6 +565,14 @@ impl Party {
         }
     }
 
+    /// Returns `true` if the party backpack carries a matching key (e.g. `"Wheel Key"`).
+    pub fn has_key(&self, key_name: &str) -> bool {
+        let needle = key_name.to_ascii_lowercase();
+        self.backpack.iter().any(|it| {
+            it.is_key() && it.name.to_ascii_lowercase().contains(&needle)
+        })
+    }
+
     /// Equips `backpack[bp_idx]` onto `members[hero_idx]` (or drinks potion), swapping prior item back.
     pub fn use_or_equip_backpack_item(&mut self, hero_idx: usize, bp_idx: usize) -> Option<String> {
         if hero_idx >= self.members.len() || bp_idx >= self.backpack.len() {
@@ -705,6 +713,30 @@ mod tests {
         assert!(party.members[0].equipment.head.is_some());
         assert!(party.members[0].equipment.accessory.is_some());
         assert_eq!(party.members[0].armor_class(), ac_before + 7);
+    }
+
+    #[test]
+    fn keys_and_nsf_quest_rewards_work() {
+        use crate::quests::find_nsf_quest_reward;
+        let mut party = Party::default_starter();
+        assert!(!party.has_key("Wheel Key"));
+        party.backpack.push(InventoryItem {
+            item_id: 588,
+            name: "Wheel Key".to_string(),
+            category: 23,
+            range: 0,
+            initiative: 0,
+            to_hit: 0,
+            min_damage: 0,
+            max_damage: 0,
+            armor_class: 0,
+            price: 0,
+            weight_tenths: 2,
+        });
+        assert!(party.has_key("Wheel Key"));
+        let vi_rew = find_nsf_quest_reward("DATA/NPC SCRIPTS/NPC_VI.NSF").expect("Vi reward");
+        assert_eq!(vi_rew.reward_item_id, Some(588));
+        assert_eq!(vi_rew.fact_id, 193);
     }
 
     #[test]

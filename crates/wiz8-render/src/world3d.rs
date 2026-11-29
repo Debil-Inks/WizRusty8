@@ -211,6 +211,8 @@ pub struct WorldInteractable {
     pub has_native_mesh: bool,
     /// Real embedded 3D `STMesh` door/safe/coffin geometry parsed directly from the `.PVL` file!
     pub embedded_model: Option<EmbeddedPropModel>,
+    /// Optional real `ITEMS.DBS` key name that unlocks this door/chest directly (e.g. `"Wheel Key"`).
+    pub required_key: Option<String>,
     /// Fallback index into `GpuLevelScene::textures` when `embedded_model` is `None`.
     pub tex_idx: usize,
 }
@@ -278,6 +280,9 @@ pub struct GpuLevelScene {
     pub spawn_yaw: f32,
     pub landmarks: Vec<(String, [f32; 3])>,
     pub atmosphere: ZoneAtmosphere,
+    pub is_outdoor: bool,
+    /// Dynamic in-world time of day in hours (`0.0..24.0`, starts at 10.5 = Morning).
+    pub sky_time_hours: f32,
     pub lights: Vec<PvlLight>,
     pub collider: LevelCollider,
     pub wpt: Option<WptGraph>,
@@ -286,6 +291,8 @@ pub struct GpuLevelScene {
     pub interactables: Vec<WorldInteractable>,
     pub projectiles: Vec<SpellProjectile>,
     vertex_buffer: wgpu::Buffer,
+    sky_vb: wgpu::Buffer,
+    sky_scratch: Vec<WorldVertex>,
     prop_vb: wgpu::Buffer,
     prop_batches: Vec<DrawBatch>,
     prop_scratch: Vec<WorldVertex>,
@@ -294,6 +301,42 @@ pub struct GpuLevelScene {
 }
 
 impl GpuLevelScene {
+    pub fn time_of_day_label(&self) -> &'static str {
+        let h = self.sky_time_hours.rem_euclid(24.0);
+        if (5.5..8.5).contains(&h) {
+            "Dawn"
+        } else if (8.5..17.5).contains(&h) {
+            "Day"
+        } else if (17.5..20.5).contains(&h) {
+            "Dusk"
+        } else {
+            "Night"
+        }
+    }
+
+    pub fn advance_time_of_day(&mut self) -> &'static str {
+        self.sky_time_hours = (self.sky_time_hours + 6.0).rem_euclid(24.0);
+        self.time_of_day_label()
+    }
+
+    /// Unlocks and swings open the nearest still-closed 3D door (used when pulling a `.PVL` switch/lever!).
+    pub fn open_nearest_locked_door(&mut self, from: Vec3) -> Option<(String, String)> {
+        let best_idx = self
+            .interactables
+            .iter()
+            .enumerate()
+            .filter(|(_, p)| !p.opened && matches!(p.kind, InteractableKind::Door { .. }))
+            .min_by(|(_, a), (_, b)| {
+                a.position
+                    .distance(from)
+                    .partial_cmp(&b.position.distance(from))
+                    .unwrap_or(std::cmp::Ordering::Equal)
+            })
+            .map(|(i, _)| i)?;
+        let door = &mut self.interactables[best_idx];
+        door.opened = true;
+        Some((door.id.clone(), door.name.clone()))
+    }
     /// Marks nearby `.WPT` floor nodes as explored for Automap fog-of-war.
     pub fn mark_explored_near(&mut self, pos: Vec3, radius: f32) {
         let Some(graph) = &self.wpt else {
@@ -1166,6 +1209,7 @@ impl World3dRenderer {
                 closed_aabb: (pos - Vec3::splat(160.0), pos + Vec3::splat(160.0)),
                 has_native_mesh: true,
                 embedded_model: None,
+                required_key: None,
                 tex_idx: default_chest_tex,
             });
         }
@@ -1259,6 +1303,19 @@ impl World3dRenderer {
                 }
                 PvlPropKind::Switch => (InteractableKind::Switch, false, default_safe_tex),
             };
+            let required_key = if locked && matches!(prop.kind, PvlPropKind::Door) {
+                if low.contains("wrought") || low.contains("gate") || low.contains("big_door") {
+                    Some("Wheel Key".to_string())
+                } else if low.contains("prison") {
+                    Some("Tarnished Brass Key".to_string())
+                } else if low.contains("safe") || low.contains("vault") {
+                    Some("Storage Key".to_string())
+                } else {
+                    None
+                }
+            } else {
+                None
+            };
             interactables.push(WorldInteractable {
                 id: format!("{pvl_vfs_key}:pvl_prop:{pi}:{}", prop.name),
                 name: prop.name.clone(),
@@ -1269,6 +1326,7 @@ impl World3dRenderer {
                 closed_aabb,
                 has_native_mesh,
                 embedded_model,
+                required_key,
                 tex_idx,
             });
         }
@@ -1297,6 +1355,7 @@ impl World3dRenderer {
                             closed_aabb: (p - Vec3::splat(160.0), p + Vec3::splat(160.0)),
                             has_native_mesh: false,
                             embedded_model: None,
+                            required_key: None,
                             tex_idx: default_chest_tex,
                         });
                     }
@@ -1323,6 +1382,7 @@ impl World3dRenderer {
                     closed_aabb: (p, p),
                     has_native_mesh: false,
                     embedded_model: None,
+                    required_key: None,
                     tex_idx: 0,
                 });
             }
@@ -1364,6 +1424,27 @@ impl World3dRenderer {
             interactables.len()
         );
 
+        let is_outdoor = {
+            let u = pvl_vfs_key.to_ascii_uppercase();
+            u.contains("MONASTERY1")
+                || u.contains("ARNIKA")
+                || u.contains("TRYNNIE")
+                || u.contains("SWAMP")
+                || u.contains("CAMP")
+                || u.contains("BAYJIN")
+                || u.contains("CONNECTIVE")
+                || u.contains("MOUNTAINPASS")
+                || u.contains("RAPAXEXTERIOR")
+                || u.contains("ASCENSION")
+        };
+        let sky_cap = 24 * 6 * 6; // 24 azimuth slices * 6 elevation rings * 6 verts
+        let sky_vb = device.create_buffer(&wgpu::BufferDescriptor {
+            label: Some("sky_dome_vb"),
+            size: (sky_cap * std::mem::size_of::<WorldVertex>()) as u64,
+            usage: wgpu::BufferUsages::VERTEX | wgpu::BufferUsages::COPY_DST,
+            mapped_at_creation: false,
+        });
+
         let mut scene = GpuLevelScene {
             name: pvl_vfs_key.to_string(),
             triangle_count,
@@ -1374,6 +1455,8 @@ impl World3dRenderer {
             spawn_yaw,
             landmarks,
             atmosphere,
+            is_outdoor,
+            sky_time_hours: 10.5,
             lights,
             collider,
             wpt,
@@ -1382,6 +1465,8 @@ impl World3dRenderer {
             interactables,
             projectiles: Vec::new(),
             vertex_buffer,
+            sky_vb,
+            sky_scratch: Vec::with_capacity(sky_cap),
             prop_vb,
             prop_batches: Vec::new(),
             prop_scratch: Vec::with_capacity(prop_cap),
@@ -1412,7 +1497,15 @@ impl World3dRenderer {
         rebuild_interactable_props(queue, scene, anim_time);
 
         let aspect = (self.depth_size.0 as f32) / (self.depth_size.1.max(1) as f32);
-        let atmo = scene.atmosphere;
+        let mut atmo = scene.atmosphere;
+        let sky_vert_count = if scene.is_outdoor {
+            let (horizon, zenith, sun_dir) = sky_palette_for_hour(scene.sky_time_hours);
+            atmo.clear_color = horizon;
+            atmo.sun_dir = sun_dir.to_array();
+            rebuild_sky_dome(queue, scene, camera.position, horizon, zenith, sun_dir)
+        } else {
+            0
+        };
 
         // Pack up to 16 nearest .PVL dynamic point lights (with organic torch flicker)
         let mut light_pos_range = [[0.0f32; 4]; MAX_DYNAMIC_LIGHTS];
@@ -1495,6 +1588,13 @@ impl World3dRenderer {
 
         pass.set_pipeline(&self.pipeline);
         pass.set_bind_group(0, &self.camera_bind_group, &[]);
+
+        // 0. Atmospheric 3D Sky Dome for outdoor zones (Dawn / Day / Dusk / Night)
+        if sky_vert_count > 0 {
+            pass.set_vertex_buffer(0, scene.sky_vb.slice(..));
+            pass.set_bind_group(1, scene.textures[0].current_frame(anim_time), &[]);
+            pass.draw(0..sky_vert_count, 0..1);
+        }
 
         // 1. Static & animated-texture level geometry
         pass.set_vertex_buffer(0, scene.vertex_buffer.slice(..));
@@ -1631,6 +1731,76 @@ fn push_colored_box(
             });
         }
     }
+}
+
+fn sky_palette_for_hour(hours: f32) -> ([f32; 3], [f32; 3], Vec3) {
+    let h = hours.rem_euclid(24.0);
+    let sun_angle = ((h - 6.0) / 12.0) * std::f32::consts::PI;
+    let sun_dir = Vec3::new(sun_angle.cos() * 0.75, sun_angle.sin().max(0.18), 0.45).normalize();
+    if (5.5..8.5).contains(&h) {
+        ([0.62, 0.42, 0.34], [0.16, 0.24, 0.44], sun_dir)
+    } else if (8.5..17.5).contains(&h) {
+        ([0.46, 0.62, 0.78], [0.14, 0.28, 0.56], sun_dir)
+    } else if (17.5..20.5).contains(&h) {
+        ([0.56, 0.28, 0.24], [0.14, 0.12, 0.30], sun_dir)
+    } else {
+        ([0.07, 0.09, 0.16], [0.02, 0.03, 0.08], Vec3::new(-0.4, 0.75, 0.5).normalize())
+    }
+}
+
+fn rebuild_sky_dome(
+    queue: &wgpu::Queue,
+    scene: &mut GpuLevelScene,
+    center: Vec3,
+    horizon: [f32; 3],
+    zenith: [f32; 3],
+    sun_dir: Vec3,
+) -> u32 {
+    scene.sky_scratch.clear();
+    let slices = 24usize;
+    let rings = 6usize;
+    let radius = 360_000.0f32;
+    let mut ring_elev = [0.0f32; 7];
+    for r in 0..=rings {
+        ring_elev[r] = -0.10 + (r as f32 / rings as f32) * (std::f32::consts::FRAC_PI_2 + 0.10);
+    }
+
+    let sky_vert = |az: f32, el: f32| -> WorldVertex {
+        let dir = Vec3::new(el.cos() * az.cos(), el.sin(), el.cos() * az.sin());
+        let t = (el / std::f32::consts::FRAC_PI_2).clamp(0.0, 1.0);
+        let sun_dot = dir.dot(sun_dir).max(0.0).powf(18.0);
+        let col = [
+            (horizon[0] * (1.0 - t) + zenith[0] * t + sun_dot * 0.55).min(1.0),
+            (horizon[1] * (1.0 - t) + zenith[1] * t + sun_dot * 0.45).min(1.0),
+            (horizon[2] * (1.0 - t) + zenith[2] * t + sun_dot * 0.22).min(1.0),
+            1.0,
+        ];
+        WorldVertex {
+            pos: (center + dir * radius).to_array(),
+            normal: [0.0, 1.0, 0.0],
+            uv: [0.5, 0.5],
+            color: col,
+        }
+    };
+
+    for r in 0..rings {
+        let e0 = ring_elev[r];
+        let e1 = ring_elev[r + 1];
+        for s in 0..slices {
+            let a0 = (s as f32 / slices as f32) * std::f32::consts::TAU;
+            let a1 = ((s + 1) as f32 / slices as f32) * std::f32::consts::TAU;
+            let v00 = sky_vert(a0, e0);
+            let v10 = sky_vert(a1, e0);
+            let v11 = sky_vert(a1, e1);
+            let v01 = sky_vert(a0, e1);
+            scene.sky_scratch.extend_from_slice(&[v00, v11, v10, v00, v01, v11]);
+        }
+    }
+
+    if !scene.sky_scratch.is_empty() {
+        queue.write_buffer(&scene.sky_vb, 0, bytemuck::cast_slice(&scene.sky_scratch));
+    }
+    scene.sky_scratch.len() as u32
 }
 
 fn transform_prop_vertex(mesh: &StMesh, local: [f32; 3], world_pos: Vec3, hinge_yaw: f32, slide: Vec3) -> Vec3 {

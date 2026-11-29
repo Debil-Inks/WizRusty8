@@ -274,7 +274,9 @@ pub fn build_inventory_modal<'a>(
                 draws.push(ui.rect(32.0, y - 2.0, 480.0, 18.0, COL_HIGHLIGHT));
             }
             let prefix = if sel { ">" } else { " " };
-            let action_hint = if it.is_consumable_heal() {
+            let action_hint = if it.is_key() {
+                "KEY"
+            } else if it.is_consumable_heal() {
                 "USE"
             } else if let Some(slot) = it.target_slot() {
                 match slot {
