@@ -28,6 +28,18 @@ pub struct NpcShopItem {
     pub raw_meta: [u8; 4],
 }
 
+impl NpcShopItem {
+    /// Stock quantity stored in byte 4 of the 6-byte shop record.
+    pub fn quantity(&self) -> u8 {
+        self.raw_meta[2].max(1)
+    }
+
+    /// True if the merchant restocks / carries stackable unlimited supply (byte 5 != 0).
+    pub fn is_unlimited(&self) -> bool {
+        self.raw_meta[3] != 0
+    }
+}
+
 #[derive(Debug, Clone)]
 pub struct NpcRecord {
     pub id: u32,
@@ -114,5 +126,13 @@ impl NpcDb {
             npcs,
             bytes_consumed: off,
         })
+    }
+
+    /// Returns all NPCs that have a non-empty shop inventory in `NPC.DBS` (13 merchants in GOG v1.2.4).
+    pub fn merchants(&self) -> Vec<&NpcRecord> {
+        self.npcs
+            .iter()
+            .filter(|n| !n.shop_items.is_empty() && !n.name.is_empty())
+            .collect()
     }
 }

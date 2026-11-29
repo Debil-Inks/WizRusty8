@@ -34,6 +34,8 @@ pub enum WorldOverlay {
     Spells,
     Monsters,
     Dialogue,
+    Shop,
+    Automap,
     Combat,
     Help,
 }
@@ -539,7 +541,7 @@ pub fn build_world_overlay_draws<'a>(
         ui.push_panel(&mut draws, 8.0, 6.0, 520.0, 22.0, [0.04, 0.04, 0.06, 0.72], COL_BORDER);
         let mode = if walk_mode { "WALK" } else { "FLY" };
         let bar = format!(
-            "{} [{}] {}g | [F]Act [E]Inv [K]Fight [T]Talk [R]Rest [F5/F9]Save [H]Help",
+            "{} [{}] {}g | [F]Act [E]Inv [J]Shop [Tab/V]Map [K]Fight [T]Talk [H]Help",
             level_name.rsplit('/').next().unwrap_or(level_name).trim_end_matches(".PVL"),
             mode,
             party.gold
@@ -615,11 +617,13 @@ pub fn build_world_overlay_draws<'a>(
         }
     }
 
-    // 2. Active modal window (Inventory/Dialogue/Combat are rendered by gameplay_ui in main.rs)
+    // 2. Active modal window (Inventory/Dialogue/Shop/Automap/Combat are rendered in main.rs)
     match state.overlay {
         WorldOverlay::None
         | WorldOverlay::Inventory
         | WorldOverlay::Dialogue
+        | WorldOverlay::Shop
+        | WorldOverlay::Automap
         | WorldOverlay::Combat => {}
         WorldOverlay::Party => {
             build_party_modal(&mut draws, ui, assets, party, state);
@@ -923,17 +927,16 @@ fn build_help_modal<'a>(
         "W/A/S/D + Drag      Walk / Strafe / Look (G Walk<->Fly, N Landmark)",
         "[ / ]               Cycle all 34 levels   |   M Mute music/SFX",
         "",
-        "--- MILESTONE 4 GAMEPLAY (COMBAT, LOOT, DIALOGUE, SAVES) ---",
-        "F                   Interact (Open Chest / Talk NPC / Fight Foe)",
-        "K                   Engage nearest hostile in Phase Combat",
-        "T                   Open NPC Dialogue (.NSF scripts, Left/Right NPC)",
-        "E                   Party Inventory & Equipment (Enter Equip/Potion)",
-        "R                   Camp & Rest (Restore full Party HP/Stamina/SP)",
-        "F5 / F9             Quicksave / Quickload (saves/quicksave.w8s)",
+        "--- MILESTONE 5: AUTOMAP, MINIMAP, SHOPS & ZONE PORTALS ---",
+        "Tab                 Toggle Corner Minimap ON / OFF",
+        "V                   Toggle Full-Screen Automap (+ / - Zoom)",
+        "J (or S in Talk)    Open Merchant Shop (Buy/Sell, 13 NPC.DBS shops)",
+        "F                   Interact (3D Chest / Zone Portal / NPC / Foe)",
         "",
-        "--- PARTY & DATABASE BROWSERS ---",
-        "C                   Party Creation Screen (1-6 Hero, R/X/F/T)",
-        "P                   Party Sheet (Stats, Resistances, Kit)",
+        "--- COMBAT, INVENTORY, DIALOGUE, CAMP & SAVES ---",
+        "K / T / E / R       Phase Combat / .NSF Talk / Inventory / Camp Rest",
+        "F5 / F9             Quicksave / Quickload (saves/quicksave.w8s)",
+        "C / P               Party Creation / Party Sheet",
         "I / B / O           ITEMS.DBS / SPELLTABLES.DBS / MONSTERS.DBS",
         "U / H / Esc         Toggle HUD / Toggle Help / Close Overlay",
     ];

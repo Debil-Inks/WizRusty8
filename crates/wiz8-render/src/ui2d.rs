@@ -70,6 +70,9 @@ pub struct UiDrawCall<'a> {
     pub h: f32,
     pub uv: [f32; 4], // [u0, v0, u1, v1]
     pub color: [f32; 4],
+    /// Optional explicit 4 corner points in 640x480 virtual coordinates (`[tl, tr, br, bl]`).
+    /// When `Some`, overrides `(x, y, w, h)` to support arbitrary rotated quads / crisp 2D lines.
+    pub quad: Option<[[f32; 2]; 4]>,
 }
 
 impl<'a> UiDrawCall<'a> {
@@ -82,6 +85,7 @@ impl<'a> UiDrawCall<'a> {
             h,
             uv: [0.0, 0.0, 1.0, 1.0],
             color: [1.0, 1.0, 1.0, 1.0],
+            quad: None,
         }
     }
 
@@ -101,6 +105,7 @@ impl<'a> UiDrawCall<'a> {
             h,
             uv: [0.0, 0.0, 1.0, 1.0],
             color,
+            quad: None,
         }
     }
 }
@@ -258,7 +263,45 @@ impl Ui2dRenderer {
             h,
             uv: [0.0, 0.0, 1.0, 1.0],
             color,
+            quad: None,
         }
+    }
+
+    /// Push a crisp 2D line segment `(x0, y0) -> (x1, y1)` in 640x480 virtual space.
+    pub fn push_line<'a>(
+        &'a self,
+        draws: &mut Vec<UiDrawCall<'a>>,
+        x0: f32,
+        y0: f32,
+        x1: f32,
+        y1: f32,
+        thickness: f32,
+        color: [f32; 4],
+    ) {
+        let dx = x1 - x0;
+        let dy = y1 - y0;
+        let len = (dx * dx + dy * dy).sqrt();
+        if len < 0.25 {
+            return;
+        }
+        let half = thickness * 0.5;
+        let nx = -dy / len * half;
+        let ny = dx / len * half;
+        draws.push(UiDrawCall {
+            sprite: &self.white_sprite,
+            x: 0.0,
+            y: 0.0,
+            w: 0.0,
+            h: 0.0,
+            uv: [0.0, 0.0, 1.0, 1.0],
+            color,
+            quad: Some([
+                [x0 + nx, y0 + ny],
+                [x1 + nx, y1 + ny],
+                [x1 - nx, y1 - ny],
+                [x0 - nx, y0 - ny],
+            ]),
+        });
     }
 
     /// Push a bordered translucent panel (fill + 1px border on all 4 sides).
@@ -306,6 +349,7 @@ impl Ui2dRenderer {
                             h: g.height * scale,
                             uv: [g.u0, g.v0, g.u1, g.v1],
                             color,
+                            quad: None,
                         });
                     }
                     cx += (g.width + font.letter_spacing) * scale;
@@ -609,20 +653,36 @@ impl Ui2dRenderer {
         let hf = win_h.max(1) as f32;
 
         let mut vertices = Vec::with_capacity(draws.len() * 6);
+        let to_ndc = |vx: f32, vy: f32| -> [f32; 2] {
+            [
+                ((ox + vx * sx) / wf) * 2.0 - 1.0,
+                1.0 - ((oy + vy * sy) / hf) * 2.0,
+            ]
+        };
         for d in draws {
-            let x0 = ((ox + d.x * sx) / wf) * 2.0 - 1.0;
-            let x1 = ((ox + (d.x + d.w) * sx) / wf) * 2.0 - 1.0;
-            let y0 = 1.0 - ((oy + d.y * sy) / hf) * 2.0;
-            let y1 = 1.0 - ((oy + (d.y + d.h) * sy) / hf) * 2.0;
+            let [p0, p1, p2, p3] = match d.quad {
+                Some([q0, q1, q2, q3]) => [
+                    to_ndc(q0[0], q0[1]),
+                    to_ndc(q1[0], q1[1]),
+                    to_ndc(q2[0], q2[1]),
+                    to_ndc(q3[0], q3[1]),
+                ],
+                None => [
+                    to_ndc(d.x, d.y),
+                    to_ndc(d.x + d.w, d.y),
+                    to_ndc(d.x + d.w, d.y + d.h),
+                    to_ndc(d.x, d.y + d.h),
+                ],
+            };
             let [u0, v0, u1, v1] = d.uv;
             let c = d.color;
             vertices.extend_from_slice(&[
-                UiVertex { pos: [x0, y0], uv: [u0, v0], color: c },
-                UiVertex { pos: [x1, y0], uv: [u1, v0], color: c },
-                UiVertex { pos: [x1, y1], uv: [u1, v1], color: c },
-                UiVertex { pos: [x0, y0], uv: [u0, v0], color: c },
-                UiVertex { pos: [x1, y1], uv: [u1, v1], color: c },
-                UiVertex { pos: [x0, y1], uv: [u0, v1], color: c },
+                UiVertex { pos: p0, uv: [u0, v0], color: c },
+                UiVertex { pos: p1, uv: [u1, v0], color: c },
+                UiVertex { pos: p2, uv: [u1, v1], color: c },
+                UiVertex { pos: p0, uv: [u0, v0], color: c },
+                UiVertex { pos: p2, uv: [u1, v1], color: c },
+                UiVertex { pos: p3, uv: [u0, v1], color: c },
             ]);
         }
 

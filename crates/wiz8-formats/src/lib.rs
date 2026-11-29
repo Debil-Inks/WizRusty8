@@ -65,14 +65,20 @@ mod tests {
         assert_eq!(total_tris, 1_032_554);
         assert!(total_named_pos >= 180);
 
-        // 5. All 35 WPT waypoint graphs
+        // 5. All 35 WPT waypoint graphs (nodes + 14-byte corridor edges)
         let wpts = vfs.list("Levels/", Some(".WPT"));
         assert_eq!(wpts.len(), 35);
+        let mut total_wpt_edges = 0usize;
         for key in &wpts {
             let bytes = vfs.read(key).unwrap();
             let graph = wpt::WptGraph::parse(&bytes).unwrap_or_else(|e| panic!("{key}: {e}"));
             assert!(!graph.nodes.is_empty(), "{key} has no waypoint nodes");
+            total_wpt_edges += graph.edges.len();
         }
+        assert!(
+            total_wpt_edges > 10_000,
+            "expected >10,000 parsed WPT edges, got {total_wpt_edges}"
+        );
 
         // 6. Monster .MON & .MLS models
         let mls = mon::MlsManifest::parse(&vfs.read("Data/Monsters/ACID_VINE.MLS").unwrap());

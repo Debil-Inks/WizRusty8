@@ -164,11 +164,18 @@ pub struct AnimatedMonster {
     scratch: Vec<WorldVertex>,
 }
 
-/// Interactive prop (treasure chest, relic shrine, or portal door) placed at level waypoints.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum InteractableKind {
+    Chest,
+    ZonePortal { target_level: String },
+}
+
+/// Interactive prop (visible 3D treasure chest or glowing zone exit portal) placed at level waypoints.
 #[derive(Debug, Clone)]
 pub struct WorldInteractable {
     pub id: String,
     pub name: String,
+    pub kind: InteractableKind,
     pub position: Vec3,
     pub opened: bool,
 }
@@ -236,11 +243,37 @@ pub struct GpuLevelScene {
     pub landmarks: Vec<(String, [f32; 3])>,
     pub atmosphere: ZoneAtmosphere,
     pub collider: LevelCollider,
+    pub wpt: Option<WptGraph>,
+    pub visited_nodes: Vec<bool>,
     pub monsters: Vec<AnimatedMonster>,
     pub interactables: Vec<WorldInteractable>,
     vertex_buffer: wgpu::Buffer,
+    prop_vb: wgpu::Buffer,
+    prop_vert_count: u32,
+    prop_scratch: Vec<WorldVertex>,
     batches: Vec<DrawBatch>,
     textures: Vec<TextureSlot>,
+}
+
+impl GpuLevelScene {
+    /// Marks nearby `.WPT` floor nodes as explored for Automap fog-of-war.
+    pub fn mark_explored_near(&mut self, pos: Vec3, radius: f32) {
+        let Some(graph) = &self.wpt else {
+            return;
+        };
+        let r2 = radius * radius;
+        for (i, node) in graph.nodes.iter().enumerate().skip(1) {
+            if let Some(slot) = self.visited_nodes.get_mut(i) {
+                if !*slot {
+                    let dx = node.position[0] - pos.x;
+                    let dz = node.position[2] - pos.z;
+                    if dx * dx + dz * dz <= r2 {
+                        *slot = true;
+                    }
+                }
+            }
+        }
+    }
 }
 
 pub struct World3dRenderer {
@@ -796,7 +829,7 @@ impl World3dRenderer {
         // Build landmark list (WPT start + PVL Named Position Points)
         let mut landmarks: Vec<(String, [f32; 3])> = Vec::new();
         if let Some(graph) = &wpt {
-            if let Some(first) = graph.nodes.first() {
+            if let Some(first) = graph.first_valid_node() {
                 let p = snap_eye_to_ground(&collider, first.position);
                 landmarks.push(("Waypoint Start".to_string(), p));
             }
@@ -834,11 +867,11 @@ impl World3dRenderer {
             }
         }
 
-        // Place interactive chests/shrines along waypoints so players can loot real ITEMS.DBS gear
+        // Place visible 3D chests & a glowing Zone Exit Portal along walkable .WPT nodes
         let mut interactables = Vec::new();
         if let Some(graph) = &wpt {
             let chest_names = ["Ironbound Supply Chest", "Ancient Relic Coffer", "Traveler's Cache"];
-            for (ci, &widx) in [1usize, 4usize, 8usize].iter().enumerate() {
+            for (ci, &widx) in [2usize, 5usize, 9usize].iter().enumerate() {
                 if let Some(node) = graph.nodes.get(widx) {
                     let gy = collider
                         .ground_height_at(node.position[0], node.position[2], node.position[1] + 600.0)
@@ -846,17 +879,53 @@ impl World3dRenderer {
                     interactables.push(WorldInteractable {
                         id: format!("{pvl_vfs_key}:chest{ci}"),
                         name: chest_names[ci % chest_names.len()].to_string(),
+                        kind: InteractableKind::Chest,
                         position: Vec3::new(node.position[0], gy, node.position[2]),
                         opened: false,
                     });
                 }
             }
+            // Place a Zone Exit Portal near a mid/far waypoint
+            if graph.nodes.len() > 3 {
+                let portal_idx = (graph.nodes.len() / 2).clamp(3, graph.nodes.len() - 1);
+                let node = &graph.nodes[portal_idx];
+                let gy = collider
+                    .ground_height_at(node.position[0], node.position[2], node.position[1] + 600.0)
+                    .unwrap_or(node.position[1]);
+                let (dest_label, dest_query) = next_connected_zone(pvl_vfs_key);
+                interactables.push(WorldInteractable {
+                    id: format!("{pvl_vfs_key}:portal0"),
+                    name: format!("Zone Portal -> {dest_label}"),
+                    kind: InteractableKind::ZonePortal {
+                        target_level: dest_query.to_string(),
+                    },
+                    position: Vec3::new(node.position[0], gy, node.position[2]),
+                    opened: false,
+                });
+            }
         }
 
+        let prop_cap = (interactables.len() * 72).max(72);
+        let prop_init = vec![
+            WorldVertex {
+                pos: [0.0; 3],
+                normal: [0.0, 1.0, 0.0],
+                uv: [0.0; 2],
+                color: [1.0; 4],
+            };
+            prop_cap
+        ];
+        let prop_vb = device.create_buffer_init(&wgpu::util::BufferInitDescriptor {
+            label: Some("world3d_prop_vb"),
+            contents: bytemuck::cast_slice(&prop_init),
+            usage: wgpu::BufferUsages::VERTEX | wgpu::BufferUsages::COPY_DST,
+        });
+
+        let visited_nodes = vec![false; wpt.as_ref().map(|g| g.nodes.len()).unwrap_or(0)];
         let loaded_tex_count = textures.len().saturating_sub(1);
         let atmosphere = ZoneAtmosphere::for_level(pvl_vfs_key);
         log::info!(
-            "Uploaded '{}': {} tris, {} tex ({} animated IFL), {} landmarks, {} animated MON actors, {} chests",
+            "Uploaded '{}': {} tris, {} tex ({} animated IFL), {} landmarks, {} animated MON actors, {} props",
             pvl_vfs_key,
             triangle_count,
             loaded_tex_count,
@@ -866,7 +935,7 @@ impl World3dRenderer {
             interactables.len()
         );
 
-        GpuLevelScene {
+        let mut scene = GpuLevelScene {
             name: pvl_vfs_key.to_string(),
             triangle_count,
             mesh_count: level.meshes.len(),
@@ -876,12 +945,19 @@ impl World3dRenderer {
             landmarks,
             atmosphere,
             collider,
+            wpt,
+            visited_nodes,
             monsters,
             interactables,
             vertex_buffer,
+            prop_vb,
+            prop_vert_count: 0,
+            prop_scratch: Vec::with_capacity(prop_cap),
             batches,
             textures,
-        }
+        };
+        scene.mark_explored_near(Vec3::from_array(spawn_pos), 4500.0);
+        scene
     }
 
     pub fn render(
@@ -899,6 +975,9 @@ impl World3dRenderer {
                 mon.update_animation(queue, anim_time);
             }
         }
+        // Update Automap explored fog-of-war around player & rebuild visible 3D chests/portals
+        scene.mark_explored_near(camera.position, 4200.0);
+        rebuild_interactable_props(queue, scene, anim_time);
 
         let aspect = (self.depth_size.0 as f32) / (self.depth_size.1.max(1) as f32);
         let atmo = scene.atmosphere;
@@ -960,6 +1039,172 @@ impl World3dRenderer {
                 pass.draw(batch.vertex_start..batch.vertex_start + batch.vertex_count, 0..1);
             }
         }
+
+        // 3. Visible 3D Treasure Chests & Glowing Zone Portals (uses neutral white fallback tex 0)
+        if scene.prop_vert_count > 0 {
+            pass.set_vertex_buffer(0, scene.prop_vb.slice(..));
+            pass.set_bind_group(1, scene.textures[0].current_frame(anim_time), &[]);
+            pass.draw(0..scene.prop_vert_count, 0..1);
+        }
+    }
+}
+
+fn next_connected_zone(level_key: &str) -> (&'static str, &'static str) {
+    let u = level_key.to_ascii_uppercase();
+    if u.contains("MONASTERY1") {
+        ("Upper Monastery", "MONASTERY2")
+    } else if u.contains("MONASTERY2") {
+        ("Monastery Road", "ARNIKA_ROAD")
+    } else if u.contains("ARNIKA_ROAD") {
+        ("Arnika City", "ARNIKA2")
+    } else if u.contains("ARNIKA2") {
+        ("Trynton Lower", "TRYNNIE1")
+    } else if u.contains("TRYNNIE1") {
+        ("Swamp", "SWAMP")
+    } else if u.contains("SWAMP") {
+        ("Rapax Castle Exterior", "RAPAXEXTERIOR")
+    } else if u.contains("RAPAX") {
+        ("Ascension Peak", "ASCENSION")
+    } else {
+        ("Lower Monastery", "MONASTERY1")
+    }
+}
+
+fn push_colored_box(
+    out: &mut Vec<WorldVertex>,
+    center: Vec3,
+    half: Vec3,
+    color: [f32; 4],
+) {
+    let min = center - half;
+    let max = center + half;
+    let faces: [([Vec3; 4], Vec3); 6] = [
+        // +Y top
+        (
+            [
+                Vec3::new(min.x, max.y, min.z),
+                Vec3::new(max.x, max.y, min.z),
+                Vec3::new(max.x, max.y, max.z),
+                Vec3::new(min.x, max.y, max.z),
+            ],
+            Vec3::Y,
+        ),
+        // -Y bottom
+        (
+            [
+                Vec3::new(min.x, min.y, max.z),
+                Vec3::new(max.x, min.y, max.z),
+                Vec3::new(max.x, min.y, min.z),
+                Vec3::new(min.x, min.y, min.z),
+            ],
+            -Vec3::Y,
+        ),
+        // +Z front
+        (
+            [
+                Vec3::new(min.x, max.y, max.z),
+                Vec3::new(max.x, max.y, max.z),
+                Vec3::new(max.x, min.y, max.z),
+                Vec3::new(min.x, min.y, max.z),
+            ],
+            Vec3::Z,
+        ),
+        // -Z back
+        (
+            [
+                Vec3::new(max.x, max.y, min.z),
+                Vec3::new(min.x, max.y, min.z),
+                Vec3::new(min.x, min.y, min.z),
+                Vec3::new(max.x, min.y, min.z),
+            ],
+            -Vec3::Z,
+        ),
+        // +X right
+        (
+            [
+                Vec3::new(max.x, max.y, max.z),
+                Vec3::new(max.x, max.y, min.z),
+                Vec3::new(max.x, min.y, min.z),
+                Vec3::new(max.x, min.y, max.z),
+            ],
+            Vec3::X,
+        ),
+        // -X left
+        (
+            [
+                Vec3::new(min.x, max.y, min.z),
+                Vec3::new(min.x, max.y, max.z),
+                Vec3::new(min.x, min.y, max.z),
+                Vec3::new(min.x, min.y, min.z),
+            ],
+            -Vec3::X,
+        ),
+    ];
+    for (pts, n) in faces {
+        let tris = [pts[0], pts[1], pts[2], pts[0], pts[2], pts[3]];
+        for p in tris {
+            out.push(WorldVertex {
+                pos: p.to_array(),
+                normal: n.to_array(),
+                uv: [0.5, 0.5],
+                color,
+            });
+        }
+    }
+}
+
+fn rebuild_interactable_props(queue: &wgpu::Queue, scene: &mut GpuLevelScene, anim_time: f32) {
+    scene.prop_scratch.clear();
+    let pulse = 0.78 + 0.22 * (anim_time * 3.0).sin();
+    for prop in &scene.interactables {
+        match prop.kind {
+            InteractableKind::Chest => {
+                // Wooden base + golden lid trim (opened chests flatten slightly and dim)
+                let h = if prop.opened { 120.0 } else { 190.0 };
+                let body_col = if prop.opened {
+                    [0.28, 0.22, 0.16, 1.0]
+                } else {
+                    [0.52, 0.34, 0.16, 1.0]
+                };
+                let lid_col = if prop.opened {
+                    [0.36, 0.30, 0.22, 1.0]
+                } else {
+                    [0.95 * pulse, 0.76 * pulse, 0.24, 1.0]
+                };
+                push_colored_box(
+                    &mut scene.prop_scratch,
+                    prop.position + Vec3::new(0.0, h * 0.5, 0.0),
+                    Vec3::new(220.0, h * 0.5, 145.0),
+                    body_col,
+                );
+                push_colored_box(
+                    &mut scene.prop_scratch,
+                    prop.position + Vec3::new(0.0, h + 30.0, 0.0),
+                    Vec3::new(230.0, 30.0, 155.0),
+                    lid_col,
+                );
+            }
+            InteractableKind::ZonePortal { .. } => {
+                // Tall glowing crystalline obelisk + hovering cyan diamond beacon
+                push_colored_box(
+                    &mut scene.prop_scratch,
+                    prop.position + Vec3::new(0.0, 480.0, 0.0),
+                    Vec3::new(110.0, 480.0, 110.0),
+                    [0.22, 0.72 * pulse, 0.96 * pulse, 1.0],
+                );
+                let bob = (anim_time * 2.5).sin() * 45.0;
+                push_colored_box(
+                    &mut scene.prop_scratch,
+                    prop.position + Vec3::new(0.0, 1120.0 + bob, 0.0),
+                    Vec3::new(140.0, 140.0, 140.0),
+                    [0.65, 0.95 * pulse, 1.0, 1.0],
+                );
+            }
+        }
+    }
+    scene.prop_vert_count = scene.prop_scratch.len() as u32;
+    if !scene.prop_scratch.is_empty() {
+        queue.write_buffer(&scene.prop_vb, 0, bytemuck::cast_slice(&scene.prop_scratch));
     }
 }
 

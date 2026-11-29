@@ -128,6 +128,19 @@ All binary observations below were collected from the shipped GOG Windows instal
 ### 14. Clean-Room Design Boundaries (Milestone 4)
 - `crates/wiz8-rules/src/combat.rs`, `inventory.rs`, and `save.rs` implement clean-room phase-based combat resolution, spell effects, equipment/backpack swapping, and `W8RS` binary quicksave snapshots (`saves/quicksave.w8s`) rather than reimplementing the original `Wiz8.exe` `.SAV` memory dump format.
 
+## Verified File Formats (Milestone 5)
+
+### 15. `.WPT` Complete Node + 14-Byte Corridor Edge Layout (35/35 Files)
+- **Verified byte-exact** (e.g. `DEFAULTLEVEL.WPT`: `16 + 10*16 + 19*14 = 442/442` bytes):
+  - Header (16 bytes): `version: i32 (2)`, `reserved: i32`, `node_count: i32`, `edge_count: i32`.
+  - Nodes (`node_count * 16` bytes): `flags: u32`, `x: f32`, `y: f32`, `z: f32` (node 0 is dummy origin).
+  - Edges (`edge_count * 14` bytes): `unk0: i16`, `unk1: u16 (0x003F)`, `from: u16`, `to: u16`, `distance: f32`, `flags: u16`.
+
+### 16. `NPC.DBS` Merchant Shop Stock (13 Merchants)
+- Each 6-byte shop record inside `NPC.DBS` maps directly to `ITEMS.DBS`:
+  - `bytes[0..2]`: `item_id: u16` (verified across Anna `[55]`, Antone `[85]`, He'Li `[21]`, Braffit `[55]`, Crock `[97]`, Sadok `[94]`, Sgt. Kunar `[103]`, Ferro `[117]`, etc.).
+  - `bytes[4]`: stock quantity (`u8`), `bytes[5]`: unlimited/restock flag (`u8 != 0`).
+
 ## Open Unknowns for Future Milestones
 - `.PVL` placed triggers/switches/zone-portal geometry & automatic level transitions.
 - `.OCT` octree spatial partitioning & frustum/portal visibility culling.

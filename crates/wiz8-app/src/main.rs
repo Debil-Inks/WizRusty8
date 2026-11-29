@@ -1,4 +1,5 @@
 mod gameplay_ui;
+mod map_shop_ui;
 mod rpg_ui;
 
 use clap::Parser;
@@ -7,6 +8,10 @@ use gameplay_ui::{
     DialogueSession,
 };
 use glam::Vec3;
+use map_shop_ui::{
+    build_automap_modal, build_shop_modal, push_corner_minimap, ShopMode, ShopUiState,
+    SHOP_PAGE_ROWS,
+};
 use rpg_ui::{
     build_party_creation_draws, build_world_overlay_draws, RpgDatabases, RpgUiAssets, RpgUiState,
     WorldOverlay, BROWSER_PAGE_ROWS,
@@ -37,7 +42,7 @@ use wiz8_formats::strings::StringTable;
 use wiz8_formats::wpt::WptGraph;
 use wiz8_render::collision::{EYE_HEIGHT, GRAVITY, JUMP_VELOCITY, MAX_STEP_UP, PLAYER_RADIUS};
 use wiz8_render::ui2d::{GpuSprite, Ui2dRenderer, UiDrawCall, VIRTUAL_HEIGHT, VIRTUAL_WIDTH};
-use wiz8_render::world3d::{FlyCamera, GpuLevelScene, World3dRenderer};
+use wiz8_render::world3d::{FlyCamera, GpuLevelScene, InteractableKind, World3dRenderer};
 use wiz8_rules::{
     AttributeKind, CombatEnemy, CombatOutcome, CombatSpell, CombatState, InventoryItem, Party,
     PlannedAction, SaveSnapshot,
@@ -82,6 +87,7 @@ enum AppScreen {
 #[derive(Debug, Clone)]
 enum NearbyTarget {
     Chest { idx: usize, name: String },
+    ZonePortal { name: String, target_level: String },
     Npc { label: String },
     Enemy { idx: usize, label: String, mon_key: String },
 }
@@ -121,6 +127,9 @@ struct Wiz8App {
     nsf_keys: Vec<String>,
     party: Party,
     ui_state: RpgUiState,
+    show_minimap: bool,
+    automap_zoom: f32,
+    shop_state: ShopUiState,
     combat: Option<CombatState>,
     dialogue: Option<DialogueSession>,
     selected_bp_idx: usize,
@@ -163,6 +172,9 @@ impl Wiz8App {
             nsf_keys,
             party: Party::default_starter(),
             ui_state: RpgUiState::default(),
+            show_minimap: true,
+            automap_zoom: 1.0,
+            shop_state: ShopUiState::default(),
             combat: None,
             dialogue: None,
             selected_bp_idx: 0,
@@ -403,18 +415,22 @@ impl Wiz8App {
         let mut best: Option<(NearbyTarget, f32)> = None;
 
         for (i, ch) in scene.interactables.iter().enumerate() {
-            if ch.opened {
+            if ch.opened && matches!(ch.kind, InteractableKind::Chest) {
                 continue;
             }
             let d = cam.distance(ch.position);
             if d < max_dist && best.as_ref().map(|(_, bd)| d < *bd).unwrap_or(true) {
-                best = Some((
-                    NearbyTarget::Chest {
+                let tgt = match &ch.kind {
+                    InteractableKind::Chest => NearbyTarget::Chest {
                         idx: i,
                         name: ch.name.clone(),
                     },
-                    d,
-                ));
+                    InteractableKind::ZonePortal { target_level } => NearbyTarget::ZonePortal {
+                        name: ch.name.clone(),
+                        target_level: target_level.clone(),
+                    },
+                };
+                best = Some((tgt, d));
             }
         }
         for (i, mon) in scene.monsters.iter().enumerate() {
@@ -450,6 +466,9 @@ impl Wiz8App {
             NearbyTarget::Chest { name, .. } => {
                 format!("[F] Open {name} ({meters:.1}m)")
             }
+            NearbyTarget::ZonePortal { name, .. } => {
+                format!("[F] Enter {name} ({meters:.1}m)")
+            }
             NearbyTarget::Npc { label, .. } => {
                 format!("[F] Talk to NPC ({label}, {meters:.1}m)")
             }
@@ -482,6 +501,11 @@ impl Wiz8App {
                     "Opened {name}! Found {loot_name} & +{gold_bonus} Gold!"
                 ));
             }
+            NearbyTarget::ZonePortal { name, target_level } => {
+                self.audio.play_sfx(&self.vfs, SfxKind::DoorOpen);
+                self.load_level_matching(&target_level);
+                self.show_toast(format!("Traveled through {name}!"));
+            }
             NearbyTarget::Npc { .. } => {
                 self.open_zone_npc_dialogue();
             }
@@ -506,6 +530,103 @@ impl Wiz8App {
                 self.dialogue = Some(DialogueSession::from_script(script, idx));
                 self.ui_state.overlay = WorldOverlay::Dialogue;
                 self.audio.play_sfx(&self.vfs, SfxKind::UiClick);
+            }
+        }
+    }
+
+    fn open_zone_shop(&mut self) {
+        let merchants = self.dbs.npcs.merchants();
+        if merchants.is_empty() {
+            return;
+        }
+        let lvl = self
+            .level_keys
+            .get(self.current_level_idx)
+            .map(|s| s.to_ascii_uppercase())
+            .unwrap_or_default();
+        let pref = if lvl.contains("ARNIKA") {
+            "He'Li"
+        } else if lvl.contains("RAPAX") {
+            "Antone"
+        } else if lvl.contains("TRYNNIE") {
+            "Braffit"
+        } else if lvl.contains("SWAMP") {
+            "Crock"
+        } else if lvl.contains("CAMP") {
+            "Sgt. Kunar"
+        } else {
+            "Anna"
+        };
+        if let Some(idx) = merchants
+            .iter()
+            .position(|m| m.name.eq_ignore_ascii_case(pref))
+        {
+            self.shop_state.merchant_idx = idx;
+        }
+        self.shop_state.mode = ShopMode::Buy;
+        self.shop_state.reset_cursor();
+        self.ui_state.overlay = WorldOverlay::Shop;
+        self.audio.play_sfx(&self.vfs, SfxKind::UiClick);
+    }
+
+    fn shop_list_len(&self) -> usize {
+        match self.shop_state.mode {
+            ShopMode::Buy => {
+                let merchants = self.dbs.npcs.merchants();
+                merchants
+                    .get(self.shop_state.merchant_idx % merchants.len().max(1))
+                    .map(|m| m.shop_items.len())
+                    .unwrap_or(0)
+            }
+            ShopMode::Sell => self.party.backpack.len(),
+        }
+    }
+
+    fn execute_shop_trade(&mut self) {
+        match self.shop_state.mode {
+            ShopMode::Buy => {
+                let merchants = self.dbs.npcs.merchants();
+                let Some(m) = merchants.get(self.shop_state.merchant_idx % merchants.len().max(1))
+                else {
+                    return;
+                };
+                let Some(entry) = m.shop_items.get(self.shop_state.selected_row) else {
+                    return;
+                };
+                let Some(rec) = self.dbs.items.get(entry.item_id as usize) else {
+                    return;
+                };
+                let price = rec.price.max(5);
+                if self.party.gold < price {
+                    self.show_toast(format!("Not enough Gold for {} ({price}g needed)!", rec.name));
+                    return;
+                }
+                self.party.gold -= price;
+                let bought_name = rec.name.clone();
+                self.party.backpack.push(InventoryItem {
+                    item_id: rec.id,
+                    name: rec.name.clone(),
+                    category: rec.category,
+                    min_damage: rec.min_damage,
+                    max_damage: rec.max_damage,
+                    armor_class: rec.armor_class,
+                    price: rec.price,
+                    weight_tenths: rec.weight_tenths,
+                });
+                self.audio.play_sfx(&self.vfs, SfxKind::ChestOpen);
+                self.show_toast(format!("Bought {bought_name} for {price}g!"));
+            }
+            ShopMode::Sell => {
+                if self.shop_state.selected_row >= self.party.backpack.len() {
+                    return;
+                }
+                let item = self.party.backpack.remove(self.shop_state.selected_row);
+                let gain = (item.price / 2).max(2);
+                self.party.gold += gain;
+                let total = self.party.backpack.len();
+                self.shop_state.move_selection(0, total);
+                self.audio.play_sfx(&self.vfs, SfxKind::UiClick);
+                self.show_toast(format!("Sold {} for +{gain}g!", item.name));
             }
         }
     }
@@ -889,11 +1010,11 @@ impl Wiz8App {
                 Ui2dRenderer::push_text_shadow(
                     &mut draws,
                     &gpu.rpg_ui.font_small,
-                    148.0,
+                    118.0,
                     456.0,
                     1.0,
                     rpg_ui::COL_GOLD,
-                    "WizRusty8 M4 | Combat, Spells, Loot, .NSF Dialogue & Quicksave",
+                    "WizRusty8 M5 | Automap, Minimap, Shops, Combat, .NSF Talk & Saves",
                 );
                 gpu.ui.render(
                     &gpu.device,
@@ -960,6 +1081,28 @@ impl Wiz8App {
                             );
                         }
                     }
+                    WorldOverlay::Shop => {
+                        build_shop_modal(
+                            &mut overlay_draws,
+                            &gpu.ui,
+                            &gpu.rpg_ui,
+                            &self.dbs,
+                            &self.party,
+                            &self.shop_state,
+                        );
+                    }
+                    WorldOverlay::Automap => {
+                        if let Some(scene) = &gpu.scene {
+                            build_automap_modal(
+                                &mut overlay_draws,
+                                &gpu.ui,
+                                &gpu.rpg_ui,
+                                scene,
+                                &self.camera,
+                                self.automap_zoom,
+                            );
+                        }
+                    }
                     WorldOverlay::Combat => {
                         if let Some(combat) = &self.combat {
                             build_combat_modal(
@@ -969,6 +1112,19 @@ impl Wiz8App {
                                 &self.party,
                                 combat,
                             );
+                        }
+                    }
+                    WorldOverlay::None => {
+                        if self.show_minimap && self.ui_state.show_hud {
+                            if let Some(scene) = &gpu.scene {
+                                push_corner_minimap(
+                                    &mut overlay_draws,
+                                    &gpu.ui,
+                                    &gpu.rpg_ui,
+                                    scene,
+                                    &self.camera,
+                                );
+                            }
                         }
                     }
                     _ => {}
@@ -1382,6 +1538,9 @@ impl ApplicationHandler for Wiz8App {
                                             KeyCode::Escape | KeyCode::KeyT if fresh => {
                                                 self.ui_state.overlay = WorldOverlay::None;
                                             }
+                                            KeyCode::KeyS if fresh => {
+                                                self.open_zone_shop();
+                                            }
                                             KeyCode::ArrowUp => {
                                                 if let Some(d) = &mut self.dialogue {
                                                     d.move_topic(-1);
@@ -1410,6 +1569,83 @@ impl ApplicationHandler for Wiz8App {
                                                     let prev = (d.npc_list_idx + len - 1) % len;
                                                     self.open_dialogue_by_index(prev);
                                                 }
+                                            }
+                                            _ => {}
+                                        }
+                                        return;
+                                    }
+
+                                    // 2b. Active Merchant Buy/Sell Shop modal
+                                    if self.ui_state.overlay == WorldOverlay::Shop {
+                                        let m_count = self.dbs.npcs.merchants().len().max(1);
+                                        let total = self.shop_list_len();
+                                        match code {
+                                            KeyCode::Escape | KeyCode::KeyJ if fresh => {
+                                                self.ui_state.overlay = WorldOverlay::None;
+                                            }
+                                            KeyCode::Tab if fresh => {
+                                                self.shop_state.mode = match self.shop_state.mode {
+                                                    ShopMode::Buy => ShopMode::Sell,
+                                                    ShopMode::Sell => ShopMode::Buy,
+                                                };
+                                                self.shop_state.reset_cursor();
+                                                self.audio.play_sfx(&self.vfs, SfxKind::UiClick);
+                                            }
+                                            KeyCode::ArrowRight if fresh => {
+                                                self.shop_state.merchant_idx =
+                                                    (self.shop_state.merchant_idx + 1) % m_count;
+                                                self.shop_state.reset_cursor();
+                                                self.audio.play_sfx(&self.vfs, SfxKind::UiClick);
+                                            }
+                                            KeyCode::ArrowLeft if fresh => {
+                                                self.shop_state.merchant_idx =
+                                                    (self.shop_state.merchant_idx + m_count - 1) % m_count;
+                                                self.shop_state.reset_cursor();
+                                                self.audio.play_sfx(&self.vfs, SfxKind::UiClick);
+                                            }
+                                            KeyCode::ArrowDown => {
+                                                self.shop_state.move_selection(1, total);
+                                            }
+                                            KeyCode::ArrowUp => {
+                                                self.shop_state.move_selection(-1, total);
+                                            }
+                                            KeyCode::PageDown => {
+                                                self.shop_state
+                                                    .move_selection(SHOP_PAGE_ROWS as isize, total);
+                                            }
+                                            KeyCode::PageUp => {
+                                                self.shop_state
+                                                    .move_selection(-(SHOP_PAGE_ROWS as isize), total);
+                                            }
+                                            KeyCode::Enter if fresh => {
+                                                self.execute_shop_trade();
+                                            }
+                                            _ => {}
+                                        }
+                                        return;
+                                    }
+
+                                    // 2c. Active Full-Screen Automap modal (zoom + toggleable)
+                                    if self.ui_state.overlay == WorldOverlay::Automap {
+                                        match code {
+                                            KeyCode::Escape | KeyCode::KeyV if fresh => {
+                                                self.ui_state.overlay = WorldOverlay::None;
+                                            }
+                                            KeyCode::Tab if fresh => {
+                                                self.show_minimap = !self.show_minimap;
+                                                self.show_toast(if self.show_minimap {
+                                                    "Corner Minimap: ON"
+                                                } else {
+                                                    "Corner Minimap: OFF"
+                                                });
+                                            }
+                                            KeyCode::Equal | KeyCode::PageUp => {
+                                                self.automap_zoom =
+                                                    (self.automap_zoom + 0.25).clamp(1.0, 4.0);
+                                            }
+                                            KeyCode::Minus | KeyCode::PageDown => {
+                                                self.automap_zoom =
+                                                    (self.automap_zoom - 0.25).clamp(1.0, 4.0);
                                             }
                                             _ => {}
                                         }
@@ -1517,6 +1753,20 @@ impl ApplicationHandler for Wiz8App {
                                         }
                                         KeyCode::F5 if fresh => self.quicksave(),
                                         KeyCode::F9 if fresh => self.quickload(),
+                                        KeyCode::Tab if fresh => {
+                                            self.show_minimap = !self.show_minimap;
+                                            self.audio.play_sfx(&self.vfs, SfxKind::UiClick);
+                                            self.show_toast(if self.show_minimap {
+                                                "Corner Minimap: ON (Press V for Full Automap)"
+                                            } else {
+                                                "Corner Minimap: OFF (Press Tab to restore)"
+                                            });
+                                        }
+                                        KeyCode::KeyV if fresh => {
+                                            self.ui_state.toggle_overlay(WorldOverlay::Automap);
+                                            self.audio.play_sfx(&self.vfs, SfxKind::UiClick);
+                                        }
+                                        KeyCode::KeyJ if fresh => self.open_zone_shop(),
                                         KeyCode::KeyF if fresh => self.interact_nearby(),
                                         KeyCode::KeyK if fresh => self.start_nearest_combat(),
                                         KeyCode::KeyT if fresh => self.open_zone_npc_dialogue(),
@@ -1718,8 +1968,9 @@ fn run_headless_check(vfs: &Wiz8Vfs) {
     let npc_bytes = vfs.read("Data/Databases/NPC.DBS").unwrap();
     let npcs_db = NpcDb::parse(&npc_bytes).unwrap();
     println!(
-        "NPC.DBS: {} NPCs ({}/{} bytes exact)",
+        "NPC.DBS: {} NPCs, {} merchants with shop stock ({}/{} bytes exact)",
         npcs_db.npcs.len(),
+        npcs_db.merchants().len(),
         npcs_db.bytes_consumed,
         npc_bytes.len()
     );
@@ -1776,15 +2027,18 @@ fn run_headless_check(vfs: &Wiz8Vfs) {
     );
     let wpts = vfs.list("Levels/", Some(".WPT"));
     let mut total_wpt_nodes = 0usize;
+    let mut total_wpt_edges = 0usize;
     for key in &wpts {
         let g = WptGraph::parse(&vfs.read(key).unwrap()).unwrap();
         total_wpt_nodes += g.nodes.len();
+        total_wpt_edges += g.edges.len();
     }
     println!(
-        "WPT Waypoints verified: {}/{} ({} total floor nodes)",
+        "WPT Waypoints verified: {}/{} ({} floor nodes, {} corridor edges)",
         wpts.len(),
         wpts.len(),
-        total_wpt_nodes
+        total_wpt_nodes,
+        total_wpt_edges
     );
     let mons = vfs.list("Data/Monsters/", Some(".MON"));
     let mut mon_ok = 0usize;

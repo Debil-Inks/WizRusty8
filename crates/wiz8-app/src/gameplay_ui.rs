@@ -249,7 +249,7 @@ pub fn build_dialogue_modal<'a>(
 ) {
     ui.push_panel(draws, 16.0, 36.0, 512.0, 428.0, COL_PANEL_DARK, COL_GOLD);
     let title = format!(
-        "NPC DIALOGUE: {} ({}/{})  [Left/Right Switch NPC | Esc Close]",
+        "NPC DIALOGUE: {} ({}/{})  [Left/Right NPC | S Shop | Esc Close]",
         dlg.npc_name,
         dlg.npc_list_idx + 1,
         total_npcs.max(1)

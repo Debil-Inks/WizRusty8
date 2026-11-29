@@ -1,5 +1,5 @@
 ====================================================================
-  WizRusty8 — Controls & Launch Guide (Milestone 4)
+  WizRusty8 — Controls & Launch Guide (Milestone 5)
 ====================================================================
 
 LAUNCH COMMANDS (PowerShell in d:\AntigravityFolder\Wizardry8Redo)
@@ -62,15 +62,21 @@ PARTY CREATION CONTROLS (6-HERO ROSTER BUILDER)
   M                    Mute / unmute soundtrack & sound effects
   Esc                  Close active overlay / Return to Main Menu
 
-MILESTONE 4 GAMEPLAY: COMBAT, INVENTORY, LOOT, DIALOGUE & SAVES
+MILESTONE 4 & 5 GAMEPLAY: AUTOMAP, SHOPS, COMBAT, LOOT, DIALOGUE & SAVES
 --------------------------------------------------------------------
+  Tab                  Toggle Corner Minimap ON / OFF (live .WPT radar)
+  V                    Toggle Full-Screen Tactical Automap (+ / - Zoom,
+                       explored fog-of-war %, chests, portals, NPCs, foes)
+  J                    Open Merchant Buy/Sell Shop (all 13 NPC.DBS merchants:
+                       Left/Right merchant, Tab Buy/Sell, Up/Dn, Enter trade)
   F                    Context Interact with nearest target:
-                         - Open nearby Supply Chest (loot from ITEMS.DBS + Gold)
-                         - Talk to nearby NPC (.NSF dialogue script)
+                         - Open visible 3D Supply Chest (ITEMS.DBS loot + Gold)
+                         - Enter glowing 3D Zone Exit Portal (next connected zone)
+                         - Talk to nearby NPC (.NSF dialogue; press S for Shop)
                          - Engage nearby 3D monster in Phase Combat
   K                    Engage nearest hostile monster in Phase Combat
   T                    Talk to Zone NPC (.NSF Dialogue: Up/Dn topic, Enter ask,
-                       Left/Right switch among all 165 Wizardry 8 NPCs)
+                       Left/Right switch among all 165 NPCs, S open Shop)
   E                    Open Party Inventory & Equipment (1-6 Hero, Up/Dn item,
                        Enter equip weapon/shield/armor or drink potion)
   R                    Camp & Rest (restore full Party HP, Stamina & SP)
