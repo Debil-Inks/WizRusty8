@@ -14,6 +14,9 @@ pub enum StatusEffect {
     Paralyzed,
     Poisoned,
     Blinded,
+    Nauseated,
+    Hexed,
+    Insane,
 }
 
 impl StatusEffect {
@@ -23,6 +26,38 @@ impl StatusEffect {
             Self::Paralyzed => "PAR",
             Self::Poisoned => "PSN",
             Self::Blinded => "BLD",
+            Self::Nauseated => "NAU",
+            Self::Hexed => "HEX",
+            Self::Insane => "INS",
+        }
+    }
+
+    pub fn color(self) -> [f32; 4] {
+        match self {
+            Self::Asleep => [0.46, 0.84, 0.98, 1.0],
+            Self::Paralyzed => [0.84, 0.48, 1.0, 1.0],
+            Self::Poisoned => [0.38, 0.92, 0.42, 1.0],
+            Self::Blinded => [0.72, 0.72, 0.78, 1.0],
+            Self::Nauseated => [0.76, 0.86, 0.34, 1.0],
+            Self::Hexed => [0.96, 0.42, 0.84, 1.0],
+            Self::Insane => [0.98, 0.34, 0.34, 1.0],
+        }
+    }
+
+    pub fn accuracy_penalty(self) -> i32 {
+        match self {
+            Self::Blinded => 5,
+            Self::Nauseated => 4,
+            Self::Hexed => 3,
+            _ => 0,
+        }
+    }
+
+    pub fn ac_penalty(self) -> i32 {
+        match self {
+            Self::Hexed => 3,
+            Self::Blinded => 2,
+            _ => 0,
         }
     }
 }
@@ -34,6 +69,10 @@ pub enum CombatSpell {
     AcidSplash,
     MagicMissiles,
     Fireball,
+    NoxiousFumes,
+    AcidBomb,
+    Web,
+    Insanity,
     Sleep,
     Paralyze,
     HealWounds,
@@ -42,12 +81,16 @@ pub enum CombatSpell {
 }
 
 impl CombatSpell {
-    pub const OFFENSIVE: [CombatSpell; 7] = [
+    pub const OFFENSIVE: [CombatSpell; 11] = [
         CombatSpell::EnergyBlast,
         CombatSpell::Frost,
         CombatSpell::AcidSplash,
         CombatSpell::MagicMissiles,
         CombatSpell::Fireball,
+        CombatSpell::NoxiousFumes,
+        CombatSpell::AcidBomb,
+        CombatSpell::Web,
+        CombatSpell::Insanity,
         CombatSpell::Sleep,
         CombatSpell::Paralyze,
     ];
@@ -64,13 +107,24 @@ impl CombatSpell {
             Self::Frost => "Frost",
             Self::AcidSplash => "Acid Splash",
             Self::MagicMissiles => "Magic Missiles",
-            Self::Fireball => "Fireball",
-            Self::Sleep => "Sleep",
+            Self::Fireball => "Fireball [AoE]",
+            Self::NoxiousFumes => "Noxious Fumes [AoE]",
+            Self::AcidBomb => "Acid Bomb [AoE]",
+            Self::Web => "Web [AoE]",
+            Self::Insanity => "Insanity",
+            Self::Sleep => "Sleep [AoE]",
             Self::Paralyze => "Paralyze",
             Self::HealWounds => "Heal Wounds",
             Self::Bless => "Bless",
-            Self::CureCondition => "Cure Poison",
+            Self::CureCondition => "Cure Ailments",
         }
+    }
+
+    pub fn is_aoe(self) -> bool {
+        matches!(
+            self,
+            Self::Fireball | Self::NoxiousFumes | Self::AcidBomb | Self::Web | Self::Sleep
+        )
     }
 
     pub fn base_sp_cost(self) -> i32 {
@@ -83,7 +137,11 @@ impl CombatSpell {
             Self::CureCondition => 3,
             Self::Bless => 4,
             Self::MagicMissiles => 4,
+            Self::Web => 4,
+            Self::Insanity => 4,
             Self::Paralyze => 5,
+            Self::NoxiousFumes => 5,
+            Self::AcidBomb => 6,
             Self::Fireball => 6,
         }
     }
@@ -97,9 +155,11 @@ impl CombatSpell {
         match self {
             Self::EnergyBlast | Self::MagicMissiles => [0.52, 0.84, 1.0],
             Self::Frost => [0.38, 0.78, 1.0],
-            Self::AcidSplash => [0.36, 0.94, 0.34],
+            Self::AcidSplash | Self::AcidBomb => [0.36, 0.94, 0.34],
+            Self::NoxiousFumes => [0.64, 0.92, 0.24],
             Self::Fireball => [1.0, 0.45, 0.12],
-            Self::Sleep | Self::Paralyze => [0.82, 0.48, 1.0],
+            Self::Web => [0.88, 0.90, 0.94],
+            Self::Sleep | Self::Paralyze | Self::Insanity => [0.82, 0.48, 1.0],
             Self::HealWounds | Self::Bless | Self::CureCondition => [1.0, 0.88, 0.38],
         }
     }
@@ -112,6 +172,10 @@ impl CombatSpell {
                 | Self::AcidSplash
                 | Self::MagicMissiles
                 | Self::Fireball
+                | Self::NoxiousFumes
+                | Self::AcidBomb
+                | Self::Web
+                | Self::Insanity
                 | Self::Sleep
                 | Self::Paralyze
         )
@@ -183,12 +247,24 @@ pub enum EnemyAbility {
     AcidSpit,
     WebSnare,
     RangedBolt,
+    SpellCaster,
 }
 
 impl EnemyAbility {
     pub fn infer(name: &str, model_stem: &str) -> Option<Self> {
         let s = format!("{} {}", name, model_stem).to_ascii_lowercase();
-        if s.contains("slime") || s.contains("vine") || s.contains("acid") {
+        if s.contains("shaman")
+            || s.contains("mage")
+            || s.contains("wizard")
+            || s.contains("priest")
+            || s.contains("templar")
+            || s.contains("demon")
+            || s.contains("nebdar")
+            || s.contains("cultist")
+            || s.contains("lich")
+        {
+            Some(Self::SpellCaster)
+        } else if s.contains("slime") || s.contains("vine") || s.contains("acid") {
             Some(Self::AcidSpit)
         } else if s.contains("spider") {
             Some(Self::WebSnare)
@@ -202,7 +278,7 @@ impl EnemyAbility {
     }
 
     pub fn is_ranged(self) -> bool {
-        matches!(self, Self::AcidSpit | Self::RangedBolt)
+        matches!(self, Self::AcidSpit | Self::RangedBolt | Self::SpellCaster)
     }
 
     pub fn tag(self) -> &'static str {
@@ -211,6 +287,7 @@ impl EnemyAbility {
             Self::AcidSpit => "ACID",
             Self::WebSnare => "WEB",
             Self::RangedBolt => "RANGED",
+            Self::SpellCaster => "CASTER",
         }
     }
 }
@@ -255,6 +332,8 @@ pub struct RoundEffects {
     pub magic_sfx: bool,
     pub leveled_up: bool,
     pub spell_vfx_color: Option<[f32; 3]>,
+    pub spell_is_aoe: bool,
+    pub enemy_spell_vfx: Option<[f32; 3]>,
 }
 
 /// Deterministic xorshift64 PRNG so combat rolls are fast, zero-dep, and unit-testable.
@@ -471,6 +550,8 @@ impl CombatState {
             magic_sfx: false,
             leveled_up: false,
             spell_vfx_color: None,
+            spell_is_aoe: false,
+            enemy_spell_vfx: None,
         };
         if self.outcome != CombatOutcome::Ongoing {
             return fx;
@@ -507,17 +588,44 @@ impl CombatState {
                 if party.members[idx].hp <= 0 {
                     continue;
                 }
-                // Tick poison on hero if poisoned
-                if let Some((StatusEffect::Poisoned, turns)) = party.members[idx].status {
-                    let pdmg = 3;
-                    party.members[idx].hp = (party.members[idx].hp - pdmg).max(1);
+                // Tick & enforce hero status effects (Asleep, Paralyzed, Poisoned, Nauseated, Blinded, Hexed, Insane)
+                let hero_acc_pen = party.members[idx]
+                    .status
+                    .map(|(eff, _)| eff.accuracy_penalty())
+                    .unwrap_or(0);
+                if let Some((eff, turns)) = party.members[idx].status {
                     party.members[idx].status = if turns > 1 {
-                        Some((StatusEffect::Poisoned, turns - 1))
+                        Some((eff, turns - 1))
                     } else {
                         None
                     };
                     let hn = party.members[idx].name.clone();
-                    self.push_log(format!("{hn} suffers {pdmg} poison dmg!"));
+                    match eff {
+                        StatusEffect::Asleep => {
+                            self.push_log(format!("{hn} is ASLEEP and misses their turn!"));
+                            continue;
+                        }
+                        StatusEffect::Paralyzed => {
+                            self.push_log(format!("{hn} is PARALYZED and cannot move!"));
+                            continue;
+                        }
+                        StatusEffect::Poisoned => {
+                            let pdmg = 3;
+                            party.members[idx].hp = (party.members[idx].hp - pdmg).max(1);
+                            self.push_log(format!("{hn} suffers {pdmg} poison dmg!"));
+                        }
+                        StatusEffect::Nauseated => {
+                            party.members[idx].stamina = (party.members[idx].stamina - 4).max(0);
+                            self.push_log(format!("{hn} is NAUSEATED (-4 accuracy, -4 Stamina)!"));
+                        }
+                        StatusEffect::Insane => {
+                            if self.rng.range(1, 100) <= 50 {
+                                self.push_log(format!("{hn} babbles in INSANITY and loses their turn!"));
+                                continue;
+                            }
+                        }
+                        StatusEffect::Blinded | StatusEffect::Hexed => {}
+                    }
                 }
 
                 let action = self.planned[idx];
@@ -745,6 +853,9 @@ impl CombatState {
                         party.members[idx].sp -= cost;
                         fx.magic_sfx = true;
                         fx.spell_vfx_color = Some(spell.vfx_color());
+                        if spell.is_aoe() {
+                            fx.spell_is_aoe = true;
+                        }
 
                         // Practice-by-doing magic skill gain!
                         let magic_skill_kind = match spell {
@@ -810,6 +921,68 @@ impl CombatState {
                                 self.push_log(format!(
                                     "{caster_name} hurls Fireball PL{pl} ({base} dmg to {hits} foe(s))!"
                                 ));
+                            }
+                            CombatSpell::NoxiousFumes => {
+                                let base = (self.rng.range(5, 11) * pl_scale) + stat_bonus / 2;
+                                let mut hits = 0;
+                                let mut sick = 0;
+                                for e in &mut self.enemies {
+                                    if e.is_alive() {
+                                        e.hp = (e.hp - base).max(0);
+                                        hits += 1;
+                                        if e.is_alive() && self.rng.range(1, 100) <= 60 + pl_scale * 5 {
+                                            e.status = Some((StatusEffect::Nauseated, 2 + pl));
+                                            sick += 1;
+                                        }
+                                    }
+                                }
+                                self.push_log(format!(
+                                    "{caster_name} conjures Noxious Fumes PL{pl}: {base} dmg to {hits} foe(s), {sick} NAUSEATED!"
+                                ));
+                            }
+                            CombatSpell::AcidBomb => {
+                                let base = (self.rng.range(8, 15) * pl_scale) + stat_bonus;
+                                let mut hits = 0;
+                                for e in &mut self.enemies {
+                                    if e.is_alive() {
+                                        e.hp = (e.hp - base).max(0);
+                                        e.armor_class = (e.armor_class - 1).max(4);
+                                        if e.is_alive() && self.rng.range(1, 100) <= 55 + pl_scale * 5 {
+                                            e.status = Some((StatusEffect::Poisoned, 2 + pl));
+                                        }
+                                        hits += 1;
+                                    }
+                                }
+                                self.push_log(format!(
+                                    "{caster_name} hurls Acid Bomb PL{pl}: {base} corrosive dmg & -AC to {hits} foe(s)!"
+                                ));
+                            }
+                            CombatSpell::Web => {
+                                let mut snared = 0;
+                                for e in &mut self.enemies {
+                                    if e.is_alive() && self.rng.range(1, 100) <= 50 + pl_scale * 6 {
+                                        e.status = Some((StatusEffect::Paralyzed, 1 + (pl / 2).max(1)));
+                                        snared += 1;
+                                    }
+                                }
+                                self.push_log(format!(
+                                    "{caster_name} casts Web PL{pl}: {snared} foe(s) entangled & PARALYZED!"
+                                ));
+                            }
+                            CombatSpell::Insanity => {
+                                if let Some(ti) = self.resolve_enemy_target(target) {
+                                    let ename = self.enemies[ti].name.clone();
+                                    let eff = if self.rng.range(1, 100) <= 65 {
+                                        StatusEffect::Insane
+                                    } else {
+                                        StatusEffect::Hexed
+                                    };
+                                    self.enemies[ti].status = Some((eff, 2 + pl));
+                                    self.push_log(format!(
+                                        "{caster_name} casts Insanity PL{pl}: {ename} is [{}]!",
+                                        eff.tag()
+                                    ));
+                                }
                             }
                             CombatSpell::Sleep => {
                                 let mut affected = 0;
@@ -903,7 +1076,12 @@ impl CombatState {
                         } else {
                             1
                         };
-                        let target_ac = self.enemies[t_idx].armor_class;
+                        let target_ac = (self.enemies[t_idx].armor_class
+                            - self.enemies[t_idx]
+                                .status
+                                .map(|(e, _)| e.ac_penalty())
+                                .unwrap_or(0))
+                        .max(2);
                         let hname = h.name.clone();
                         let ename = self.enemies[t_idx].name.clone();
                         let (lo, hi) = h.equipment.weapon_damage();
@@ -928,7 +1106,8 @@ impl CombatState {
                                 + skill_bonus
                                 + weapon_to_hit
                                 + bless_bonus
-                                + sleeping_bonus;
+                                + sleeping_bonus
+                                - hero_acc_pen;
                             if atk_roll >= target_ac {
                                 hits += 1;
                                 h.skills.practice(atk_skill_kind, 1);
@@ -982,6 +1161,10 @@ impl CombatState {
                     continue;
                 }
                 // Check enemy status effect
+                let enemy_acc_pen = self.enemies[idx]
+                    .status
+                    .map(|(eff, _)| eff.accuracy_penalty())
+                    .unwrap_or(0);
                 if let Some((eff, turns)) = self.enemies[idx].status {
                     let next_status = if turns > 1 {
                         Some((eff, turns - 1))
@@ -1011,13 +1194,97 @@ impl CombatState {
                                 continue;
                             }
                         }
-                        StatusEffect::Blinded => {}
+                        StatusEffect::Insane => {
+                            if self.rng.range(1, 100) <= 50 {
+                                self.push_log(format!("{ename} raves in INSANITY and loses its turn!"));
+                                continue;
+                            }
+                        }
+                        StatusEffect::Blinded | StatusEffect::Nauseated | StatusEffect::Hexed => {}
                     }
                 }
 
-                // If enemy is at Far/Mid range and lacks a ranged ability, it advances closer!
+                // Enemy SpellCaster AI: holds Mid/Far range and casts real AoE/Debuff spells at the party!
                 let enemy_range = self.enemies[idx].range;
                 let enemy_ability = self.enemies[idx].ability;
+                if enemy_ability == Some(EnemyAbility::SpellCaster) && self.rng.range(1, 100) <= 60 {
+                    let ename = self.enemies[idx].name.clone();
+                    let elvl = self.enemies[idx].level as i32;
+                    fx.magic_sfx = true;
+                    let spell_pick = self.rng.range(0, 3);
+                    match spell_pick {
+                        0 => {
+                            // Enemy Fireball (hits up to 3 living heroes!)
+                            fx.enemy_spell_vfx = Some([1.0, 0.42, 0.12]);
+                            let dmg = self.rng.range(5, 10) + elvl;
+                            let mut hits = 0;
+                            for m in &mut party.members {
+                                if m.hp > 0 && hits < 3 {
+                                    m.hp = (m.hp - dmg).max(0);
+                                    hits += 1;
+                                }
+                            }
+                            self.push_log(format!(
+                                "{ename} casts FIREBALL! {dmg} fire dmg to {hits} heroes!"
+                            ));
+                        }
+                        1 => {
+                            // Enemy Noxious Cloud (damage + Nauseated/Poisoned)
+                            fx.enemy_spell_vfx = Some([0.48, 0.92, 0.28]);
+                            let dmg = self.rng.range(3, 6) + (elvl / 2);
+                            let mut sick = 0;
+                            for m in &mut party.members {
+                                if m.hp > 0 {
+                                    m.hp = (m.hp - dmg).max(1);
+                                    if self.rng.range(1, 100) <= 32 {
+                                        m.status = Some((StatusEffect::Nauseated, 2));
+                                        sick += 1;
+                                    }
+                                }
+                            }
+                            self.push_log(format!(
+                                "{ename} casts NOXIOUS CLOUD ({dmg} dmg, {sick} NAUSEATED)!"
+                            ));
+                        }
+                        2 => {
+                            // Enemy Hex / Blinding Curse on a random living hero
+                            fx.enemy_spell_vfx = Some([0.86, 0.42, 1.0]);
+                            if let Some(pick) = self.pick_formation_target(party, true) {
+                                let eff = if self.rng.range(0, 1) == 0 {
+                                    StatusEffect::Hexed
+                                } else {
+                                    StatusEffect::Blinded
+                                };
+                                party.members[pick].status = Some((eff, 3));
+                                let hname = party.members[pick].name.clone();
+                                self.push_log(format!(
+                                    "{ename} curses {hname} with [{}]!",
+                                    eff.tag()
+                                ));
+                            }
+                        }
+                        _ => {
+                            // Enemy Frost Bolt (single target + paralyze chance)
+                            fx.enemy_spell_vfx = Some([0.38, 0.80, 1.0]);
+                            if let Some(pick) = self.pick_formation_target(party, true) {
+                                let dmg = self.rng.range(6, 12) + elvl;
+                                party.members[pick].hp = (party.members[pick].hp - dmg).max(0);
+                                let mut extra = "";
+                                if party.members[pick].hp > 0 && self.rng.range(1, 100) <= 25 {
+                                    party.members[pick].status = Some((StatusEffect::Paralyzed, 1));
+                                    extra = " [PARALYZED!]";
+                                }
+                                let hname = party.members[pick].name.clone();
+                                self.push_log(format!(
+                                    "{ename} fires FROST BOLT at {hname} for {dmg} dmg!{extra}"
+                                ));
+                            }
+                        }
+                    }
+                    continue;
+                }
+
+                // If enemy is at Far/Mid range and lacks a ranged ability, it advances closer!
                 let ranged_attack = enemy_range != EnemyRange::Close
                     && enemy_ability.map(|a| a.is_ranged()).unwrap_or(false);
                 if enemy_range != EnemyRange::Close && !ranged_attack {
@@ -1038,13 +1305,19 @@ impl CombatState {
 
                 let ename = self.enemies[idx].name.clone();
                 let swings = self.enemies[idx].swings.clamp(1, 3);
-                let atk_bonus = (self.enemies[idx].attack_rating / 6).clamp(1, 8);
+                let atk_bonus = (self.enemies[idx].attack_rating / 6).clamp(1, 8) - enemy_acc_pen;
                 let d_lo = self.enemies[idx].min_dmg;
                 let d_hi = self.enemies[idx].max_dmg;
-                let hero_ac = party.members[pick].armor_class()
+                let hero_status_ac_pen = party.members[pick]
+                    .status
+                    .map(|(eff, _)| eff.ac_penalty())
+                    .unwrap_or(0);
+                let hero_ac = (party.members[pick].armor_class()
                     + party.members[pick].formation.cover_ac_bonus()
                     + if defending[pick] { 6 } else { 0 }
-                    + if self.blessed_rounds > 0 { 2 } else { 0 };
+                    + if self.blessed_rounds > 0 { 2 } else { 0 }
+                    - hero_status_ac_pen)
+                .max(2);
                 let hname = party.members[pick].name.clone();
                 let hzone = party.members[pick].formation.badge();
                 fx.weapon_sfx = true;
@@ -1214,5 +1487,70 @@ impl CombatState {
         } else {
             self.first_living_enemy()
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn aoe_spells_and_enemy_caster_ai_work() {
+        let mut party = Party::default_starter();
+        party.members[5].sp = 40;
+        let enemies = vec![
+            CombatEnemy {
+                name: "Trynnie Shaman".to_string(),
+                scene_actor_idx: None,
+                level: 4,
+                hp: 60,
+                max_hp: 60,
+                armor_class: 12,
+                min_dmg: 4,
+                max_dmg: 8,
+                attack_rating: 12,
+                swings: 1,
+                speed: 45,
+                xp_reward: 120,
+                gold_reward: 30,
+                range: EnemyRange::Far,
+                ability: EnemyAbility::infer("Trynnie Shaman", "SHAMAN"),
+                status: None,
+            },
+            CombatEnemy {
+                name: "Giant Crab".to_string(),
+                scene_actor_idx: None,
+                level: 2,
+                hp: 40,
+                max_hp: 40,
+                armor_class: 11,
+                min_dmg: 3,
+                max_dmg: 7,
+                attack_rating: 10,
+                swings: 1,
+                speed: 35,
+                xp_reward: 60,
+                gold_reward: 15,
+                range: EnemyRange::Mid,
+                ability: None,
+                status: None,
+            },
+        ];
+        assert_eq!(enemies[0].ability, Some(EnemyAbility::SpellCaster));
+        let mut c = CombatState::start(&party, enemies, Vec::new(), 1234);
+        c.planned[5] = PlannedAction::CastSpell {
+            spell: CombatSpell::AcidBomb,
+            power: 2,
+            target: 0,
+        };
+        let fx = c.execute_round(&mut party);
+        assert!(fx.magic_sfx);
+        assert!(fx.spell_is_aoe);
+        // Both enemies should have taken Acid Bomb damage!
+        assert!(c.enemies[0].hp < 60);
+        assert!(c.enemies[1].hp < 40);
+        // StatusEffect penalties work as expected
+        assert_eq!(StatusEffect::Blinded.accuracy_penalty(), 5);
+        assert_eq!(StatusEffect::Hexed.ac_penalty(), 3);
     }
 }

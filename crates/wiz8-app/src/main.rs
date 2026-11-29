@@ -1319,18 +1319,32 @@ impl Wiz8App {
             ability,
             status: None,
         }];
-        // Authentic Wizardry 8 pack skirmish (2–3 foes, staggered range when engaging at distance)
+        // Authentic Wizardry 8 mixed pack skirmish (2–3 foes, with back-row SpellCaster/Ranged support!)
         let pack_extra = if hp >= 90 { 1 } else { 2 };
         for k in 0..pack_extra {
-            let suffix = if k == 0 { "B" } else { "C" };
+            let is_backline_caster = k == 1;
+            let comp_name = if is_backline_caster {
+                format!("{base_name} Shaman")
+            } else {
+                format!("{base_name} B")
+            };
             let comp_hp = (hp * 3 / 4).max(10);
-            let comp_range = if k == 1 && start_range == EnemyRange::Close {
-                EnemyRange::Mid
+            let comp_range = if is_backline_caster {
+                if start_range == EnemyRange::Close {
+                    EnemyRange::Mid
+                } else {
+                    EnemyRange::Far
+                }
             } else {
                 start_range
             };
+            let comp_ability = if is_backline_caster {
+                Some(EnemyAbility::SpellCaster)
+            } else {
+                ability
+            };
             enemies.push(CombatEnemy {
-                name: format!("{base_name} {suffix}"),
+                name: comp_name,
                 scene_actor_idx: None,
                 level: level.saturating_sub(1).max(1),
                 hp: comp_hp,
@@ -1344,7 +1358,7 @@ impl Wiz8App {
                 xp_reward: xp * 3 / 4,
                 gold_reward: gold / 2,
                 range: comp_range,
-                ability,
+                ability: comp_ability,
                 status: None,
             });
         }
@@ -1386,11 +1400,12 @@ impl Wiz8App {
                     }
                 }
             }
-            // Launch glowing 3D spell projectile orb in the live 3D arena!
+            // Launch glowing 3D spell projectile orb(s) in the live 3D arena (3-orb fan burst for AoE spells!)
             if let Some(vfx_col) = fx.spell_vfx_color {
                 let start = self.camera.position
                     + self.camera.forward() * 220.0
                     - Vec3::new(0.0, 140.0, 0.0);
+                let right = self.camera.right();
                 let target_actor = c
                     .enemies
                     .get(c.selected_target)
@@ -1401,6 +1416,24 @@ impl Wiz8App {
                         .map(|m| m.position + Vec3::new(0.0, 480.0, 0.0))
                         .unwrap_or(start + self.camera.forward() * 2400.0);
                     scene.spawn_spell_projectile(start, end, vfx_col);
+                    if fx.spell_is_aoe {
+                        scene.spawn_spell_projectile(start, end + right * 420.0, vfx_col);
+                        scene.spawn_spell_projectile(start, end - right * 420.0, vfx_col);
+                    }
+                }
+            }
+            // Launch incoming 3D enemy caster spell orb back toward the party!
+            if let Some(e_col) = fx.enemy_spell_vfx {
+                let target_end = self.camera.position
+                    + self.camera.forward() * 260.0
+                    - Vec3::new(0.0, 110.0, 0.0);
+                let caster_actor = c.enemies.iter().find_map(|e| e.scene_actor_idx);
+                if let Some(scene) = self.gpu.as_mut().and_then(|g| g.scene.as_mut()) {
+                    let start = caster_actor
+                        .and_then(|ai| scene.monsters.get(ai))
+                        .map(|m| m.position + Vec3::new(0.0, 520.0, 0.0))
+                        .unwrap_or(self.camera.position + self.camera.forward() * 2200.0);
+                    scene.spawn_spell_projectile(start, target_end, e_col);
                 }
             }
             if fx.leveled_up {
@@ -1879,7 +1912,7 @@ impl Wiz8App {
                     456.0,
                     1.0,
                     rpg_ui::COL_GOLD,
-                    "WizRusty8 M17 | Traps & Disarm, Search Mode Secrets, Camp & Ambush, Polish & UI",
+                    "WizRusty8 M18 | Tactical Combat: 7 Statuses, AoE Spells, Caster AI, Traps & Camp",
                 );
                 if self.settings_open_on_main_menu {
                     build_settings_modal(

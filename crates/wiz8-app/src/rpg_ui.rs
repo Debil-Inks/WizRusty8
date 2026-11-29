@@ -676,6 +676,19 @@ pub fn build_world_overlay_draws<'a>(
             if let Some(port) = assets.portrait_for(hero) {
                 draws.push(UiDrawCall::sprite(port, x + 4.0, y + 4.0, 36.0, 44.0));
             }
+            if let Some((eff, _)) = hero.status {
+                let scol = eff.color();
+                draws.push(ui.rect(x + 4.0, y + 36.0, 36.0, 12.0, [0.05, 0.04, 0.08, 0.90]));
+                Ui2dRenderer::push_text_shadow(
+                    &mut draws,
+                    &assets.font_small,
+                    x + 9.0,
+                    y + 37.0,
+                    1.0,
+                    scol,
+                    eff.tag(),
+                );
+            }
             let short_name: String = format!(
                 "{} [{}]",
                 hero.name.chars().take(6).collect::<String>(),
