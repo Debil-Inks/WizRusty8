@@ -176,6 +176,14 @@ impl FactionLedger {
         self.scores[f.index()]
     }
 
+    pub fn to_array(&self) -> [i32; 5] {
+        self.scores
+    }
+
+    pub fn from_array(scores: [i32; 5]) -> Self {
+        Self { scores }
+    }
+
     pub fn standing(&self, f: Faction) -> Standing {
         Standing::from_score(self.score(f))
     }

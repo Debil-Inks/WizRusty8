@@ -9,7 +9,7 @@ use crate::rpg_ui::{
 };
 use wiz8_render::ui2d::{Ui2dRenderer, UiDrawCall};
 use wiz8_render::world3d::{FlyCamera, GpuLevelScene, InteractableKind};
-use wiz8_rules::{Faction, FactionLedger, Party};
+use wiz8_rules::{Faction, FactionLedger, Party, QuestJournal};
 
 pub const SHOP_PAGE_ROWS: usize = 14;
 
@@ -640,4 +640,165 @@ pub fn build_shop_modal<'a>(
         if unid_cnt > 0 { COL_CYAN } else { COL_MUTED },
         &footer,
     );
+}
+
+/// Iconic interconnected Dominus regions for the interactive World Map & Fast-Travel overlay (`F7`).
+pub struct WorldRegion {
+    pub name: &'static str,
+    pub level_query: &'static str,
+    pub faction: Faction,
+    pub map_x: f32,
+    pub map_y: f32,
+    pub boss_fact: Option<u32>,
+}
+
+pub const DOMINUS_REGIONS: [WorldRegion; 12] = [
+    WorldRegion { name: "Lower Monastery", level_query: "MONASTERY1", faction: Faction::Higardi, map_x: 78.0, map_y: 230.0, boss_fact: Some(9101) },
+    WorldRegion { name: "Upper Monastery", level_query: "MONASTERY2", faction: Faction::Higardi, map_x: 118.0, map_y: 190.0, boss_fact: None },
+    WorldRegion { name: "Arnika Road", level_query: "ARNIKA_ROAD", faction: Faction::Higardi, map_x: 174.0, map_y: 172.0, boss_fact: None },
+    WorldRegion { name: "Arnika City", level_query: "ARNIKA2", faction: Faction::Higardi, map_x: 236.0, map_y: 158.0, boss_fact: Some(9102) },
+    WorldRegion { name: "Trynton Lower", level_query: "TRYNNIE1", faction: Faction::Trynnies, map_x: 318.0, map_y: 176.0, boss_fact: None },
+    WorldRegion { name: "Trynton Upper", level_query: "TRYNNIE2", faction: Faction::Trynnies, map_x: 368.0, map_y: 146.0, boss_fact: None },
+    WorldRegion { name: "Swamp", level_query: "SWAMP", faction: Faction::Trynnies, map_x: 392.0, map_y: 210.0, boss_fact: Some(9103) },
+    WorldRegion { name: "Umpani Camp", level_query: "CAMP", faction: Faction::Umpani, map_x: 186.0, map_y: 108.0, boss_fact: None },
+    WorldRegion { name: "Marten's Bluff", level_query: "MARTEN", faction: Faction::TRang, map_x: 324.0, map_y: 108.0, boss_fact: None },
+    WorldRegion { name: "Bayjin / Caves", level_query: "BAYJIN", faction: Faction::Higardi, map_x: 458.0, map_y: 224.0, boss_fact: None },
+    WorldRegion { name: "Rapax Castle", level_query: "RAPAXEXTERIOR", faction: Faction::Rapax, map_x: 454.0, map_y: 142.0, boss_fact: Some(9104) },
+    WorldRegion { name: "Ascension Peak", level_query: "ASCENSION", faction: Faction::Higardi, map_x: 272.0, map_y: 96.0, boss_fact: Some(9105) },
+];
+
+const REGION_LINKS: [(usize, usize); 12] = [
+    (0, 1), (1, 2), (2, 3), (3, 4), (4, 5), (4, 6),
+    (3, 7), (4, 8), (6, 9), (6, 10), (7, 11), (8, 11),
+];
+
+/// Renders the **Dominus World Map & Fast-Travel** modal (`F7` key).
+pub fn build_world_map_modal<'a>(
+    draws: &mut Vec<UiDrawCall<'a>>,
+    ui: &'a Ui2dRenderer,
+    assets: &'a RpgUiAssets,
+    current_level: &str,
+    discovered: &std::collections::HashSet<String>,
+    journal: &QuestJournal,
+    factions: &FactionLedger,
+    selected_idx: usize,
+) {
+    ui.push_panel(draws, 16.0, 36.0, 512.0, 428.0, COL_PANEL_DARK, COL_GOLD);
+    Ui2dRenderer::push_text_shadow(
+        draws,
+        &assets.font_small,
+        26.0,
+        46.0,
+        1.0,
+        COL_GOLD,
+        "DOMINUS WORLD MAP & FAST-TRAVEL   [Up/Dn + Enter or Click Region | F7/Esc Close]",
+    );
+
+    // Top half: Schematic Dominus region map (`y = 66..256`)
+    ui.push_panel(draws, 24.0, 66.0, 496.0, 190.0, [0.04, 0.06, 0.09, 0.94], COL_BORDER);
+    for &(a, b) in &REGION_LINKS {
+        let ra = &DOMINUS_REGIONS[a];
+        let rb = &DOMINUS_REGIONS[b];
+        let dx = rb.map_x - ra.map_x;
+        let dy = rb.map_y - ra.map_y;
+        let steps = ((dx * dx + dy * dy).sqrt() / 3.0).ceil().max(1.0) as usize;
+        for s in 0..=steps {
+            let t = s as f32 / steps as f32;
+            draws.push(ui.rect(
+                ra.map_x + dx * t - 1.0,
+                ra.map_y + dy * t - 1.0,
+                2.0,
+                2.0,
+                [0.34, 0.44, 0.56, 0.75],
+            ));
+        }
+    }
+
+    let cur_upper = current_level.to_ascii_uppercase();
+    for (i, r) in DOMINUS_REGIONS.iter().enumerate() {
+        let is_here = cur_upper.contains(r.level_query);
+        let is_vis = is_here || discovered.iter().any(|z| z.contains(r.level_query));
+        let is_sel = i == selected_idx;
+        let col = if is_here {
+            COL_GOLD
+        } else if is_sel {
+            COL_CYAN
+        } else if is_vis {
+            COL_GREEN
+        } else {
+            COL_MUTED
+        };
+        let sz = if is_here || is_sel { 10.0 } else { 7.0 };
+        draws.push(ui.rect(r.map_x - sz * 0.5, r.map_y - sz * 0.5, sz, sz, col));
+        let short_lbl: String = r.name.chars().take(10).collect();
+        Ui2dRenderer::push_text_shadow(
+            draws,
+            &assets.font_small,
+            (r.map_x - 24.0).clamp(28.0, 456.0),
+            r.map_y + 7.0,
+            1.0,
+            col,
+            &short_lbl,
+        );
+    }
+
+    // Bottom half: Clickable 2-column Fast-Travel Directory (`y = 262..452`, 6 rows x 2 cols)
+    ui.push_panel(draws, 24.0, 262.0, 496.0, 190.0, COL_PANEL_BG, COL_BORDER);
+    for (i, r) in DOMINUS_REGIONS.iter().enumerate() {
+        let col_i = i / 6;
+        let row_i = i % 6;
+        let x = 30.0 + (col_i as f32) * 244.0;
+        let y = 268.0 + (row_i as f32) * 29.0;
+        let is_here = cur_upper.contains(r.level_query);
+        let is_vis = is_here || discovered.iter().any(|z| z.contains(r.level_query));
+        let is_sel = i == selected_idx;
+        let bg = if is_sel {
+            COL_HIGHLIGHT
+        } else {
+            [0.05, 0.06, 0.09, 0.85]
+        };
+        let border = if is_here {
+            COL_GOLD
+        } else if is_sel {
+            COL_CYAN
+        } else {
+            COL_BORDER
+        };
+        ui.push_panel(draws, x, y, 238.0, 25.0, bg, border);
+        let tag = if is_here {
+            "[HERE]"
+        } else if r.boss_fact.is_some_and(|fid| journal.has_fact(fid)) {
+            "[BOSS]"
+        } else if is_vis {
+            "[OPEN]"
+        } else {
+            "[MAP]"
+        };
+        let f_st = factions.standing(r.faction).label();
+        let line = format!("{tag} {:<15} ({})", r.name.chars().take(15).collect::<String>(), f_st);
+        Ui2dRenderer::push_text_shadow(
+            draws,
+            &assets.font_small,
+            x + 5.0,
+            y + 6.0,
+            1.0,
+            if is_here { COL_GOLD } else if is_sel { COL_CYAN } else { COL_CREAM },
+            &line,
+        );
+    }
+}
+
+/// Hit-tests the Dominus World Map 2-column region cards (`0..12`).
+pub fn hit_test_world_map(vx: f32, vy: f32) -> Option<usize> {
+    if !(268.0..=442.0).contains(&vy) || !(30.0..=512.0).contains(&vx) {
+        return None;
+    }
+    let col_i = if vx < 274.0 { 0usize } else { 1usize };
+    let row_i = ((vy - 268.0) / 29.0) as usize;
+    let idx = col_i * 6 + row_i;
+    if row_i < 6 && idx < DOMINUS_REGIONS.len() {
+        Some(idx)
+    } else {
+        None
+    }
 }

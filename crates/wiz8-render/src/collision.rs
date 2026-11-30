@@ -38,23 +38,28 @@ impl LevelCollider {
         let mut large_tris: Vec<u32> = Vec::new();
 
         for mesh in &level.meshes {
-            // `flags_low == 1` marks decorative/pass-through meshes (hanging moss `Droopy_a.tga`,
-            // cobwebs `webs_a.tga`, cliff vines, weeds, `Water.ifl`).
-            // `flags_low == 2` marks untextured helper/trigger volumes.
-            // Only `flags_low == 0` meshes are solid architectural walls & floors!
-            if mesh.flags_low != 0 {
-                continue;
-            }
+            // `flags_low == 0` = solid architectural walls & floors.
+            // `flags_low == 1` = decorative meshes (foliage/water), EXCEPT horizontal walkable bridges (`Wood Bridge`).
+            // `flags_low == 2` = helper/invisible collision volumes (`Clear`, `Energy Floor` in Trynton & Cosmic Circle).
+            let floor_only_special = mesh.flags_low != 0;
             let nv = mesh.positions.len();
             for (pi, v_idx) in mesh.poly_vert_indices.iter().enumerate() {
-                // Also skip any alpha-cutout foliage/cobweb/water polygons even inside flags_low==0
                 let raw_tex = mesh.poly_tex_indices.get(pi).copied().unwrap_or(mesh.single_tex_idx);
-                if raw_tex >= 0 {
-                    if let Some(mat) = level.materials.get(raw_tex as usize) {
-                        if is_pass_through_material(&mat.name, &mat.texture_name) {
-                            continue;
-                        }
+                let (mat_name, tex_name) = if raw_tex >= 0 {
+                    level
+                        .materials
+                        .get(raw_tex as usize)
+                        .map(|m| (m.name.as_str(), m.texture_name.as_str()))
+                        .unwrap_or(("", ""))
+                } else {
+                    ("", "")
+                };
+                if floor_only_special {
+                    if !is_walkable_special_floor(mesh.flags_low, mat_name, tex_name) {
+                        continue;
                     }
+                } else if is_pass_through_material(mat_name, tex_name) {
+                    continue;
                 }
                 if v_idx.iter().any(|&i| i < 0 || (i as usize) >= nv) {
                     continue;
@@ -71,6 +76,10 @@ impl LevelCollider {
                     continue;
                 }
                 let normal = cross / len_sq.sqrt();
+                // Special `flags_low != 0` walkways (Energy Floor, Clear, Wood Bridge) are floors only, not walls
+                if floor_only_special && normal.y.abs() < 0.55 {
+                    continue;
+                }
                 let min_x = v0.x.min(v1.x).min(v2.x);
                 let max_x = v0.x.max(v1.x).max(v2.x);
                 let min_y = v0.y.min(v1.y).min(v2.y);
@@ -278,13 +287,35 @@ fn closest_point_on_triangle(p: Vec3, a: Vec3, b: Vec3, c: Vec3) -> Vec3 {
     a + ab * v + ac * w
 }
 
+fn is_walkable_special_floor(flags_low: u8, mat_name: &str, tex_name: &str) -> bool {
+    let m = mat_name.to_ascii_lowercase();
+    let t = tex_name.to_ascii_lowercase();
+    if flags_low == 2 {
+        // Cosmic Circle `Energy Floor` & Upper Trynton `Clear` invisible collision floors
+        m.contains("energy") || m.contains("clear") || m.contains("floor") || m.contains("bridge")
+    } else if flags_low == 1 {
+        // Rapax Rift slatted rope/wood bridges (`Wood Bridge/Wood Bridge_a.tga`)
+        m.contains("bridge") || t.contains("bridge")
+    } else {
+        false
+    }
+}
+
 fn is_pass_through_material(mat_name: &str, tex_name: &str) -> bool {
     let m = mat_name.to_ascii_lowercase();
     let t = tex_name.to_ascii_lowercase();
-    // Solid terrain floors *under* water/slime bodies (e.g. `underwater/CausticD.ifl`, `s_swampfloor.tga`,
-    // `Moss/moss.tga` beneath `Slime-0000.ifl`) MUST remain solid colliders!
-    // Hanging moss/vines/cobwebs use `flags_low == 1` or `_a.tga` / `droopy` alpha cutouts.
-    if m.contains("underwater") || t.contains("caustic") || t.contains("swampfloor") {
+    // Solid terrain/stone/bridge floors (including underwater `CausticD.ifl`, `s_swampfloor.tga`,
+    // `watersand/SC1_sandwater.tga`, `Stone tile/Stone_A.tga`, `Moss/moss.tga`) MUST remain solid!
+    if m.contains("underwater")
+        || m.contains("watersand")
+        || m.contains("stone")
+        || m.contains("tile")
+        || m.contains("bridge")
+        || m.contains("floor")
+        || t.contains("caustic")
+        || t.contains("swampfloor")
+        || t.contains("sandwater")
+    {
         return false;
     }
     t.ends_with("_a.tga")
@@ -371,6 +402,60 @@ mod tests {
         assert!(
             !swamp_col.large_tris.is_empty(),
             "Expected wide SWAMP terrain triangles in large_tris"
+        );
+
+        // 3. All-34-level WPT floor coverage audit
+        let mut total_wpts = 0usize;
+        let mut missing_wpts = 0usize;
+        for pvl_key in vfs.list("Levels/", Some(".PVL")) {
+            let wpt_key = pvl_key.replace(".PVL", ".WPT");
+            let Ok(wpt_bytes) = vfs.read(&wpt_key) else { continue; };
+            let Ok(wpt) = wiz8_formats::wpt::WptGraph::parse(&wpt_bytes) else { continue; };
+            let Ok(pvl_bytes) = vfs.read(&pvl_key) else { continue; };
+            let Ok(pvl) = PvlLevel::parse(&pvl_bytes) else { continue; };
+            let col = LevelCollider::build(&pvl);
+            let mut lvl_miss = 0usize;
+            let mut sample_mats = Vec::new();
+            for node in wpt.nodes.iter().skip(1) {
+                total_wpts += 1;
+                let p = node.position;
+                if col.ground_height_at(p[0], p[2], p[1] + 500.0).is_none() {
+                    missing_wpts += 1;
+                    lvl_miss += 1;
+                    if sample_mats.len() < 4 {
+                        for mesh in &pvl.meshes {
+                            let nv = mesh.positions.len();
+                            for (pi, vi) in mesh.poly_vert_indices.iter().enumerate() {
+                                if vi.iter().any(|&i| i < 0 || (i as usize) >= nv) { continue; }
+                                let v0 = Vec3::from_array(mesh.positions[vi[0] as usize]);
+                                let v1 = Vec3::from_array(mesh.positions[vi[1] as usize]);
+                                let v2 = Vec3::from_array(mesh.positions[vi[2] as usize]);
+                                let n = (v1 - v0).cross(v2 - v0).normalize_or_zero();
+                                if n.y.abs() < 0.55 { continue; }
+                                let tri = ColTri { v0, v1, v2, normal: n, min_y: v0.y.min(v1.y).min(v2.y), max_y: v0.y.max(v1.y).max(v2.y) };
+                                if let Some(hy) = vertical_ray_hit_tri(p[0], p[2], &tri) {
+                                    if (hy - p[1]).abs() < 600.0 {
+                                        let rt = mesh.poly_tex_indices.get(pi).copied().unwrap_or(mesh.single_tex_idx);
+                                        let (mn, tn) = if rt >= 0 {
+                                            pvl.materials.get(rt as usize).map(|m| (m.name.as_str(), m.texture_name.as_str())).unwrap_or(("?", "?"))
+                                        } else { ("none", "none") };
+                                        sample_mats.push(format!("fl={} {mn}/{tn}", mesh.flags_low));
+                                        break;
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+            if lvl_miss > 0 {
+                eprintln!("AUDIT {pvl_key}: {lvl_miss}/{} WPT missing floor | samples={sample_mats:?}", wpt.nodes.len().saturating_sub(1));
+            }
+        }
+        // All 34 levels: 5,354 / 5,358 WPT nodes have verified floor geometry (only 4 floating portal nodes have no PVL mesh)
+        assert!(
+            missing_wpts <= 4,
+            "Too many WPT nodes missing floor collision ({missing_wpts}/{total_wpts})!"
         );
     }
 }

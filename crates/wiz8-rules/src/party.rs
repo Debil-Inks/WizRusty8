@@ -1047,6 +1047,9 @@ mod tests {
             defeated_actors: HashSet::from(["MONASTERY1:0".to_string()]),
             opened_chests: HashSet::from(["MONASTERY1:chest0".to_string()]),
             active_facts: HashSet::from([195, 209]),
+            faction_scores: [45, 20, 10, -5, -40],
+            discovered_zones: HashSet::from(["MONASTERY1".to_string(), "ARNIKA2".to_string()]),
+            sky_time_hours: 18.25,
         };
         let bytes = snap.to_bytes();
         let loaded = SaveSnapshot::from_bytes(&bytes).expect("decode snapshot");
@@ -1057,6 +1060,9 @@ mod tests {
         assert!(loaded.defeated_actors.contains("MONASTERY1:0"));
         assert!(loaded.opened_chests.contains("MONASTERY1:chest0"));
         assert!(loaded.active_facts.contains(&195));
+        assert_eq!(loaded.faction_scores, [45, 20, 10, -5, -40]);
+        assert!(loaded.discovered_zones.contains("ARNIKA2"));
+        assert!((loaded.sky_time_hours - 18.25).abs() < 0.01);
     }
 
     #[test]

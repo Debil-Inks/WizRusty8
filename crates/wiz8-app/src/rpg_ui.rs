@@ -37,6 +37,7 @@ pub enum WorldOverlay {
     Dialogue,
     Shop,
     Automap,
+    WorldMap,
     Quests,
     Skills,
     Lockpick,
@@ -755,6 +756,7 @@ pub fn build_world_overlay_draws<'a>(
         | WorldOverlay::Dialogue
         | WorldOverlay::Shop
         | WorldOverlay::Automap
+        | WorldOverlay::WorldMap
         | WorldOverlay::Quests
         | WorldOverlay::Skills
         | WorldOverlay::Lockpick

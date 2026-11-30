@@ -12,8 +12,8 @@ use gameplay_ui::{
 };
 use glam::Vec3;
 use map_shop_ui::{
-    build_automap_modal, build_shop_modal, push_corner_minimap, ShopMode, ShopUiState,
-    SHOP_PAGE_ROWS,
+    build_automap_modal, build_shop_modal, build_world_map_modal, hit_test_world_map,
+    push_corner_minimap, ShopMode, ShopUiState, DOMINUS_REGIONS, SHOP_PAGE_ROWS,
 };
 use rpg_ui::{
     build_party_creation_draws, build_world_overlay_draws, push_classic_hud_widgets,
@@ -154,6 +154,8 @@ struct Wiz8App {
     journal: QuestJournal,
     factions: FactionLedger,
     asked_topics: HashSet<String>,
+    discovered_zones: HashSet<String>,
+    world_map_row: usize,
     active_buffs: ActiveBuffs,
     save_slots: Vec<SaveSlotMeta>,
     selected_save_slot: usize,
@@ -231,6 +233,8 @@ impl Wiz8App {
             journal: QuestJournal::new(),
             factions: FactionLedger::new(),
             asked_topics: HashSet::new(),
+            discovered_zones: HashSet::from(["MONASTERY1".to_string()]),
+            world_map_row: 0,
             active_buffs: ActiveBuffs::default(),
             save_slots: SaveSnapshot::list_slots(),
             selected_save_slot: 0,
@@ -327,6 +331,7 @@ impl Wiz8App {
         self.current_level_idx = idx;
         self.current_landmark_idx = 0;
         let key = self.level_keys[idx].clone();
+        self.discovered_zones.insert(key.to_ascii_uppercase());
         log::info!(
             "Loading level [{}/{}]: {}",
             idx + 1,
@@ -1547,6 +1552,12 @@ impl Wiz8App {
             .get(self.current_level_idx)
             .cloned()
             .unwrap_or_else(|| "LEVELS/MONASTERY/MONASTERY1.PVL".to_string());
+        let sky_time_hours = self
+            .gpu
+            .as_ref()
+            .and_then(|g| g.scene.as_ref())
+            .map(|s| s.sky_time_hours)
+            .unwrap_or(10.5);
         let snap = SaveSnapshot {
             level_key,
             camera_pos: self.camera.position.to_array(),
@@ -1557,6 +1568,9 @@ impl Wiz8App {
             defeated_actors: self.defeated_actors.clone(),
             opened_chests: self.opened_chests.clone(),
             active_facts: self.journal.active_facts.clone(),
+            faction_scores: self.factions.to_array(),
+            discovered_zones: self.discovered_zones.clone(),
+            sky_time_hours,
         };
         match snap.write_to_file(path) {
             Ok(()) => {
@@ -1577,8 +1591,15 @@ impl Wiz8App {
                 self.defeated_actors = snap.defeated_actors;
                 self.opened_chests = snap.opened_chests;
                 self.journal.active_facts = snap.active_facts;
+                self.factions = FactionLedger::from_array(snap.faction_scores);
+                if !snap.discovered_zones.is_empty() {
+                    self.discovered_zones = snap.discovered_zones;
+                }
                 self.walk_mode = snap.walk_mode;
                 self.load_level_matching(&snap.level_key);
+                if let Some(scene) = self.gpu.as_mut().and_then(|g| g.scene.as_mut()) {
+                    scene.sky_time_hours = snap.sky_time_hours;
+                }
                 self.camera.position = Vec3::from_array(snap.camera_pos);
                 self.camera.yaw = snap.camera_yaw;
                 self.camera.pitch = snap.camera_pitch;
@@ -1949,7 +1970,7 @@ impl Wiz8App {
                     456.0,
                     1.0,
                     rpg_ui::COL_GOLD,
-                    "WizRusty8 M20 | Unidentified Loot, Spell Learning, Multi-Classing & Living World",
+                    "WizRusty8 M21 | 34-Level Collision Verified, Dominus World Map & Save v5",
                 );
                 if self.settings_open_on_main_menu {
                     build_settings_modal(
@@ -2094,6 +2115,18 @@ impl Wiz8App {
                                 self.automap_zoom,
                             );
                         }
+                    }
+                    WorldOverlay::WorldMap => {
+                        build_world_map_modal(
+                            &mut overlay_draws,
+                            &gpu.ui,
+                            &gpu.rpg_ui,
+                            &level_name,
+                            &self.discovered_zones,
+                            &self.journal,
+                            &self.factions,
+                            self.world_map_row,
+                        );
                     }
                     WorldOverlay::Quests => {
                         build_quest_journal_modal(
@@ -3396,6 +3429,41 @@ impl ApplicationHandler for Wiz8App {
                                         return;
                                     }
 
+                                    // 3h. Dominus World Map & Fast-Travel (`F7`)
+                                    if self.ui_state.overlay == WorldOverlay::WorldMap {
+                                        let total = DOMINUS_REGIONS.len();
+                                        match code {
+                                            KeyCode::Escape | KeyCode::F7 if fresh => {
+                                                self.ui_state.overlay = WorldOverlay::None;
+                                                self.audio.play_sfx(&self.vfs, SfxKind::MenuSwoosh);
+                                            }
+                                            KeyCode::ArrowDown => {
+                                                self.world_map_row = (self.world_map_row + 1) % total;
+                                                self.audio.play_sfx(&self.vfs, SfxKind::UiClick);
+                                            }
+                                            KeyCode::ArrowUp => {
+                                                self.world_map_row =
+                                                    (self.world_map_row + total - 1) % total;
+                                                self.audio.play_sfx(&self.vfs, SfxKind::UiClick);
+                                            }
+                                            KeyCode::ArrowRight | KeyCode::ArrowLeft => {
+                                                self.world_map_row = (self.world_map_row + 6) % total;
+                                                self.audio.play_sfx(&self.vfs, SfxKind::UiClick);
+                                            }
+                                            KeyCode::Enter | KeyCode::Space if fresh => {
+                                                let r = &DOMINUS_REGIONS[self.world_map_row % total];
+                                                let r_name = r.name;
+                                                let query = r.level_query;
+                                                self.ui_state.overlay = WorldOverlay::None;
+                                                self.load_level_matching(query);
+                                                self.audio.play_sfx(&self.vfs, SfxKind::UtilitySpell);
+                                                self.show_toast(format!("Fast-traveled to {r_name}!"));
+                                            }
+                                            _ => {}
+                                        }
+                                        return;
+                                    }
+
                                     // 4. DB browser scroll keys
                                     if matches!(
                                         self.ui_state.overlay,
@@ -3454,6 +3522,10 @@ impl ApplicationHandler for Wiz8App {
                                                     "Time of Day: {lbl} (3D Sky Dome & horizon lighting updated)"
                                                 ));
                                             }
+                                        }
+                                        KeyCode::F7 if fresh => {
+                                            self.ui_state.toggle_overlay(WorldOverlay::WorldMap);
+                                            self.audio.play_sfx(&self.vfs, SfxKind::MenuSwoosh);
                                         }
                                         KeyCode::F8 if fresh => {
                                             self.save_slots = SaveSnapshot::list_slots();
@@ -4265,6 +4337,19 @@ impl ApplicationHandler for Wiz8App {
                                                     self.audio.play_sfx(&self.vfs, SfxKind::UiClick);
                                                 }
                                             }
+                                            handled_ui = true;
+                                        }
+                                    }
+                                    WorldOverlay::WorldMap => {
+                                        if let Some(idx) = hit_test_world_map(vx, vy) {
+                                            self.world_map_row = idx;
+                                            let r = &DOMINUS_REGIONS[idx];
+                                            let r_name = r.name;
+                                            let query = r.level_query;
+                                            self.ui_state.overlay = WorldOverlay::None;
+                                            self.load_level_matching(query);
+                                            self.audio.play_sfx(&self.vfs, SfxKind::UtilitySpell);
+                                            self.show_toast(format!("Fast-traveled to {r_name}!"));
                                             handled_ui = true;
                                         }
                                     }

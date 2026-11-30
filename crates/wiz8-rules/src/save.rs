@@ -15,7 +15,7 @@ use std::fs;
 use std::path::{Path, PathBuf};
 
 pub const SAVE_MAGIC: &[u8; 4] = b"W8RS";
-pub const SAVE_VERSION: u32 = 4;
+pub const SAVE_VERSION: u32 = 5;
 pub const NUM_SAVE_SLOTS: usize = 8;
 
 /// Lightweight summary of a save slot for the Multi-Slot Save/Load Manager (`F8`).
@@ -42,6 +42,12 @@ pub struct SaveSnapshot {
     pub defeated_actors: HashSet<String>,
     pub opened_chests: HashSet<String>,
     pub active_facts: HashSet<u32>,
+    /// W8RS v5: Faction Diplomacy standings (`[Higardi, Trynnies, Umpani, T'Rang, Rapax]`).
+    pub faction_scores: [i32; 5],
+    /// W8RS v5: Unlocked/visited Dominus regions for Fast-Travel World Map (`M` / `W`).
+    pub discovered_zones: HashSet<String>,
+    /// W8RS v5: In-world Sky Dome time of day (`0.0..24.0`).
+    pub sky_time_hours: f32,
 }
 
 impl SaveSnapshot {
@@ -116,6 +122,15 @@ impl SaveSnapshot {
         for &fid in &self.active_facts {
             put_u32(&mut out, fid);
         }
+        // W8RS v5: Faction standings, discovered zones & sky time of day
+        for &sc in &self.faction_scores {
+            put_i32(&mut out, sc);
+        }
+        put_u32(&mut out, self.discovered_zones.len() as u32);
+        for z in &self.discovered_zones {
+            put_str(&mut out, z);
+        }
+        put_f32(&mut out, self.sky_time_hours);
 
         out
     }
@@ -251,6 +266,22 @@ impl SaveSnapshot {
             }
         }
 
+        let mut faction_scores = [10, 5, 0, 0, -35];
+        let mut discovered_zones = HashSet::new();
+        let mut sky_time_hours = 10.5f32;
+        if ver >= 5 && r.off + 20 <= r.data.len() {
+            for slot in &mut faction_scores {
+                *slot = r.i32()?;
+            }
+            let z_count = r.u32()? as usize;
+            for _ in 0..z_count {
+                discovered_zones.insert(r.str()?);
+            }
+            if r.off + 4 <= r.data.len() {
+                sky_time_hours = r.f32()?;
+            }
+        }
+
         Ok(Self {
             level_key,
             camera_pos,
@@ -265,6 +296,9 @@ impl SaveSnapshot {
             defeated_actors,
             opened_chests,
             active_facts,
+            faction_scores,
+            discovered_zones,
+            sky_time_hours,
         })
     }
 
