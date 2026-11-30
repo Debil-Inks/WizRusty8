@@ -281,8 +281,9 @@ fn closest_point_on_triangle(p: Vec3, a: Vec3, b: Vec3, c: Vec3) -> Vec3 {
 fn is_pass_through_material(mat_name: &str, tex_name: &str) -> bool {
     let m = mat_name.to_ascii_lowercase();
     let t = tex_name.to_ascii_lowercase();
-    // Solid terrain floors *under* water bodies (e.g. `underwater/CausticD.ifl`, `s_swampfloor.tga`)
-    // MUST remain solid colliders! Only skip decorative alpha-cutout foliage & water surface planes.
+    // Solid terrain floors *under* water/slime bodies (e.g. `underwater/CausticD.ifl`, `s_swampfloor.tga`,
+    // `Moss/moss.tga` beneath `Slime-0000.ifl`) MUST remain solid colliders!
+    // Hanging moss/vines/cobwebs use `flags_low == 1` or `_a.tga` / `droopy` alpha cutouts.
     if m.contains("underwater") || t.contains("caustic") || t.contains("swampfloor") {
         return false;
     }
@@ -292,7 +293,6 @@ fn is_pass_through_material(mat_name: &str, tex_name: &str) -> bool {
         || t.contains("weed")
         || t.contains("vine")
         || t.contains("water")
-        || m.contains("moss")
         || m.contains("web")
         || m.contains("vine")
         || m.contains("weed")
@@ -314,9 +314,25 @@ mod tests {
         }
         let vfs = Wiz8Vfs::open(root).unwrap();
 
-        // 1. MONASTERY1.PVL: `underwater/CausticD.ifl` solid floor polygons (flags_low == 0) must collide!
+        // 1. MONASTERY1.PVL: every `.WPT` walkable node (including flooded `Moss/moss.tga` under `Slime-0000.ifl`!)
+        //    AND `underwater/CausticD.ifl` solid floor polygons (flags_low == 0) must collide!
         let mon = PvlLevel::parse(&vfs.read("Levels/MONASTERY/MONASTERY1.PVL").unwrap()).unwrap();
         let mon_col = LevelCollider::build(&mon);
+        let wpt = wiz8_formats::wpt::WptGraph::parse(
+            &vfs.read("Levels/MONASTERY/MONASTERY1.WPT").unwrap(),
+        )
+        .unwrap();
+        for (wi, node) in wpt.nodes.iter().enumerate().skip(1) {
+            let p = node.position;
+            let gh = mon_col.ground_height_at(p[0], p[2], p[1] + 500.0);
+            assert!(
+                gh.is_some(),
+                "MONASTERY1 WPT#{wi} at ({:.0},{:.0},{:.0}) has no floor collision!",
+                p[0],
+                p[1],
+                p[2]
+            );
+        }
         let mut checked_underwater = 0usize;
         for mesh in &mon.meshes {
             if mesh.flags_low != 0 {

@@ -1373,6 +1373,8 @@ impl World3dRenderer {
             }
             m.contains("water")
                 || t.contains("water")
+                || m.contains("slime")
+                || t.contains("slime")
                 || m.contains("ocean")
                 || m.contains("pond")
                 || m.contains("stream")
