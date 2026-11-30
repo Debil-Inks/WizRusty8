@@ -249,7 +249,7 @@ pub fn build_inventory_modal<'a>(
     // Party backpack list
     ui.push_panel(draws, 26.0, 204.0, 492.0, 248.0, COL_PANEL_BG, COL_BORDER);
     let bp_hdr = format!(
-        "PARTY BACKPACK ({} items) - Click or Press Enter to Equip/Drink",
+        "PARTY BACKPACK ({} items) - Enter Equip/Study/Drink | [I] Identify Mystery Loot",
         party.backpack.len()
     );
     Ui2dRenderer::push_text_shadow(draws, &assets.font_small, 36.0, 212.0, 1.0, COL_CYAN, &bp_hdr);
@@ -276,8 +276,12 @@ pub fn build_inventory_modal<'a>(
                 draws.push(ui.rect(32.0, y - 2.0, 480.0, 18.0, COL_HIGHLIGHT));
             }
             let prefix = if sel { ">" } else { " " };
-            let action_hint = if it.is_key() {
+            let action_hint = if !it.is_identified() {
+                "ID?"
+            } else if it.is_key() {
                 "KEY"
+            } else if it.is_scroll() {
+                "LRN"
             } else if it.is_consumable_heal() {
                 "USE"
             } else if let Some(slot) = it.target_slot() {
@@ -296,20 +300,29 @@ pub fn build_inventory_modal<'a>(
             if let Some(icon) = assets.item_icon_for(&it.name, it.category) {
                 draws.push(UiDrawCall::sprite(icon, 34.0, y - 1.0, 16.0, 16.0));
             }
+            let disp_name = it.display_name();
+            let disp_stat = it.display_stat_summary();
             let line = format!(
                 "{prefix} {:<22} {:<15} {:>5}g [{}]",
-                it.name.chars().take(21).collect::<String>(),
-                it.stat_summary().chars().take(14).collect::<String>(),
+                disp_name.chars().take(21).collect::<String>(),
+                disp_stat.chars().take(14).collect::<String>(),
                 it.price,
                 action_hint
             );
+            let row_col = if !it.is_identified() {
+                COL_CYAN
+            } else if sel {
+                COL_GOLD
+            } else {
+                COL_CREAM
+            };
             Ui2dRenderer::push_text_shadow(
                 draws,
                 &assets.font_small,
                 54.0,
                 y,
                 1.0,
-                if sel { COL_GOLD } else { COL_CREAM },
+                row_col,
                 &line,
             );
         }
@@ -1673,13 +1686,25 @@ pub fn build_skills_levelup_modal<'a>(
         );
     }
 
-    Ui2dRenderer::push_text_shadow(
-        draws,
-        &assets.font_small,
-        26.0,
-        434.0,
-        1.0,
-        COL_MUTED,
-        "Tip: Combat hits, spells, and lockpicking also raise skills automatically!",
-    );
+    // Classic Wizardry 8 Multi-Classing (Class Switching) clickable footer bar (`y = 428..454`)
+    let eligible = hero.eligible_class_switches();
+    if let Some(&next_prof) = eligible.first() {
+        ui.push_panel(draws, 24.0, 428.0, 496.0, 26.0, [0.10, 0.14, 0.24, 0.94], COL_CYAN);
+        let mc_txt = format!(
+            "[C] MULTI-CLASS -> {} ({} eligible classes — keeps skills & HP/SP!)",
+            next_prof.name(),
+            eligible.len()
+        );
+        Ui2dRenderer::push_text_shadow(draws, &assets.font_small, 34.0, 435.0, 1.0, COL_CYAN, &mc_txt);
+    } else {
+        Ui2dRenderer::push_text_shadow(
+            draws,
+            &assets.font_small,
+            26.0,
+            434.0,
+            1.0,
+            COL_MUTED,
+            "Raise Attributes to unlock Wizardry 8 Multi-Classing ([C] Class Switch)!",
+        );
+    }
 }

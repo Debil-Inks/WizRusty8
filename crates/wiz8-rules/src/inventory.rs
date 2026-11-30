@@ -109,6 +109,68 @@ impl InventoryItem {
         self.category == 20
     }
 
+    /// True when this item has been identified (unidentified drops prefix `"? "` to `name`).
+    pub fn is_identified(&self) -> bool {
+        !self.name.starts_with("? ")
+    }
+
+    /// Marks an item as unidentified (masks its true name & stats until appraised).
+    pub fn mark_unidentified(&mut self) {
+        if self.is_identified() {
+            self.name = format!("? {}", self.name);
+        }
+    }
+
+    /// Reveals the item's true `ITEMS.DBS` name and stats.
+    pub fn identify(&mut self) -> bool {
+        if let Some(real) = self.name.strip_prefix("? ") {
+            self.name = real.to_string();
+            true
+        } else {
+            false
+        }
+    }
+
+    /// Masked display name when unidentified (`"? Unidentified Blade"`, etc.), or true name.
+    pub fn display_name(&self) -> String {
+        if self.is_identified() {
+            self.name.clone()
+        } else {
+            let generic = match self.category {
+                0..=3 => "Weapon",
+                5 => "Shield",
+                6..=10 => "Armor",
+                11..=12 => "Relic",
+                13 => "Instrument",
+                14 => "Gadget",
+                15 | 18 => "Alchemical",
+                16 => "Potion",
+                20 => "Scroll",
+                _ => "Artifact",
+            };
+            format!("? Unidentified {generic}")
+        }
+    }
+
+    /// Masked stat summary when unidentified, or full stat summary when identified.
+    pub fn display_stat_summary(&self) -> String {
+        if self.is_identified() {
+            self.stat_summary()
+        } else {
+            "[? Identify]".to_string()
+        }
+    }
+
+    /// Appraisal difficulty (`25..=75`) based on item rarity/price tier.
+    pub fn identify_difficulty(&self) -> i32 {
+        (28 + (self.price / 80) as i32).clamp(28, 72)
+    }
+
+    /// Paid merchant appraisal fee (15% of value, minimum 15g).
+    pub fn merchant_appraisal_fee(&self) -> u32 {
+        ((self.price as f32) * 0.15).round().max(15.0) as u32
+    }
+
     pub fn is_combat_special(&self) -> bool {
         matches!(self.category, 13 | 14 | 15 | 18 | 20)
     }

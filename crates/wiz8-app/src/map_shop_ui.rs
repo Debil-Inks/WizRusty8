@@ -597,10 +597,12 @@ pub fn build_shop_modal<'a>(
                     if let Some(icon) = assets.item_icon_for(&it.name, it.category) {
                         draws.push(UiDrawCall::sprite(icon, 30.0, y - 1.0, 16.0, 16.0));
                     }
+                    let disp_name = it.display_name();
+                    let disp_stat = it.display_stat_summary();
                     let line = format!(
                         "{prefix} {:<23} {:<15} {:>6}g",
-                        it.name.chars().take(22).collect::<String>(),
-                        it.stat_summary(),
+                        disp_name.chars().take(22).collect::<String>(),
+                        disp_stat.chars().take(14).collect::<String>(),
                         sell_price
                     );
                     Ui2dRenderer::push_text_shadow(
@@ -617,9 +619,25 @@ pub fn build_shop_modal<'a>(
         }
     }
 
-    let footer = format!(
-        "Backpack: {} items | Tip: Open chests or win fights for loot, then sell or upgrade here!",
-        party.backpack.len()
+    let unid_cnt = party.backpack.iter().filter(|i| !i.is_identified()).count();
+    let footer = if unid_cnt > 0 {
+        format!(
+            "Backpack: {} items ({unid_cnt} Unidentified!) | Press [A] to Appraise selected item (15% fee)",
+            party.backpack.len()
+        )
+    } else {
+        format!(
+            "Backpack: {} items | Tip: Higher Faction Standing lowers Buy prices & raises Sell payouts!",
+            party.backpack.len()
+        )
+    };
+    Ui2dRenderer::push_text_shadow(
+        draws,
+        &assets.font_small,
+        26.0,
+        434.0,
+        1.0,
+        if unid_cnt > 0 { COL_CYAN } else { COL_MUTED },
+        &footer,
     );
-    Ui2dRenderer::push_text_shadow(draws, &assets.font_small, 26.0, 434.0, 1.0, COL_MUTED, &footer);
 }

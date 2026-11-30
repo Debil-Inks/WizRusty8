@@ -625,7 +625,7 @@ impl Wiz8App {
             .collect();
         if let Some(rec) = candidates.get((self.rng_counter as usize * 31) % candidates.len().max(1))
         {
-            InventoryItem {
+            let mut item = InventoryItem {
                 item_id: rec.id,
                 name: rec.name.clone(),
                 category: rec.category,
@@ -637,7 +637,12 @@ impl Wiz8App {
                 armor_class: rec.armor_class,
                 price: rec.price,
                 weight_tenths: rec.weight_tenths,
+            };
+            // Rare loot (`price >= 350`) has ~50% chance to drop Unidentified for Artifacts appraisal!
+            if item.price >= 350 && self.rng_counter % 2 == 0 {
+                item.mark_unidentified();
             }
+            item
         } else {
             InventoryItem {
                 item_id: 335,
@@ -1944,7 +1949,7 @@ impl Wiz8App {
                     456.0,
                     1.0,
                     rpg_ui::COL_GOLD,
-                    "WizRusty8 M19 | Living 3D Hub NPCs, Keyword Dialogue, Factions & Tactical Combat",
+                    "WizRusty8 M20 | Unidentified Loot, Spell Learning, Multi-Classing & Living World",
                 );
                 if self.settings_open_on_main_menu {
                     build_settings_modal(
@@ -2860,6 +2865,31 @@ impl ApplicationHandler for Wiz8App {
                                             KeyCode::Escape | KeyCode::KeyJ if fresh => {
                                                 self.ui_state.overlay = WorldOverlay::None;
                                             }
+                                            KeyCode::KeyA if fresh => {
+                                                // Merchant Paid Appraisal (`[A]` in Shop): appraises selected or first unidentified backpack item!
+                                                let target_idx = if self.shop_state.mode == ShopMode::Sell
+                                                    && self.shop_state.selected_row < self.party.backpack.len()
+                                                    && !self.party.backpack[self.shop_state.selected_row].is_identified()
+                                                {
+                                                    Some(self.shop_state.selected_row)
+                                                } else {
+                                                    self.party.backpack.iter().position(|it| !it.is_identified())
+                                                };
+                                                if let Some(bi) = target_idx {
+                                                    match self.party.merchant_appraise_item(bi) {
+                                                        Ok(msg) => {
+                                                            self.audio.play_sfx(&self.vfs, SfxKind::CashTrade);
+                                                            self.show_toast(msg);
+                                                        }
+                                                        Err(err) => {
+                                                            self.audio.play_sfx(&self.vfs, SfxKind::ErrorBeep);
+                                                            self.show_toast(err);
+                                                        }
+                                                    }
+                                                } else {
+                                                    self.show_toast("All backpack items are already identified!");
+                                                }
+                                            }
                                             KeyCode::Tab if fresh => {
                                                 self.shop_state.mode = match self.shop_state.mode {
                                                     ShopMode::Buy => ShopMode::Sell,
@@ -3060,6 +3090,32 @@ impl ApplicationHandler for Wiz8App {
                                             KeyCode::Escape | KeyCode::KeyZ if fresh => {
                                                 self.ui_state.overlay = WorldOverlay::None;
                                             }
+                                            KeyCode::KeyC if fresh => {
+                                                if let Some(h) = self
+                                                    .party
+                                                    .members
+                                                    .get_mut(self.ui_state.selected_slot)
+                                                {
+                                                    let eligible = h.eligible_class_switches();
+                                                    if let Some(&next_p) = eligible.first() {
+                                                        match h.switch_profession(next_p) {
+                                                            Ok(msg) => {
+                                                                self.audio.play_sfx(&self.vfs, SfxKind::LevelUp);
+                                                                self.show_toast(msg);
+                                                            }
+                                                            Err(err) => {
+                                                                self.audio.play_sfx(&self.vfs, SfxKind::ErrorBeep);
+                                                                self.show_toast(err);
+                                                            }
+                                                        }
+                                                    } else {
+                                                        self.audio.play_sfx(&self.vfs, SfxKind::ErrorBeep);
+                                                        self.show_toast(
+                                                            "No other eligible classes yet — invest Attribute Points!",
+                                                        );
+                                                    }
+                                                }
+                                            }
                                             KeyCode::ArrowDown => {
                                                 self.skills_row = (self.skills_row + 1) % total_rows;
                                             }
@@ -3114,6 +3170,21 @@ impl ApplicationHandler for Wiz8App {
                                             KeyCode::ArrowUp => {
                                                 self.selected_bp_idx =
                                                     self.selected_bp_idx.saturating_sub(1);
+                                            }
+                                            KeyCode::KeyI if fresh => {
+                                                match self.party.identify_backpack_item(
+                                                    self.ui_state.selected_slot,
+                                                    self.selected_bp_idx,
+                                                ) {
+                                                    Ok(msg) => {
+                                                        self.audio.play_sfx(&self.vfs, SfxKind::UtilitySpell);
+                                                        self.show_toast(msg);
+                                                    }
+                                                    Err(err) => {
+                                                        self.audio.play_sfx(&self.vfs, SfxKind::ErrorBeep);
+                                                        self.show_toast(err);
+                                                    }
+                                                }
                                             }
                                             KeyCode::Enter if fresh => {
                                                 if let Some(msg) = self
@@ -3861,6 +3932,28 @@ impl ApplicationHandler for Wiz8App {
                                                     if h.spend_skill_point(SkillKind::ALL[row]) {
                                                         self.audio
                                                             .play_sfx(&self.vfs, SfxKind::UiClick);
+                                                    }
+                                                }
+                                            }
+                                            handled_ui = true;
+                                        } else if (24.0..=520.0).contains(&vx)
+                                            && (428.0..=454.0).contains(&vy)
+                                        {
+                                            if let Some(h) = self
+                                                .party
+                                                .members
+                                                .get_mut(self.ui_state.selected_slot)
+                                            {
+                                                if let Some(&next_p) = h.eligible_class_switches().first() {
+                                                    match h.switch_profession(next_p) {
+                                                        Ok(msg) => {
+                                                            self.audio.play_sfx(&self.vfs, SfxKind::LevelUp);
+                                                            self.show_toast(msg);
+                                                        }
+                                                        Err(err) => {
+                                                            self.audio.play_sfx(&self.vfs, SfxKind::ErrorBeep);
+                                                            self.show_toast(err);
+                                                        }
                                                     }
                                                 }
                                             }

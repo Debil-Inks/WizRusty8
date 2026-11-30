@@ -256,6 +256,72 @@ impl Character {
         self.recalculate_vitals();
     }
 
+    /// Returns all professions this hero currently qualifies to multi-class into.
+    pub fn eligible_class_switches(&self) -> Vec<Profession> {
+        Profession::ALL
+            .iter()
+            .copied()
+            .filter(|&p| p != self.profession && p.is_eligible(self.attributes, self.gender))
+            .collect()
+    }
+
+    /// Classic Wizardry 8 Multi-Classing (Class Switching):
+    /// Switches to any eligible profession while preserving earned HP, SP, XP & skills,
+    /// merging in the new profession's baseline skills and unlocking its spell school!
+    pub fn switch_profession(&mut self, new_prof: Profession) -> Result<String, String> {
+        if new_prof == self.profession {
+            return Err(format!("{} is already a {}.", self.name, new_prof.name()));
+        }
+        if !new_prof.is_eligible(self.attributes, self.gender) {
+            return Err(format!(
+                "{} does not meet attribute/gender requirements for {}.",
+                self.name,
+                new_prof.name()
+            ));
+        }
+        let old_name = self.profession.name();
+        let old_max_hp = self.max_hp;
+        let old_max_sp = self.max_sp;
+        self.profession = new_prof;
+        let new_base = Skills::for_profession(new_prof);
+        for &k in &SkillKind::ALL {
+            let cur = self.skills.get(k);
+            let floor = new_base.get(k);
+            if floor > cur {
+                *self.skills.get_mut(k) = floor;
+            }
+        }
+        self.recalculate_vitals();
+        // Multi-classing never lowers your hard-earned HP or SP pools!
+        self.max_hp = self.max_hp.max(old_max_hp);
+        self.max_sp = self.max_sp.max(old_max_sp);
+        self.hp = self.hp.min(self.max_hp);
+        self.sp = self.sp.min(self.max_sp);
+        Ok(format!(
+            "{} multi-classed: {old_name} -> {}! (Kept skills & unlocked {} school)",
+            self.name,
+            new_prof.name(),
+            new_prof.spell_school().label()
+        ))
+    }
+
+    /// Combined Artifacts/Appraisal score used to identify mysterious loot in the backpack.
+    pub fn artifacts_rating(&self) -> i32 {
+        let class_bonus = match self.profession {
+            Profession::Bishop => 22,
+            Profession::Mage | Profession::Alchemist | Profession::Psionic => 14,
+            Profession::Gadgeteer | Profession::Bard | Profession::Rogue => 12,
+            Profession::Priest | Profession::Ranger => 8,
+            _ => 4,
+        };
+        let magic_skill = self.skills.wizardry.max(self.skills.divinity) as i32;
+        ((self.attributes.intelligence as i32 + self.attributes.senses as i32) / 4)
+            + (magic_skill / 2)
+            + (self.skills.locks_and_traps as i32 / 3)
+            + class_bonus
+            + (self.level as i32 * 3)
+    }
+
     pub fn adjust_attribute(&mut self, kind: AttributeKind, delta: i8) -> bool {
         let base = self.race.base_attributes(self.gender).get(kind);
         let cur = self.attributes.get(kind);
@@ -630,6 +696,39 @@ impl Party {
         if hero_idx >= self.members.len() || bp_idx >= self.backpack.len() {
             return None;
         }
+        if !self.backpack[bp_idx].is_identified() {
+            return Some(format!(
+                "{} is unidentified! Press [I] to Identify or appraise in Shop [J]!",
+                self.backpack[bp_idx].display_name()
+            ));
+        }
+        // Spellbook / Scroll Study: Spellcasters permanently gain +4 Max SP, +3 Magic Skill & +35 XP!
+        if self.backpack[bp_idx].is_scroll() {
+            let school = self.members[hero_idx].profession.spell_school();
+            if school == crate::professions::SpellSchool::None {
+                return Some(format!(
+                    "{} is a martial class and cannot study spell scrolls! (Select a caster 1-6)",
+                    self.members[hero_idx].name
+                ));
+            }
+            let item = self.backpack.remove(bp_idx);
+            let h = &mut self.members[hero_idx];
+            h.max_sp += 4;
+            h.sp = (h.sp + 4).min(h.max_sp);
+            let sk = if school == crate::professions::SpellSchool::Priest {
+                SkillKind::Divinity
+            } else {
+                SkillKind::Wizardry
+            };
+            h.skills.practice(sk, 3);
+            h.award_xp(35);
+            return Some(format!(
+                "{} studied {}! (+4 Max SP, +3 {}, +35 XP)",
+                h.name,
+                item.name,
+                sk.label()
+            ));
+        }
         if self.backpack[bp_idx].is_consumable_heal() {
             let item = self.backpack.remove(bp_idx);
             let (hp_amt, sp_amt, stm_amt) = item.potion_restore_amounts();
@@ -663,6 +762,61 @@ impl Party {
             item_name,
             slot.label()
         ))
+    }
+
+    /// Attempts to identify a mysterious backpack item using the party's best Artifacts scholar.
+    pub fn identify_backpack_item(&mut self, preferred_hero: usize, bp_idx: usize) -> Result<String, String> {
+        if bp_idx >= self.backpack.len() {
+            return Err("No item selected.".to_string());
+        }
+        if self.backpack[bp_idx].is_identified() {
+            return Err(format!("{} is already identified.", self.backpack[bp_idx].name));
+        }
+        let diff = self.backpack[bp_idx].identify_difficulty();
+        // Pick preferred hero if strong enough, otherwise auto-pick best living scholar in party
+        let (best_i, best_rating) = self
+            .members
+            .iter()
+            .enumerate()
+            .filter(|(_, m)| m.hp > 0)
+            .max_by_key(|(i, m)| m.artifacts_rating() + if *i == preferred_hero { 2 } else { 0 })
+            .map(|(i, m)| (i, m.artifacts_rating()))
+            .unwrap_or((0, 0));
+
+        if best_rating >= diff {
+            self.backpack[bp_idx].identify();
+            let real_name = self.backpack[bp_idx].name.clone();
+            let h = &mut self.members[best_i];
+            h.award_xp(20);
+            h.skills.practice(SkillKind::Wizardry, 1);
+            Ok(format!(
+                "{} identified: {real_name}! (+20 XP)",
+                h.name
+            ))
+        } else {
+            let fee = self.backpack[bp_idx].merchant_appraisal_fee();
+            Err(format!(
+                "Too arcane (Skill {best_rating} < {diff}) — appraise in Shop [J] for {fee}g!"
+            ))
+        }
+    }
+
+    /// Pays a merchant to identify a mysterious backpack item for 15% of its value.
+    pub fn merchant_appraise_item(&mut self, bp_idx: usize) -> Result<String, String> {
+        if bp_idx >= self.backpack.len() {
+            return Err("No item selected.".to_string());
+        }
+        if self.backpack[bp_idx].is_identified() {
+            return Err("Item is already identified.".to_string());
+        }
+        let fee = self.backpack[bp_idx].merchant_appraisal_fee();
+        if self.gold < fee {
+            return Err(format!("Need {fee}g for merchant appraisal!"));
+        }
+        self.gold -= fee;
+        self.backpack[bp_idx].identify();
+        let name = self.backpack[bp_idx].name.clone();
+        Ok(format!("Merchant appraised: {name} (-{fee}g)!"))
     }
 }
 
@@ -935,5 +1089,68 @@ mod tests {
             lock.force_lock(&mut party);
         }
         assert!(lock.outcome == LockpickOutcome::Unlocked || lock.outcome == LockpickOutcome::InProgress);
+    }
+
+    #[test]
+    fn unidentified_appraisal_spell_learning_and_multiclassing_work() {
+        let mut party = Party::default_starter();
+        let mut blade = InventoryItem {
+            item_id: 99,
+            name: "Fang".to_string(),
+            category: 0,
+            range: 0,
+            initiative: 2,
+            to_hit: 3,
+            min_damage: 8,
+            max_damage: 16,
+            armor_class: 0,
+            price: 600,
+            weight_tenths: 30,
+        };
+        blade.mark_unidentified();
+        assert!(!blade.is_identified());
+        assert_eq!(blade.display_name(), "? Unidentified Weapon");
+        party.backpack.push(blade);
+        let idx = party.backpack.len() - 1;
+        // Identify via party scholar (or merchant appraisal if arcane)
+        if party.identify_backpack_item(5, idx).is_err() {
+            party.gold = 500;
+            party.merchant_appraise_item(idx).expect("merchant appraisal");
+        }
+        assert!(party.backpack[idx].is_identified());
+        assert_eq!(party.backpack[idx].display_name(), "Fang");
+
+        // Spellbook / Scroll learning permanently boosts caster Max SP!
+        let old_sp = party.members[5].max_sp;
+        party.backpack.push(InventoryItem {
+            item_id: 500,
+            name: "Book of Fireball".to_string(),
+            category: 20,
+            range: 2,
+            initiative: 0,
+            to_hit: 0,
+            min_damage: 0,
+            max_damage: 0,
+            armor_class: 0,
+            price: 300,
+            weight_tenths: 5,
+        });
+        let s_idx = party.backpack.len() - 1;
+        let msg = party.use_or_equip_backpack_item(5, s_idx).expect("study scroll");
+        assert!(msg.contains("+4 Max SP"));
+        assert_eq!(party.members[5].max_sp, old_sp + 4);
+
+        // Classic Wizardry 8 Multi-Classing preserves skills & HP while switching class
+        let fighter = &mut party.members[0];
+        fighter.attributes.intelligence = 60;
+        fighter.attributes.senses = 55;
+        let old_hp = fighter.max_hp;
+        let old_cc = fighter.skills.close_combat;
+        let res = fighter.switch_profession(Profession::Mage);
+        assert!(res.is_ok());
+        assert_eq!(fighter.profession, Profession::Mage);
+        assert!(fighter.max_hp >= old_hp);
+        assert!(fighter.max_sp > 0);
+        assert_eq!(fighter.skills.close_combat, old_cc);
     }
 }
