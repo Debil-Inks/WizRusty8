@@ -12,9 +12,9 @@ use wiz8_formats::nsf::NsfScript;
 use wiz8_render::ui2d::{Ui2dRenderer, UiDrawCall};
 use wiz8_rules::{
     can_mix_recipe, compute_ambush_chance_pct, find_rpc_for_nsf, AlchemyRecipe, AttributeKind,
-    CampDuration, CombatOutcome, CombatState, EquipmentSlot, FormationZone, LockpickOutcome,
-    LockpickState, Party, PlannedAction, QuestJournal, QuestStatus, SaveSlotMeta, SkillKind,
-    ZoneSafety,
+    CampDuration, CombatOutcome, CombatState, EquipmentSlot, Faction, FactionLedger, FormationZone,
+    LockpickOutcome, LockpickState, Party, PlannedAction, QuestJournal, QuestStatus, SaveSlotMeta,
+    SkillKind, Standing, ZoneSafety,
 };
 
 /// Active `.NSF` NPC dialogue state.
@@ -316,31 +316,50 @@ pub fn build_inventory_modal<'a>(
     }
 }
 
-/// Renders the authentic `.NSF` NPC Dialogue conversation overlay (`T` or `[F]` near NPC).
+/// Renders the authentic `.NSF` NPC Dialogue conversation overlay (`T` or `[F]` near NPC)
+/// with NPC portrait, Faction Standing badge, RPC recruitment banner, and clickable topics.
 pub fn build_dialogue_modal<'a>(
     draws: &mut Vec<UiDrawCall<'a>>,
     ui: &'a Ui2dRenderer,
     assets: &'a RpgUiAssets,
     dlg: &DialogueSession,
+    factions: &FactionLedger,
     total_npcs: usize,
 ) {
     ui.push_panel(draws, 16.0, 36.0, 512.0, 428.0, COL_PANEL_DARK, COL_GOLD);
+    let faction = Faction::for_npc_key(&dlg.script.npc_key);
+    let score = factions.score(faction);
+    let standing = factions.standing(faction);
+    let stand_col = match standing {
+        Standing::Allied | Standing::Friendly => COL_GREEN,
+        Standing::Neutral => COL_GOLD,
+        Standing::Wary | Standing::Hostile => COL_RED,
+    };
     let title = format!(
-        "NPC DIALOGUE: {} ({}/{})  [Left/Right NPC | S Shop | Esc Close]",
+        "NPC: {} ({}/{})  [S Shop | Left/Right NPC | Esc Close]",
         dlg.npc_name,
         dlg.npc_list_idx + 1,
         total_npcs.max(1)
     );
     Ui2dRenderer::push_text_shadow(draws, &assets.font_small, 26.0, 46.0, 1.0, COL_GOLD, &title);
 
-    // Speech box (top half)
+    // Speech box (top half) with NPC Portrait + Faction Standing badge
     ui.push_panel(draws, 26.0, 68.0, 492.0, 134.0, COL_PANEL_BG, COL_BORDER);
-    let wrapped = wrap_text(&dlg.current_reply, 62);
+    if !assets.portraits.is_empty() {
+        let hash: usize = dlg.npc_name.bytes().fold(0usize, |acc, b| acc.wrapping_mul(31).wrapping_add(b as usize));
+        let (_, port) = &assets.portraits[hash % assets.portraits.len()];
+        draws.push(UiDrawCall::sprite(port, 34.0, 76.0, 68.0, 86.0));
+    }
+    let fbadge = format!("{} ({:+})", faction.name(), score);
+    Ui2dRenderer::push_text_shadow(draws, &assets.font_small, 32.0, 166.0, 1.0, stand_col, &fbadge);
+    Ui2dRenderer::push_text_shadow(draws, &assets.font_small, 32.0, 180.0, 1.0, COL_MUTED, standing.label());
+
+    let wrapped = wrap_text(&dlg.current_reply, 52);
     for (i, line) in wrapped.iter().take(7).enumerate() {
         Ui2dRenderer::push_text_shadow(
             draws,
             &assets.font_small,
-            36.0,
+            112.0,
             76.0 + (i as f32) * 16.5,
             1.0,
             COL_CREAM,
@@ -1192,18 +1211,19 @@ pub fn build_save_manager_modal<'a>(
     );
 }
 
-/// Renders the Quest Journal & `FACT.DBS` Story Ledger (`L` key).
+/// Renders the Quest Journal, Faction Diplomacy Ledger & `FACT.DBS` Story Flags (`L` key).
 pub fn build_quest_journal_modal<'a>(
     draws: &mut Vec<UiDrawCall<'a>>,
     ui: &'a Ui2dRenderer,
     assets: &'a RpgUiAssets,
     journal: &QuestJournal,
+    factions: &FactionLedger,
 ) {
     ui.push_panel(draws, 16.0, 36.0, 512.0, 428.0, COL_PANEL_DARK, COL_GOLD);
     let quests = journal.quests();
     let done_cnt = quests.iter().filter(|(_, s)| *s == QuestStatus::Completed).count();
     let hdr = format!(
-        "QUEST JOURNAL & FACT.DBS LEDGER ({}/{} Complete, {} Facts)  [L/Esc Close]",
+        "QUEST JOURNAL, FACTIONS & FACT.DBS ({}/{} Complete, {} Facts)  [L/Esc Close]",
         done_cnt,
         quests.len(),
         journal.active_facts.len()
@@ -1211,9 +1231,9 @@ pub fn build_quest_journal_modal<'a>(
     Ui2dRenderer::push_text_shadow(draws, &assets.font_small, 26.0, 46.0, 1.0, COL_GOLD, &hdr);
 
     // Quest list (compact rows so Story Quests + Boss Trophies all fit cleanly!)
-    ui.push_panel(draws, 24.0, 66.0, 496.0, 288.0, COL_PANEL_BG, COL_BORDER);
-    for (i, (q, status)) in quests.iter().take(12).enumerate() {
-        let y = 70.0 + (i as f32) * 23.2;
+    ui.push_panel(draws, 24.0, 66.0, 496.0, 272.0, COL_PANEL_BG, COL_BORDER);
+    for (i, (q, status)) in quests.iter().take(11).enumerate() {
+        let y = 70.0 + (i as f32) * 23.6;
         let (badge, col) = match status {
             QuestStatus::Completed => ("[DONE]", COL_GREEN),
             QuestStatus::Active => ("[OPEN]", COL_GOLD),
@@ -1236,36 +1256,61 @@ pub fn build_quest_journal_modal<'a>(
         );
     }
 
-    // Bottom FACT.DBS live flags box
-    ui.push_panel(draws, 24.0, 360.0, 496.0, 94.0, COL_PANEL_BG, COL_BORDER);
+    // Bottom-left: Faction Diplomacy Ledger (all 5 Dominus factions)
+    ui.push_panel(draws, 24.0, 344.0, 244.0, 110.0, COL_PANEL_BG, COL_BORDER);
     Ui2dRenderer::push_text_shadow(
         draws,
         &assets.font_small,
         32.0,
-        368.0,
+        351.0,
+        1.0,
+        COL_GOLD,
+        "FACTION DIPLOMACY:",
+    );
+    for (i, &f) in Faction::ALL.iter().enumerate() {
+        let y = 368.0 + (i as f32) * 16.5;
+        let sc = factions.score(f);
+        let st = factions.standing(f);
+        let col = match st {
+            Standing::Allied | Standing::Friendly => COL_GREEN,
+            Standing::Neutral => COL_CREAM,
+            Standing::Wary | Standing::Hostile => COL_RED,
+        };
+        let line = format!("{:<9} {:>+4} [{}]", f.name(), sc, st.label());
+        Ui2dRenderer::push_text_shadow(draws, &assets.font_small, 32.0, y, 1.0, col, &line);
+    }
+
+    // Bottom-right: Recent FACT.DBS live flags
+    ui.push_panel(draws, 274.0, 344.0, 246.0, 110.0, COL_PANEL_BG, COL_BORDER);
+    Ui2dRenderer::push_text_shadow(
+        draws,
+        &assets.font_small,
+        282.0,
+        351.0,
         1.0,
         COL_CYAN,
-        "TRIGGERED FACT.DBS STORY FLAGS:",
+        "TRIGGERED FACT.DBS FLAGS:",
     );
     if journal.fact_log.is_empty() {
         Ui2dRenderer::push_text_shadow(
             draws,
             &assets.font_small,
-            32.0,
-            390.0,
+            282.0,
+            374.0,
             1.0,
             COL_MUTED,
-            "(No facts triggered yet - loot chests, pick locks, or talk/recruit RPCs!)",
+            "(Talk to NPCs, loot & slay!)",
         );
     } else {
-        let tail = journal.fact_log.len().saturating_sub(4);
+        let tail = journal.fact_log.len().saturating_sub(5);
         for (row, (fid, fname)) in journal.fact_log[tail..].iter().enumerate() {
-            let line = format!("  #{:<4} {}", fid, fname);
+            let short: String = fname.chars().take(24).collect();
+            let line = format!("#{:<4} {short}", fid);
             Ui2dRenderer::push_text_shadow(
                 draws,
                 &assets.font_small,
-                32.0,
-                386.0 + (row as f32) * 16.0,
+                282.0,
+                368.0 + (row as f32) * 16.5,
                 1.0,
                 COL_GREEN,
                 &line,

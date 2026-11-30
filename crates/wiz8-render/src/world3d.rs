@@ -296,6 +296,8 @@ pub struct AnimatedMonster {
     pub mon_key: String,
     pub is_npc: bool,
     pub is_boss: bool,
+    /// Optional exact `.NSF` dialogue script filename (e.g. `"NPC_HELI.NSF"`) for named 3D Hub NPCs.
+    pub npc_script: Option<String>,
     pub alive: bool,
     pub position: Vec3,
     pub home_pos: Vec3,
@@ -1223,21 +1225,33 @@ impl World3dRenderer {
             world_feet_pos.z,
         );
 
+        let (clean_label, npc_script) = if let Some(rest) = label.strip_prefix("NPC: ") {
+            if let Some((disp, nsf)) = rest.split_once('|') {
+                (disp.to_string(), Some(nsf.to_string()))
+            } else {
+                (rest.to_string(), None)
+            }
+        } else {
+            (label, None)
+        };
+
         let u_mon = mon_vfs_key.to_ascii_uppercase();
-        let u_lbl = label.to_ascii_uppercase();
+        let u_lbl = clean_label.to_ascii_uppercase();
         let is_boss = u_lbl.starts_with("BOSS:");
         let is_npc = !is_boss
-            && (u_mon.contains("HIGARDI")
+            && (npc_script.is_some()
+                || u_mon.contains("HIGARDI")
                 || u_mon.contains("TRYNNIE_NPC")
                 || u_mon.contains("UMPANI")
                 || u_lbl.contains("NP_")
                 || u_lbl.contains("GUARD"));
 
         let mut actor = AnimatedMonster {
-            label,
+            label: clean_label,
             mon_key: mon_vfs_key.to_string(),
             is_npc,
             is_boss,
+            npc_script,
             alive: true,
             position: grounded_pos,
             home_pos: grounded_pos,
@@ -2563,7 +2577,8 @@ fn rebuild_interactable_props(
         }
     }
 
-    // Pulsing crimson-gold Boss Aura plinth beneath living Named Boss Guardians!
+    // Pulsing crimson-gold Boss Aura plinth beneath living Named Boss Guardians,
+    // and subtle emerald-gold plinth beneath Named 3D Hub NPCs!
     for mon in &scene.monsters {
         if mon.alive && mon.is_boss {
             push_colored_box(
@@ -2571,6 +2586,13 @@ fn rebuild_interactable_props(
                 mon.position + Vec3::new(0.0, 12.0, 0.0),
                 Vec3::new(340.0, 12.0, 340.0),
                 [0.98 * pulse, 0.24 * pulse, 0.14, 1.0],
+            );
+        } else if mon.alive && mon.npc_script.is_some() {
+            push_colored_box(
+                &mut scene.prop_scratch,
+                mon.position + Vec3::new(0.0, 10.0, 0.0),
+                Vec3::new(220.0, 10.0, 220.0),
+                [0.24, 0.86 * pulse, 0.54 * pulse, 1.0],
             );
         }
     }
@@ -2717,6 +2739,49 @@ fn choose_zone_monsters(
                 let b_idx = (graph.nodes.len() / 3).clamp(3, graph.nodes.len() - 1);
                 let node = &graph.nodes[b_idx];
                 out.push((b_mon, b_label.to_string(), node.position, 0.0, b_scale));
+            }
+        }
+        // 4. Place iconic Named 3D Hub NPCs linked directly to their `.NSF` dialogue scripts!
+        let hub_npcs: &[(&'static str, &'static str)] = if u.contains("ARNIKA") {
+            &[
+                ("Data/Monsters/HIGARDI_FEMALE_IDLE.MON", "NPC: He'Li|NPC_HELI.NSF"),
+                ("Data/Monsters/HIGARDI_MALE_IDLE.MON", "NPC: Braffit|NPC_BRAFFIT.NSF"),
+                ("Data/Monsters/HIGARDI_FEMALE_IDLE.MON", "NPC: Vi Domina|NPC_VIDOMINA.NSF"),
+                ("Data/Monsters/HIGARDI_MALE_IDLE.MON", "NPC: Myles|NPC_MYLES.NSF"),
+            ]
+        } else if u.contains("TRYNNIE") {
+            &[
+                ("Data/Monsters/TRYNNIE_NPC_IDLE.MON", "NPC: Burz|NPC_BURZ.NSF"),
+                ("Data/Monsters/TRYNNIE_SHAMAN_IDLE.MON", "NPC: Fuzzfas|NPC_FUZZFAS.NSF"),
+                ("Data/Monsters/TRYNNIE_NPC_IDLE.MON", "NPC: Madras|NPC_MADRAS.NSF"),
+            ]
+        } else if u.contains("CAMP") {
+            &[
+                ("Data/Monsters/UMPANI_IDLE.MON", "NPC: Saxx|NPC_SAXX.NSF"),
+                ("Data/Monsters/UMPANI_GUARD_IDLE.MON", "NPC: Sgt. Balbrak|NPC_BALBRAK.NSF"),
+            ]
+        } else if u.contains("MARTEN") {
+            &[
+                ("Data/Monsters/TRANG_IDLE.MON", "NPC: Z'Ant|NPC_ZANT.NSF"),
+                ("Data/Monsters/TRANG_IDLE.MON", "NPC: Drazic|NPC_DRAZIC.NSF"),
+            ]
+        } else if u.contains("MONASTERY1") {
+            &[
+                ("Data/Monsters/TRYNNIE_NPC_IDLE.MON", "NPC: Burz|NPC_BURZ.NSF"),
+            ]
+        } else if u.contains("RAPAX") {
+            &[
+                ("Data/Monsters/HIGARDI_MALE_IDLE.MON", "NPC: Antone|NPC_ANTONE.NSF"),
+            ]
+        } else {
+            &[]
+        };
+        if !hub_npcs.is_empty() && graph.nodes.len() > 4 {
+            let n_nodes = graph.nodes.len();
+            for (ni, &(npc_mon, npc_tag)) in hub_npcs.iter().enumerate() {
+                let w_idx = (3 + ni * 3).min(n_nodes - 1);
+                let node = &graph.nodes[w_idx];
+                out.push((npc_mon, npc_tag.to_string(), node.position, 0.6 * ni as f32, 1.0));
             }
         }
     }

@@ -54,9 +54,9 @@ use wiz8_render::world3d::{FlyCamera, GpuLevelScene, InteractableKind, World3dRe
 use wiz8_rules::{
     cast_utility_spell, execute_camp_rest, find_boss_by_label, find_nsf_quest_reward,
     find_rpc_for_nsf, mix_alchemy_recipe, ActiveBuffs, AlchemyRecipe, AttributeKind, CampDuration,
-    CombatEnemy, CombatOutcome, CombatSpell, CombatState, EnemyAbility, EnemyRange, FormationZone,
-    InventoryItem, LockpickOutcome, LockpickState, Party, PlannedAction, QuestJournal,
-    SaveSlotMeta, SaveSnapshot, SkillKind, UtilitySpell, ZoneSafety,
+    CombatEnemy, CombatOutcome, CombatSpell, CombatState, EnemyAbility, EnemyRange, Faction,
+    FactionLedger, FormationZone, InventoryItem, LockpickOutcome, LockpickState, Party,
+    PlannedAction, QuestJournal, SaveSlotMeta, SaveSnapshot, SkillKind, UtilitySpell, ZoneSafety,
 };
 use wiz8_vfs::Wiz8Vfs;
 
@@ -102,7 +102,7 @@ enum NearbyTarget {
     Switch { idx: usize, name: String, position: Vec3 },
     ZonePortal { name: String, target_level: String },
     SecretStash { idx: usize, name: String },
-    Npc { label: String },
+    Npc { label: String, npc_script: Option<String> },
     Enemy { idx: usize, label: String, mon_key: String },
 }
 
@@ -152,6 +152,8 @@ struct Wiz8App {
     automap_zoom: f32,
     shop_state: ShopUiState,
     journal: QuestJournal,
+    factions: FactionLedger,
+    asked_topics: HashSet<String>,
     active_buffs: ActiveBuffs,
     save_slots: Vec<SaveSlotMeta>,
     selected_save_slot: usize,
@@ -227,6 +229,8 @@ impl Wiz8App {
             automap_zoom: 1.0,
             shop_state: ShopUiState::default(),
             journal: QuestJournal::new(),
+            factions: FactionLedger::new(),
+            asked_topics: HashSet::new(),
             active_buffs: ActiveBuffs::default(),
             save_slots: SaveSnapshot::list_slots(),
             selected_save_slot: 0,
@@ -710,6 +714,7 @@ impl Wiz8App {
                 let target = if mon.is_npc {
                     NearbyTarget::Npc {
                         label: mon.label.clone(),
+                        npc_script: mon.npc_script.clone(),
                     }
                 } else {
                     NearbyTarget::Enemy {
@@ -864,7 +869,18 @@ impl Wiz8App {
                     "Secret '{name}' looted! +{bonus_gold}g, {item_name} & +30 XP!"
                 ));
             }
-            NearbyTarget::Npc { .. } => {
+            NearbyTarget::Npc { npc_script, .. } => {
+                if let Some(script_name) = npc_script {
+                    let upper = script_name.to_ascii_uppercase();
+                    if let Some(idx) = self
+                        .nsf_keys
+                        .iter()
+                        .position(|k| k.to_ascii_uppercase().ends_with(&upper))
+                    {
+                        self.open_dialogue_by_index(idx);
+                        return;
+                    }
+                }
                 self.open_zone_npc_dialogue();
             }
             NearbyTarget::Enemy {
@@ -1076,7 +1092,17 @@ impl Wiz8App {
         }
     }
 
+    fn current_zone_faction(&self) -> Faction {
+        let lvl = self
+            .level_keys
+            .get(self.current_level_idx)
+            .map(|s| s.as_str())
+            .unwrap_or("");
+        Faction::for_level(lvl)
+    }
+
     fn execute_shop_trade(&mut self) {
+        let zone_faction = self.current_zone_faction();
         match self.shop_state.mode {
             ShopMode::Buy => {
                 let merchants = self.dbs.npcs.merchants();
@@ -1090,7 +1116,7 @@ impl Wiz8App {
                 let Some(rec) = self.dbs.items.get(entry.item_id as usize) else {
                     return;
                 };
-                let price = rec.price.max(5);
+                let price = self.factions.buy_price(rec.price, zone_faction);
                 if self.party.gold < price {
                     self.audio.play_sfx(&self.vfs, SfxKind::ErrorBeep);
                     self.show_toast(format!("Not enough Gold for {} ({price}g needed)!", rec.name));
@@ -1111,15 +1137,21 @@ impl Wiz8App {
                     price: rec.price,
                     weight_tenths: rec.weight_tenths,
                 });
+                let (sc, st) = self.factions.adjust(zone_faction, 2);
                 self.audio.play_sfx(&self.vfs, SfxKind::CashTrade);
-                self.show_toast(format!("Bought {bought_name} for {price}g!"));
+                self.show_toast(format!(
+                    "Bought {bought_name} for {price}g! ({} {:+}, {})",
+                    zone_faction.name(),
+                    sc,
+                    st.label()
+                ));
             }
             ShopMode::Sell => {
                 if self.shop_state.selected_row >= self.party.backpack.len() {
                     return;
                 }
                 let item = self.party.backpack.remove(self.shop_state.selected_row);
-                let gain = (item.price / 2).max(2);
+                let gain = self.factions.sell_price(item.price, zone_faction);
                 self.party.gold += gain;
                 let total = self.party.backpack.len();
                 self.shop_state.move_selection(0, total);
@@ -1912,7 +1944,7 @@ impl Wiz8App {
                     456.0,
                     1.0,
                     rpg_ui::COL_GOLD,
-                    "WizRusty8 M18 | Tactical Combat: 7 Statuses, AoE Spells, Caster AI, Traps & Camp",
+                    "WizRusty8 M19 | Living 3D Hub NPCs, Keyword Dialogue, Factions & Tactical Combat",
                 );
                 if self.settings_open_on_main_menu {
                     build_settings_modal(
@@ -2028,11 +2060,13 @@ impl Wiz8App {
                                 &gpu.ui,
                                 &gpu.rpg_ui,
                                 dlg,
+                                &self.factions,
                                 self.nsf_keys.len(),
                             );
                         }
                     }
                     WorldOverlay::Shop => {
+                        let zf = Faction::for_level(&level_name);
                         build_shop_modal(
                             &mut overlay_draws,
                             &gpu.ui,
@@ -2040,6 +2074,8 @@ impl Wiz8App {
                             &self.dbs,
                             &self.party,
                             &self.shop_state,
+                            &self.factions,
+                            zf,
                         );
                     }
                     WorldOverlay::Automap => {
@@ -2060,6 +2096,7 @@ impl Wiz8App {
                             &gpu.ui,
                             &gpu.rpg_ui,
                             &self.journal,
+                            &self.factions,
                         );
                     }
                     WorldOverlay::Skills => {
@@ -2775,9 +2812,26 @@ impl ApplicationHandler for Wiz8App {
                                                 }
                                             }
                                             KeyCode::Enter | KeyCode::Space if fresh => {
-                                                if let Some(d) = &mut self.dialogue {
+                                                let rep_event = if let Some(d) = &mut self.dialogue {
                                                     d.ask_selected_topic();
-                                                    self.audio.play_sfx(&self.vfs, SfxKind::UiClick);
+                                                    let tkey = format!("{}:{}", d.script.npc_key, d.selected_topic);
+                                                    Some((tkey, Faction::for_npc_key(&d.script.npc_key)))
+                                                } else {
+                                                    None
+                                                };
+                                                if let Some((tkey, fac)) = rep_event {
+                                                    if self.asked_topics.insert(tkey) {
+                                                        let (sc, st) = self.factions.adjust(fac, 5);
+                                                        self.audio.play_sfx(&self.vfs, SfxKind::JournalEntry);
+                                                        self.show_toast(format!(
+                                                            "{} standing improved: {:+} ({})!",
+                                                            fac.name(),
+                                                            sc,
+                                                            st.label()
+                                                        ));
+                                                    } else {
+                                                        self.audio.play_sfx(&self.vfs, SfxKind::UiClick);
+                                                    }
                                                 }
                                             }
                                             KeyCode::ArrowRight if fresh => {
@@ -3754,8 +3808,20 @@ impl ApplicationHandler for Wiz8App {
                                                 if idx < d.script.topics.len() {
                                                     d.selected_topic = idx;
                                                     d.ask_selected_topic();
-                                                    self.audio
-                                                        .play_sfx(&self.vfs, SfxKind::UiClick);
+                                                    let tkey = format!("{}:{idx}", d.script.npc_key);
+                                                    let fac = Faction::for_npc_key(&d.script.npc_key);
+                                                    if self.asked_topics.insert(tkey) {
+                                                        let (sc, st) = self.factions.adjust(fac, 5);
+                                                        self.audio.play_sfx(&self.vfs, SfxKind::JournalEntry);
+                                                        self.show_toast(format!(
+                                                            "{} standing improved: {:+} ({})!",
+                                                            fac.name(),
+                                                            sc,
+                                                            st.label()
+                                                        ));
+                                                    } else {
+                                                        self.audio.play_sfx(&self.vfs, SfxKind::UiClick);
+                                                    }
                                                 }
                                             }
                                             handled_ui = true;

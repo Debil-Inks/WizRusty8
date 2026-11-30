@@ -9,7 +9,7 @@ use crate::rpg_ui::{
 };
 use wiz8_render::ui2d::{Ui2dRenderer, UiDrawCall};
 use wiz8_render::world3d::{FlyCamera, GpuLevelScene, InteractableKind};
-use wiz8_rules::Party;
+use wiz8_rules::{Faction, FactionLedger, Party};
 
 pub const SHOP_PAGE_ROWS: usize = 14;
 
@@ -458,7 +458,7 @@ pub fn build_automap_modal<'a>(
     );
 }
 
-/// Renders the Merchant Buy/Sell Shop modal (`J` key or `S` inside NPC Dialogue).
+/// Renders the Merchant Buy/Sell Shop modal (`J` key or `S` inside NPC Dialogue) with Faction pricing.
 pub fn build_shop_modal<'a>(
     draws: &mut Vec<UiDrawCall<'a>>,
     ui: &'a Ui2dRenderer,
@@ -466,23 +466,27 @@ pub fn build_shop_modal<'a>(
     dbs: &RpgDatabases,
     party: &Party,
     shop: &ShopUiState,
+    factions: &FactionLedger,
+    zone_faction: Faction,
 ) {
     ui.push_panel(draws, 16.0, 36.0, 512.0, 428.0, COL_PANEL_DARK, COL_GOLD);
 
     let merchants = dbs.npcs.merchants();
     let merchant = merchants.get(shop.merchant_idx % merchants.len().max(1));
     let m_name = merchant.map(|m| m.name.as_str()).unwrap_or("Merchant");
+    let standing = factions.standing(zone_faction);
     let mode_tag = match shop.mode {
-        ShopMode::Buy => "BUYING",
-        ShopMode::Sell => "SELLING (50% Gold)",
+        ShopMode::Buy => "BUY",
+        ShopMode::Sell => "SELL",
     };
 
     let hdr = format!(
-        "SHOP: {} ({}/{}) - {}   Party Gold: {}g",
+        "SHOP: {} [{}] | {}: {} ({}) | Gold: {}g",
         m_name,
-        (shop.merchant_idx % merchants.len().max(1)) + 1,
-        merchants.len().max(1),
         mode_tag,
+        zone_faction.name(),
+        standing.label(),
+        standing.price_hint(),
         party.gold
     );
     Ui2dRenderer::push_text_shadow(draws, &assets.font_small, 26.0, 46.0, 1.0, COL_GOLD, &hdr);
@@ -533,7 +537,7 @@ pub fn build_shop_modal<'a>(
                         } else {
                             format!("x{}", entry.quantity())
                         };
-                        let price = item.price.max(5);
+                        let price = factions.buy_price(item.price, zone_faction);
                         let can_afford = party.gold >= price;
                         let col = if !can_afford {
                             COL_MUTED
@@ -589,7 +593,7 @@ pub fn build_shop_modal<'a>(
                         draws.push(ui.rect(28.0, y - 2.0, 488.0, 18.0, COL_HIGHLIGHT));
                     }
                     let prefix = if sel { ">" } else { " " };
-                    let sell_price = (it.price / 2).max(2);
+                    let sell_price = factions.sell_price(it.price, zone_faction);
                     if let Some(icon) = assets.item_icon_for(&it.name, it.category) {
                         draws.push(UiDrawCall::sprite(icon, 30.0, y - 1.0, 16.0, 16.0));
                     }

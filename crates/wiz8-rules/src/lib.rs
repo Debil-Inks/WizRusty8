@@ -5,6 +5,7 @@ pub mod alchemy;
 pub mod bosses;
 pub mod camp;
 pub mod combat;
+pub mod factions;
 pub mod formation;
 pub mod inventory;
 pub mod lockpick;
@@ -20,6 +21,7 @@ pub mod spells_cast;
 pub use alchemy::{can_mix_recipe, mix_alchemy_recipe, AlchemyRecipe};
 pub use bosses::{find_boss_by_label, find_boss_for_level, BossDef, ICONIC_BOSSES};
 pub use camp::{compute_ambush_chance_pct, execute_camp_rest, CampDuration, CampResult, ZoneSafety};
+pub use factions::{Faction, FactionLedger, Standing};
 
 pub use combat::{
     CombatEnemy, CombatOutcome, CombatSpell, CombatState, EnemyAbility, PlannedAction,
