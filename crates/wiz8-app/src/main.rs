@@ -504,8 +504,11 @@ impl Wiz8App {
         );
         self.camera.fov_y_radians = self.settings.fov_deg.to_radians();
         self.show_minimap = self.settings.show_minimap;
-        if let Some(scene) = self.gpu.as_mut().and_then(|g| g.scene.as_mut()) {
-            scene.fog_enabled = self.settings.fog_enabled;
+        if let Some(gpu) = self.gpu.as_mut() {
+            gpu.ui.set_theme(self.settings.ui_theme);
+            if let Some(scene) = gpu.scene.as_mut() {
+                scene.fog_enabled = self.settings.fog_enabled;
+            }
         }
         self.settings.save();
     }
@@ -2528,7 +2531,15 @@ impl ApplicationHandler for Wiz8App {
         };
         surface.configure(&device, &config);
 
-        let ui = Ui2dRenderer::new(&device, &queue, format);
+        let mut ui = Ui2dRenderer::new(&device, &queue, format);
+        ui.set_theme(self.settings.ui_theme);
+        if let Ok(bytes) = self.vfs.read("Data/DIALOGS/DIALOGBACKGROUND_DARK.STI") {
+            if let Ok(sti) = StiImage::parse(&bytes) {
+                if let Some(frame) = sti.frames.first() {
+                    ui.set_classic_panel_bg(&device, &queue, frame);
+                }
+            }
+        }
         let world = World3dRenderer::new(&device, format, config.width, config.height);
 
         let bg = load_sti_sprites(&self.vfs, &ui, &device, &queue, "Data/Options/INTRO_BG_MENU.STI")

@@ -8,10 +8,12 @@ use crate::rpg_ui::{
 };
 use std::fs;
 use std::path::Path;
-use wiz8_render::ui2d::{Ui2dRenderer, UiDrawCall, VIRTUAL_HEIGHT, VIRTUAL_WIDTH};
+use wiz8_render::ui2d::{Ui2dRenderer, UiDrawCall, UiTheme, VIRTUAL_HEIGHT, VIRTUAL_WIDTH};
 
 pub const SETTINGS_PATH: &str = "saves/settings.cfg";
-pub const SETTINGS_ROW_COUNT: usize = 12;
+pub const SETTINGS_ROW_COUNT: usize = 13;
+const SETTINGS_ROW_Y0: f32 = 64.0;
+const SETTINGS_ROW_STEP: f32 = 25.5;
 
 pub const PAUSE_MENU_ITEMS: [&str; 6] = [
     "Resume Adventure",
@@ -45,6 +47,7 @@ pub struct UserSettings {
     pub fov_deg: f32,
     pub fog_enabled: bool,
     pub day_night_cycle: bool,
+    pub ui_theme: UiTheme,
     pub mouse_sensitivity: f32,
     pub invert_y: bool,
     pub head_bob: bool,
@@ -62,6 +65,7 @@ impl Default for UserSettings {
             fov_deg: 65.0,
             fog_enabled: true,
             day_night_cycle: true,
+            ui_theme: UiTheme::Vector,
             mouse_sensitivity: 1.0,
             invert_y: false,
             head_bob: true,
@@ -115,6 +119,7 @@ impl UserSettings {
                 }
                 "fog_enabled" => s.fog_enabled = v == "true" || v == "1",
                 "day_night_cycle" => s.day_night_cycle = v == "true" || v == "1",
+                "ui_theme" => s.ui_theme = UiTheme::from_config_key(v),
                 "mouse_sensitivity" => {
                     if let Ok(x) = v.parse::<f32>() {
                         s.mouse_sensitivity = x.clamp(0.5, 2.0);
@@ -146,6 +151,7 @@ impl UserSettings {
              fov_deg={:.1}\n\
              fog_enabled={}\n\
              day_night_cycle={}\n\
+             ui_theme={}\n\
              mouse_sensitivity={:.2}\n\
              invert_y={}\n\
              head_bob={}\n\
@@ -158,6 +164,7 @@ impl UserSettings {
             self.fov_deg,
             self.fog_enabled,
             self.day_night_cycle,
+            self.ui_theme.config_key(),
             self.mouse_sensitivity,
             self.invert_y,
             self.head_bob,
@@ -167,9 +174,10 @@ impl UserSettings {
         fs::write(path, body)
     }
 
-    /// Adjusts setting row `0..12` by `delta` (`-1` or `+1`, or toggle for booleans).
+    /// Adjusts setting row `0..13` by `delta` (`-1` or `+1`, or toggle for booleans).
     pub fn adjust_row(&mut self, row: usize, delta: isize) {
         let step = delta.signum() as f32;
+        let dir = if delta < 0 { -1 } else { 1 };
         match row {
             0 => self.master_volume = (self.master_volume + step * 0.05).clamp(0.0, 1.0),
             1 => self.music_volume = (self.music_volume + step * 0.05).clamp(0.0, 1.0),
@@ -178,11 +186,12 @@ impl UserSettings {
             4 => self.fov_deg = (self.fov_deg + step * 2.5).clamp(55.0, 85.0),
             5 => self.fog_enabled = !self.fog_enabled,
             6 => self.day_night_cycle = !self.day_night_cycle,
-            7 => self.mouse_sensitivity = (self.mouse_sensitivity + step * 0.10).clamp(0.5, 2.0),
-            8 => self.invert_y = !self.invert_y,
-            9 => self.head_bob = !self.head_bob,
-            10 => self.show_minimap = !self.show_minimap,
-            11 => self.show_action_bar = !self.show_action_bar,
+            7 => self.ui_theme = self.ui_theme.cycle(dir),
+            8 => self.mouse_sensitivity = (self.mouse_sensitivity + step * 0.10).clamp(0.5, 2.0),
+            9 => self.invert_y = !self.invert_y,
+            10 => self.head_bob = !self.head_bob,
+            11 => self.show_minimap = !self.show_minimap,
+            12 => self.show_action_bar = !self.show_action_bar,
             _ => {}
         }
     }
@@ -280,6 +289,7 @@ pub fn build_settings_modal<'a>(
     enum RowVal {
         Slider { frac: f32, text: String },
         Toggle(bool),
+        Choice(&'static str),
     }
 
     let rows: [(&str, &str, RowVal); SETTINGS_ROW_COUNT] = [
@@ -330,6 +340,11 @@ pub fn build_settings_modal<'a>(
             RowVal::Toggle(settings.day_night_cycle),
         ),
         (
+            "",
+            "HUD & UI Style",
+            RowVal::Choice(settings.ui_theme.label()),
+        ),
+        (
             "GAME",
             "Mouse Look Sensitivity",
             RowVal::Slider {
@@ -348,7 +363,7 @@ pub fn build_settings_modal<'a>(
     ];
 
     for (i, (sec, label, val)) in rows.iter().enumerate() {
-        let y = 66.0 + (i as f32) * 28.0;
+        let y = SETTINGS_ROW_Y0 + (i as f32) * SETTINGS_ROW_STEP;
         let selected = i == selected_row;
         let row_bg = if selected {
             COL_HIGHLIGHT
@@ -358,7 +373,7 @@ pub fn build_settings_modal<'a>(
             [0.0, 0.0, 0.0, 0.0]
         };
         if row_bg[3] > 0.0 {
-            draws.push(ui.rect(panel_x + 8.0, y - 2.0, panel_w - 16.0, 24.0, row_bg));
+            draws.push(ui.rect(panel_x + 8.0, y - 2.0, panel_w - 16.0, 22.0, row_bg));
         }
         if !sec.is_empty() {
             Ui2dRenderer::push_text_shadow(
@@ -386,12 +401,12 @@ pub fn build_settings_modal<'a>(
         match val {
             RowVal::Slider { frac, text } => {
                 // [-] button
-                ui.push_panel(draws, ctrl_x, y, 22.0, 20.0, COL_PANEL_BG, COL_BORDER);
+                ui.push_panel(draws, ctrl_x, y, 22.0, 19.0, COL_PANEL_BG, COL_BORDER);
                 Ui2dRenderer::push_text_shadow(
                     draws,
                     &assets.font_small,
                     ctrl_x + 7.0,
-                    y + 4.0,
+                    y + 3.5,
                     1.0,
                     COL_GOLD,
                     "-",
@@ -399,22 +414,22 @@ pub fn build_settings_modal<'a>(
                 // Bar
                 let bar_x = ctrl_x + 26.0;
                 let bar_w = 112.0;
-                draws.push(ui.rect(bar_x, y + 4.0, bar_w, 12.0, [0.12, 0.13, 0.18, 0.95]));
+                draws.push(ui.rect(bar_x, y + 3.5, bar_w, 12.0, [0.12, 0.13, 0.18, 0.95]));
                 draws.push(ui.rect(
                     bar_x + 1.0,
-                    y + 5.0,
+                    y + 4.5,
                     (bar_w - 2.0) * frac.clamp(0.0, 1.0),
                     10.0,
                     if selected { COL_GOLD } else { COL_CYAN },
                 ));
                 // [+] button
                 let plus_x = bar_x + bar_w + 4.0;
-                ui.push_panel(draws, plus_x, y, 22.0, 20.0, COL_PANEL_BG, COL_BORDER);
+                ui.push_panel(draws, plus_x, y, 22.0, 19.0, COL_PANEL_BG, COL_BORDER);
                 Ui2dRenderer::push_text_shadow(
                     draws,
                     &assets.font_small,
                     plus_x + 6.0,
-                    y + 4.0,
+                    y + 3.5,
                     1.0,
                     COL_GOLD,
                     "+",
@@ -424,7 +439,7 @@ pub fn build_settings_modal<'a>(
                     draws,
                     &assets.font_small,
                     plus_x + 28.0,
-                    y + 4.0,
+                    y + 3.5,
                     1.0,
                     COL_CREAM,
                     text,
@@ -436,15 +451,61 @@ pub fn build_settings_modal<'a>(
                 } else {
                     ([0.16, 0.10, 0.10, 0.85], COL_MUTED, COL_MUTED, "OFF")
                 };
-                ui.push_panel(draws, ctrl_x, y, 76.0, 20.0, bg, border);
+                ui.push_panel(draws, ctrl_x, y, 76.0, 19.0, bg, border);
                 Ui2dRenderer::push_text_shadow(
                     draws,
                     &assets.font_small,
                     ctrl_x + 24.0,
-                    y + 4.0,
+                    y + 3.5,
                     1.0,
                     col,
                     txt,
+                );
+            }
+            RowVal::Choice(label) => {
+                // [<] button
+                ui.push_panel(draws, ctrl_x, y, 22.0, 19.0, COL_PANEL_BG, COL_BORDER);
+                Ui2dRenderer::push_text_shadow(
+                    draws,
+                    &assets.font_small,
+                    ctrl_x + 7.0,
+                    y + 3.5,
+                    1.0,
+                    COL_GOLD,
+                    "<",
+                );
+                // Active theme pill
+                let pill_x = ctrl_x + 26.0;
+                let pill_w = 138.0;
+                ui.push_panel(
+                    draws,
+                    pill_x,
+                    y,
+                    pill_w,
+                    19.0,
+                    [0.08, 0.10, 0.16, 0.92],
+                    if selected { COL_GOLD } else { COL_CYAN },
+                );
+                Ui2dRenderer::push_text_shadow(
+                    draws,
+                    &assets.font_small,
+                    pill_x + 8.0,
+                    y + 3.5,
+                    1.0,
+                    if selected { COL_GOLD } else { COL_CREAM },
+                    label,
+                );
+                // [>] button
+                let next_x = pill_x + pill_w + 4.0;
+                ui.push_panel(draws, next_x, y, 22.0, 19.0, COL_PANEL_BG, COL_BORDER);
+                Ui2dRenderer::push_text_shadow(
+                    draws,
+                    &assets.font_small,
+                    next_x + 7.0,
+                    y + 3.5,
+                    1.0,
+                    COL_GOLD,
+                    ">",
                 );
             }
         }
@@ -497,13 +558,17 @@ pub fn hit_test_settings(vx: f32, vy: f32, from_main_menu: bool) -> Option<Setti
             return Some(SettingsClick::Close);
         }
     }
-    // Setting rows (`y = 66 + i*28`)
-    if (64.0..=402.0).contains(&vy) {
-        let row = ((vy - 64.0) / 28.0) as usize;
+    // Setting rows (`y = SETTINGS_ROW_Y0 + i*SETTINGS_ROW_STEP`)
+    let rows_bottom = SETTINGS_ROW_Y0 + (SETTINGS_ROW_COUNT as f32) * SETTINGS_ROW_STEP;
+    if (SETTINGS_ROW_Y0 - 2.0..=rows_bottom).contains(&vy) {
+        let row = ((vy - (SETTINGS_ROW_Y0 - 2.0)) / SETTINGS_ROW_STEP) as usize;
         if row < SETTINGS_ROW_COUNT {
             let ctrl_x = panel_x + 270.0;
             let delta = if vx >= ctrl_x && vx <= ctrl_x + 24.0 {
                 -1
+            } else if row == 7 {
+                // Choice row: [<] at ctrl_x..+22, pill at +26..+164, [>] at +168..+190
+                if vx < ctrl_x + 24.0 { -1 } else { 1 }
             } else if vx >= ctrl_x + 140.0 && vx <= ctrl_x + 166.0 {
                 1
             } else if vx >= ctrl_x + 26.0 && vx < ctrl_x + 82.0 {
@@ -528,6 +593,11 @@ pub fn push_action_dock<'a>(
     let y = 454.0f32;
     let btn_w = 50.0f32;
     let gap = 2.0f32;
+    if ui.theme() == UiTheme::Classic {
+        if let Some(ref plate) = assets.classic_hud.textbox_back {
+            draws.push(UiDrawCall::sprite(plate, 4.0, 450.0, 526.0, 28.0));
+        }
+    }
     for (i, (short, key)) in ACTION_DOCK_BUTTONS.iter().enumerate() {
         let x = start_x + (i as f32) * (btn_w + gap);
         let hovered = hovered_idx == Some(i);
@@ -601,7 +671,8 @@ mod tests {
         s.adjust_row(0, -2);
         s.adjust_row(4, 1);
         s.adjust_row(5, 1);
-        s.adjust_row(9, 1);
+        s.adjust_row(7, 1); // Vector -> Classic
+        s.adjust_row(10, 1); // Head-bob toggle
         let tmp = std::env::temp_dir().join("wizrusty8_test_settings.cfg");
         s.save_to_path(&tmp).expect("write settings");
         let loaded = UserSettings::load_from_path(&tmp);
@@ -609,6 +680,7 @@ mod tests {
         assert!((loaded.master_volume - s.master_volume).abs() < 0.02);
         assert!((loaded.fov_deg - s.fov_deg).abs() < 0.2);
         assert_eq!(loaded.fog_enabled, s.fog_enabled);
+        assert_eq!(loaded.ui_theme, UiTheme::Classic);
         assert_eq!(loaded.head_bob, s.head_bob);
     }
 }

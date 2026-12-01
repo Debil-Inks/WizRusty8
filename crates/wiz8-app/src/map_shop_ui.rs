@@ -78,7 +78,16 @@ pub fn push_corner_minimap<'a>(
     let world_radius = 13_000.0f32;
     let scale = map_half / world_radius;
 
-    ui.push_panel(draws, x0, y0, size, size, [0.03, 0.04, 0.06, 0.80], COL_BORDER);
+    if ui.theme() == wiz8_render::ui2d::UiTheme::Classic {
+        if let Some(ref radar) = assets.classic_hud.radar_back {
+            draws.push(UiDrawCall::sprite(radar, x0 - 4.0, y0 - 4.0, size + 8.0, size + 8.0));
+            draws.push(ui.rect(x0 + 4.0, y0 + 16.0, size - 8.0, size - 20.0, [0.02, 0.03, 0.05, 0.82]));
+        } else {
+            ui.push_panel(draws, x0, y0, size, size, [0.03, 0.04, 0.06, 0.80], COL_BORDER);
+        }
+    } else {
+        ui.push_panel(draws, x0, y0, size, size, [0.03, 0.04, 0.06, 0.80], COL_BORDER);
+    }
     // Top title strip inside minimap
     draws.push(ui.rect(x0 + 1.0, y0 + 1.0, size - 2.0, 15.0, [0.06, 0.06, 0.10, 0.88]));
     Ui2dRenderer::push_text_shadow(

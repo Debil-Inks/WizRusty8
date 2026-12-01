@@ -10,7 +10,9 @@ use wiz8_formats::monsters_db::MonstersDb;
 use wiz8_formats::npc_db::NpcDb;
 use wiz8_formats::spells_db::{SpellRealm, SpellsDb};
 use wiz8_formats::sti::StiImage;
-use wiz8_render::ui2d::{GpuBitmapFont, GpuSprite, Ui2dRenderer, UiDrawCall, VIRTUAL_HEIGHT, VIRTUAL_WIDTH};
+use wiz8_render::ui2d::{
+    GpuBitmapFont, GpuSprite, Ui2dRenderer, UiDrawCall, UiTheme, VIRTUAL_HEIGHT, VIRTUAL_WIDTH,
+};
 use wiz8_rules::{ActiveBuffs, AttributeKind, Character, Gender, Party, Race, UtilitySpell};
 use wiz8_vfs::Wiz8Vfs;
 
@@ -98,7 +100,56 @@ impl RpgDatabases {
     }
 }
 
-/// GPU assets for fonts, party creation background, portraits, real `.STI` item icons & traveling buff icons.
+/// Authentic original Wizardry 8 HUD bitmaps loaded at runtime from `Data/MAIN INTERFACE/*.STI`.
+pub struct ClassicHudSprites {
+    /// `Data/MAIN INTERFACE/MAIN_ROOF.STI` (640x18 ornate top HUD roof bar).
+    pub main_roof: Option<GpuSprite>,
+    /// `Data/MAIN INTERFACE/PBACK.STI` (90x72 authentic hero portrait card backing).
+    pub portrait_back: Option<GpuSprite>,
+    /// `Data/MAIN INTERFACE/HEALTHBARWIDE.STI` (5x45 vertical HP bitmap gauge).
+    pub health_bar: Option<GpuSprite>,
+    /// `Data/MAIN INTERFACE/STAMINABARWIDE.STI` (5x45 vertical Stamina bitmap gauge).
+    pub stamina_bar: Option<GpuSprite>,
+    /// `Data/MAIN INTERFACE/MAGICBARWIDE.STI` (5x45 vertical Magic/SP bitmap gauge).
+    pub magic_bar: Option<GpuSprite>,
+    /// `Data/MAIN INTERFACE/COMPASS.STI` (90x90 classic compass face).
+    pub compass_dial: Option<GpuSprite>,
+    /// `Data/MAIN INTERFACE/COMPASSRIM.STI` (90x90 classic bronze compass rim).
+    pub compass_rim: Option<GpuSprite>,
+    /// `Data/MAIN INTERFACE/MAIN_RADAR_BACK.STI` (105x92 classic corner radar housing).
+    pub radar_back: Option<GpuSprite>,
+    /// `Data/MAIN INTERFACE/MAIN_TEXTBOX_BACK.STI` (384x92 classic bottom metal bar backing).
+    pub textbox_back: Option<GpuSprite>,
+}
+
+impl ClassicHudSprites {
+    fn load(
+        vfs: &Wiz8Vfs,
+        ui: &Ui2dRenderer,
+        device: &wgpu::Device,
+        queue: &wgpu::Queue,
+    ) -> Self {
+        let load_first = |path: &str| -> Option<GpuSprite> {
+            let bytes = vfs.read(path).ok()?;
+            let sti = StiImage::parse(&bytes).ok()?;
+            let frame = sti.frames.first()?;
+            Some(ui.upload_frame(device, queue, path, frame))
+        };
+        Self {
+            main_roof: load_first("Data/MAIN INTERFACE/MAIN_ROOF.STI"),
+            portrait_back: load_first("Data/MAIN INTERFACE/PBACK.STI"),
+            health_bar: load_first("Data/MAIN INTERFACE/HEALTHBARWIDE.STI"),
+            stamina_bar: load_first("Data/MAIN INTERFACE/STAMINABARWIDE.STI"),
+            magic_bar: load_first("Data/MAIN INTERFACE/MAGICBARWIDE.STI"),
+            compass_dial: load_first("Data/MAIN INTERFACE/COMPASS.STI"),
+            compass_rim: load_first("Data/MAIN INTERFACE/COMPASSRIM.STI"),
+            radar_back: load_first("Data/MAIN INTERFACE/MAIN_RADAR_BACK.STI"),
+            textbox_back: load_first("Data/MAIN INTERFACE/MAIN_TEXTBOX_BACK.STI"),
+        }
+    }
+}
+
+/// GPU assets for fonts, party creation background, portraits, real `.STI` item icons, traveling buff icons & Classic HUD bitmaps.
 pub struct RpgUiAssets {
     pub font_large: GpuBitmapFont,
     pub font_small: GpuBitmapFont,
@@ -111,6 +162,8 @@ pub struct RpgUiAssets {
     pub item_icons: HashMap<String, GpuSprite>,
     /// Real Sir-Tech `Data/ICONS/TRAVELINGSPELLS/*.STI` active buff icons.
     pub buff_icons: HashMap<&'static str, GpuSprite>,
+    /// Authentic original Wizardry 8 HUD bitmaps for `UiTheme::Classic`.
+    pub classic_hud: ClassicHudSprites,
 }
 
 impl RpgUiAssets {
@@ -231,6 +284,8 @@ impl RpgUiAssets {
             }
         }
 
+        let classic_hud = ClassicHudSprites::load(vfs, ui, device, queue);
+
         Self {
             font_large,
             font_small,
@@ -239,6 +294,7 @@ impl RpgUiAssets {
             portrait_buckets,
             item_icons,
             buff_icons,
+            classic_hud,
         }
     }
 
@@ -642,7 +698,7 @@ pub fn build_world_overlay_draws<'a>(
 
     // 1. Compact HUD: top status strip + classic right-edge 6-portrait party sidebar
     if state.show_hud {
-        ui.push_panel(&mut draws, 8.0, 6.0, 516.0, 22.0, [0.04, 0.04, 0.06, 0.78], COL_BORDER);
+        let theme = ui.theme();
         let mode = if walk_mode { "WALK" } else { "FLY" };
         let bar = format!(
             "{} [{}] {}g | F:Act Y:Form X:Alch B:Book K:Fight E:Inv H:Help",
@@ -650,143 +706,286 @@ pub fn build_world_overlay_draws<'a>(
             mode,
             party.gold
         );
-        Ui2dRenderer::push_text_shadow(
-            &mut draws,
-            &assets.font_small,
-            13.0,
-            11.0,
-            1.0,
-            COL_GOLD,
-            &bar,
-        );
+        if theme == UiTheme::Classic {
+            if let Some(ref roof) = assets.classic_hud.main_roof {
+                draws.push(UiDrawCall::sprite(roof, 0.0, 0.0, 526.0, 24.0));
+            } else {
+                ui.push_panel(&mut draws, 8.0, 6.0, 516.0, 22.0, [0.04, 0.04, 0.06, 0.78], COL_BORDER);
+            }
+            Ui2dRenderer::push_text_shadow(
+                &mut draws,
+                &assets.font_small,
+                12.0,
+                6.0,
+                1.0,
+                COL_GOLD,
+                &bar,
+            );
+        } else {
+            ui.push_panel(&mut draws, 8.0, 6.0, 516.0, 22.0, [0.04, 0.04, 0.06, 0.78], COL_BORDER);
+            Ui2dRenderer::push_text_shadow(
+                &mut draws,
+                &assets.font_small,
+                13.0,
+                11.0,
+                1.0,
+                COL_GOLD,
+                &bar,
+            );
+        }
 
-        // Classic Wizardry 8 right-edge party strip (6 portrait cards)
+        // Right-edge party strip (6 portrait cards)
         for (i, hero) in party.members.iter().enumerate() {
             let x = 530.0;
             let y = 6.0 + (i as f32) * 78.0;
             let sel = i == state.selected_slot;
-            ui.push_panel(
-                &mut draws,
-                x,
-                y,
-                104.0,
-                72.0,
-                [0.04, 0.04, 0.06, 0.84],
-                if sel { COL_GOLD } else { [0.42, 0.36, 0.24, 0.85] },
-            );
-            // Recessed bronze portrait bezel
-            ui.push_panel(
-                &mut draws,
-                x + 3.0,
-                y + 3.0,
-                38.0,
-                46.0,
-                [0.02, 0.02, 0.03, 0.95],
-                if sel { COL_GOLD } else { COL_BORDER },
-            );
-            if let Some(port) = assets.portrait_for(hero) {
-                draws.push(UiDrawCall::sprite(port, x + 5.0, y + 5.0, 34.0, 42.0));
-            }
-            if let Some((eff, _)) = hero.status {
-                let scol = eff.color();
-                draws.push(ui.rect(x + 4.0, y + 36.0, 36.0, 12.0, [0.05, 0.04, 0.08, 0.90]));
-                Ui2dRenderer::push_text_shadow(
-                    &mut draws,
-                    &assets.font_small,
-                    x + 9.0,
-                    y + 37.0,
-                    1.0,
-                    scol,
-                    eff.tag(),
-                );
-            }
-            let short_name: String = format!(
-                "{} [{}]",
-                hero.name.chars().take(6).collect::<String>(),
-                hero.formation.short_char()
-            );
-            Ui2dRenderer::push_text_shadow(
-                &mut draws,
-                &assets.font_small,
-                x + 43.0,
-                y + 6.0,
-                1.0,
-                COL_CREAM,
-                &short_name,
-            );
-            let short_class: String = hero.profession.name().chars().take(9).collect();
-            Ui2dRenderer::push_text_shadow(
-                &mut draws,
-                &assets.font_small,
-                x + 43.0,
-                y + 20.0,
-                1.0,
-                COL_MUTED,
-                &short_class,
-            );
-            let hp_txt = if hero.bonus_points > 0 || hero.skill_points > 0 {
-                format!("HP {} +", hero.hp)
-            } else {
-                format!("HP {}", hero.hp)
-            };
-            Ui2dRenderer::push_text_shadow(
-                &mut draws,
-                &assets.font_small,
-                x + 43.0,
-                y + 34.0,
-                1.0,
-                if hero.bonus_points > 0 || hero.skill_points > 0 {
-                    COL_GOLD
-                } else {
-                    COL_GREEN
-                },
-                &hp_txt,
-            );
-            // Resolution-independent glossy Vector HP, Stamina & SP gauges!
             let hp_frac = (hero.hp as f32 / hero.max_hp.max(1) as f32).clamp(0.0, 1.0);
-            let hp_col = if hp_frac < 0.30 {
-                [0.92, 0.24, 0.22, 0.98]
-            } else if hp_frac < 0.60 {
-                [0.94, 0.72, 0.22, 0.98]
-            } else {
-                [0.24, 0.82, 0.36, 0.98]
-            };
-            ui.push_vector_gauge(
-                &mut draws,
-                x + 4.0,
-                y + 52.0,
-                96.0,
-                6.0,
-                hp_frac,
-                hp_col,
-                [0.14, 0.05, 0.05, 0.92],
-            );
             let stam_frac = (hero.stamina as f32 / hero.max_stamina.max(1) as f32).clamp(0.0, 1.0);
-            ui.push_vector_gauge(
-                &mut draws,
-                x + 4.0,
-                y + 59.0,
-                96.0,
-                4.5,
-                stam_frac,
-                [0.92, 0.76, 0.28, 0.96],
-                [0.14, 0.11, 0.04, 0.92],
-            );
             let sp_frac = if hero.max_sp > 0 {
                 (hero.sp as f32 / hero.max_sp as f32).clamp(0.0, 1.0)
             } else {
                 0.0
             };
-            ui.push_vector_gauge(
-                &mut draws,
-                x + 4.0,
-                y + 64.5,
-                96.0,
-                4.5,
-                sp_frac,
-                [0.26, 0.64, 0.98, 0.98],
-                [0.05, 0.08, 0.18, 0.92],
-            );
+
+            if theme == UiTheme::Classic {
+                // Original Wizardry 8 bitmap portrait card (`PBACK.STI`) + vertical bitmap gauges
+                if let Some(ref pback) = assets.classic_hud.portrait_back {
+                    draws.push(UiDrawCall::sprite(pback, x, y, 104.0, 72.0));
+                } else {
+                    ui.push_panel(
+                        &mut draws,
+                        x,
+                        y,
+                        104.0,
+                        72.0,
+                        [0.04, 0.04, 0.06, 0.88],
+                        if sel { COL_GOLD } else { COL_BORDER },
+                    );
+                }
+                if sel {
+                    draws.push(ui.rect(x, y, 104.0, 1.5, COL_GOLD));
+                    draws.push(ui.rect(x, y + 70.5, 104.0, 1.5, COL_GOLD));
+                    draws.push(ui.rect(x, y, 1.5, 72.0, COL_GOLD));
+                    draws.push(ui.rect(x + 102.5, y, 1.5, 72.0, COL_GOLD));
+                }
+                if let Some(port) = assets.portrait_for(hero) {
+                    draws.push(UiDrawCall::sprite(port, x + 5.0, y + 5.0, 36.0, 44.0));
+                }
+                if let Some((eff, _)) = hero.status {
+                    let scol = eff.color();
+                    draws.push(ui.rect(x + 5.0, y + 37.0, 36.0, 12.0, [0.05, 0.04, 0.08, 0.90]));
+                    Ui2dRenderer::push_text_shadow(
+                        &mut draws,
+                        &assets.font_small,
+                        x + 9.0,
+                        y + 38.0,
+                        1.0,
+                        scol,
+                        eff.tag(),
+                    );
+                }
+                // Hero info beside portrait
+                let short_class: String = hero.profession.name().chars().take(6).collect();
+                Ui2dRenderer::push_text_shadow(
+                    &mut draws,
+                    &assets.font_small,
+                    x + 44.0,
+                    y + 7.0,
+                    1.0,
+                    COL_MUTED,
+                    &short_class,
+                );
+                let hp_txt = if hero.bonus_points > 0 || hero.skill_points > 0 {
+                    format!("HP{}+", hero.hp)
+                } else {
+                    format!("HP {}", hero.hp)
+                };
+                Ui2dRenderer::push_text_shadow(
+                    &mut draws,
+                    &assets.font_small,
+                    x + 44.0,
+                    y + 23.0,
+                    1.0,
+                    if hero.bonus_points > 0 || hero.skill_points > 0 {
+                        COL_GOLD
+                    } else {
+                        COL_GREEN
+                    },
+                    &hp_txt,
+                );
+                let form_txt = format!("[{}]", hero.formation.short_char());
+                Ui2dRenderer::push_text_shadow(
+                    &mut draws,
+                    &assets.font_small,
+                    x + 44.0,
+                    y + 38.0,
+                    1.0,
+                    COL_CYAN,
+                    &form_txt,
+                );
+                // Hero name along the classic bottom nameplate
+                let name_lbl: String = hero.name.chars().take(12).collect();
+                Ui2dRenderer::push_text_shadow(
+                    &mut draws,
+                    &assets.font_small,
+                    x + 6.0,
+                    y + 55.0,
+                    1.0,
+                    if sel { COL_GOLD } else { COL_CREAM },
+                    &name_lbl,
+                );
+
+                // Authentic Wizardry 8 vertical bitmap bars (`HEALTHBARWIDE`, `STAMINABARWIDE`, `MAGICBARWIDE`)
+                let bars: [(&Option<GpuSprite>, f32, f32, [f32; 4]); 3] = [
+                    (&assets.classic_hud.health_bar, hp_frac, x + 83.0, [0.24, 0.82, 0.36, 1.0]),
+                    (&assets.classic_hud.stamina_bar, stam_frac, x + 89.5, [0.92, 0.76, 0.28, 1.0]),
+                    (&assets.classic_hud.magic_bar, sp_frac, x + 96.0, [0.26, 0.64, 0.98, 1.0]),
+                ];
+                let bar_y = y + 5.0;
+                let bar_h = 46.0;
+                for (sprite_opt, frac, bx, fallback_col) in bars {
+                    draws.push(ui.rect(bx, bar_y, 5.0, bar_h, [0.04, 0.04, 0.06, 0.92]));
+                    let fill_h = (bar_h * frac).max(0.0);
+                    if fill_h > 0.5 {
+                        let fy = bar_y + (bar_h - fill_h);
+                        if let Some(sp) = sprite_opt {
+                            draws.push(UiDrawCall {
+                                sprite: sp,
+                                x: bx,
+                                y: fy,
+                                w: 5.0,
+                                h: fill_h,
+                                uv: [0.0, 1.0 - frac, 1.0, 1.0],
+                                color: [1.0, 1.0, 1.0, 1.0],
+                                extra_color: [0.0; 4],
+                                vparams: [0.0; 4],
+                                quad: None,
+                            });
+                        } else {
+                            draws.push(ui.rect(bx, fy, 5.0, fill_h, fallback_col));
+                        }
+                    }
+                }
+            } else {
+                // Vector SDF Gothic-Bronze or Flat Minimal card layout
+                ui.push_panel(
+                    &mut draws,
+                    x,
+                    y,
+                    104.0,
+                    72.0,
+                    [0.04, 0.04, 0.06, 0.84],
+                    if sel { COL_GOLD } else { [0.42, 0.36, 0.24, 0.85] },
+                );
+                if theme == UiTheme::Vector {
+                    // Recessed bronze portrait bezel
+                    ui.push_panel(
+                        &mut draws,
+                        x + 3.0,
+                        y + 3.0,
+                        38.0,
+                        46.0,
+                        [0.02, 0.02, 0.03, 0.95],
+                        if sel { COL_GOLD } else { COL_BORDER },
+                    );
+                }
+                if let Some(port) = assets.portrait_for(hero) {
+                    draws.push(UiDrawCall::sprite(port, x + 5.0, y + 5.0, 34.0, 42.0));
+                }
+                if let Some((eff, _)) = hero.status {
+                    let scol = eff.color();
+                    draws.push(ui.rect(x + 4.0, y + 36.0, 36.0, 12.0, [0.05, 0.04, 0.08, 0.90]));
+                    Ui2dRenderer::push_text_shadow(
+                        &mut draws,
+                        &assets.font_small,
+                        x + 9.0,
+                        y + 37.0,
+                        1.0,
+                        scol,
+                        eff.tag(),
+                    );
+                }
+                let short_name: String = format!(
+                    "{} [{}]",
+                    hero.name.chars().take(6).collect::<String>(),
+                    hero.formation.short_char()
+                );
+                Ui2dRenderer::push_text_shadow(
+                    &mut draws,
+                    &assets.font_small,
+                    x + 43.0,
+                    y + 6.0,
+                    1.0,
+                    COL_CREAM,
+                    &short_name,
+                );
+                let short_class: String = hero.profession.name().chars().take(9).collect();
+                Ui2dRenderer::push_text_shadow(
+                    &mut draws,
+                    &assets.font_small,
+                    x + 43.0,
+                    y + 20.0,
+                    1.0,
+                    COL_MUTED,
+                    &short_class,
+                );
+                let hp_txt = if hero.bonus_points > 0 || hero.skill_points > 0 {
+                    format!("HP {} +", hero.hp)
+                } else {
+                    format!("HP {}", hero.hp)
+                };
+                Ui2dRenderer::push_text_shadow(
+                    &mut draws,
+                    &assets.font_small,
+                    x + 43.0,
+                    y + 34.0,
+                    1.0,
+                    if hero.bonus_points > 0 || hero.skill_points > 0 {
+                        COL_GOLD
+                    } else {
+                        COL_GREEN
+                    },
+                    &hp_txt,
+                );
+                // Glossy Vector (or Flat) HP, Stamina & SP gauges
+                let hp_col = if hp_frac < 0.30 {
+                    [0.92, 0.24, 0.22, 0.98]
+                } else if hp_frac < 0.60 {
+                    [0.94, 0.72, 0.22, 0.98]
+                } else {
+                    [0.24, 0.82, 0.36, 0.98]
+                };
+                ui.push_vector_gauge(
+                    &mut draws,
+                    x + 4.0,
+                    y + 52.0,
+                    96.0,
+                    6.0,
+                    hp_frac,
+                    hp_col,
+                    [0.14, 0.05, 0.05, 0.92],
+                );
+                ui.push_vector_gauge(
+                    &mut draws,
+                    x + 4.0,
+                    y + 59.0,
+                    96.0,
+                    4.5,
+                    stam_frac,
+                    [0.92, 0.76, 0.28, 0.96],
+                    [0.14, 0.11, 0.04, 0.92],
+                );
+                ui.push_vector_gauge(
+                    &mut draws,
+                    x + 4.0,
+                    y + 64.5,
+                    96.0,
+                    4.5,
+                    sp_frac,
+                    [0.26, 0.64, 0.98, 0.98],
+                    [0.05, 0.08, 0.18, 0.92],
+                );
+            }
         }
     }
 
@@ -1004,25 +1203,61 @@ pub fn push_classic_hud_widgets<'a>(
     time_label: &str,
     buffs: &ActiveBuffs,
 ) {
-    // 1. Classic Wizardry 8 Vector Bronze Compass Rose + Time-of-Day pill (`x = 408..524, y = 32..56`)
     let deg = camera_yaw.to_degrees().rem_euclid(360.0);
     // FlyCamera forward_xz = (cos(yaw), sin(yaw)) where -Z is North (yaw = -90 deg = 270 deg)
     let dirs = ["E", "SE", "S", "SW", "W", "NW", "N", "NE"];
     let dir_idx = (((deg + 22.5) / 45.0).floor() as usize) % 8;
     let compass = format!("[{}] {}", dirs[dir_idx], time_label);
-    ui.push_panel(draws, 412.0, 32.0, 112.0, 24.0, [0.04, 0.04, 0.06, 0.86], COL_BORDER);
-    ui.push_vector_compass(draws, 425.0, 44.0, 10.5, camera_yaw, COL_GOLD);
-    Ui2dRenderer::push_text_shadow(draws, &assets.font_small, 439.0, 39.0, 1.0, COL_GOLD, &compass);
-
-    // 2. Classic Wizardry 8 Vector Glowing Enemy Proximity Eye (`x = 336..408, y = 32..56`)
-    let (eye_col, eye_txt) = match nearest_enemy_dist {
-        Some(d) if d < 1700.0 => (COL_RED, "DANGER"),
-        Some(d) if d < 4200.0 => ([0.98, 0.82, 0.24, 1.0], "ALERT"),
-        _ => (COL_GREEN, "CLEAR"),
+    let (eye_col, eye_txt, eye_flat) = match nearest_enemy_dist {
+        Some(d) if d < 1700.0 => (COL_RED, "DANGER", "EYE:RED"),
+        Some(d) if d < 4200.0 => ([0.98, 0.82, 0.24, 1.0], "ALERT", "EYE:YEL"),
+        _ => (COL_GREEN, "CLEAR", "EYE:GRN"),
     };
-    ui.push_panel(draws, 332.0, 32.0, 76.0, 24.0, [0.04, 0.04, 0.06, 0.86], eye_col);
-    ui.push_vector_eye(draws, 345.0, 44.0, 9.5, eye_col, COL_BORDER);
-    Ui2dRenderer::push_text_shadow(draws, &assets.font_small, 358.0, 39.0, 1.0, eye_col, eye_txt);
+
+    match ui.theme() {
+        UiTheme::Vector => {
+            // 1. Resolution-independent Vector Bronze Compass Rose + Time-of-Day pill
+            ui.push_panel(draws, 412.0, 32.0, 112.0, 24.0, [0.04, 0.04, 0.06, 0.86], COL_BORDER);
+            ui.push_vector_compass(draws, 425.0, 44.0, 10.5, camera_yaw, COL_GOLD);
+            Ui2dRenderer::push_text_shadow(draws, &assets.font_small, 439.0, 39.0, 1.0, COL_GOLD, &compass);
+
+            // 2. Vector Glowing Enemy Proximity Eye
+            ui.push_panel(draws, 332.0, 32.0, 76.0, 24.0, [0.04, 0.04, 0.06, 0.86], eye_col);
+            ui.push_vector_eye(draws, 345.0, 44.0, 9.5, eye_col, COL_BORDER);
+            Ui2dRenderer::push_text_shadow(draws, &assets.font_small, 358.0, 39.0, 1.0, eye_col, eye_txt);
+        }
+        UiTheme::Classic => {
+            // 1. Authentic Wizardry 8 bitmap compass (`COMPASS.STI` + `COMPASSRIM.STI`) + rotating needle
+            let cx = 496.0;
+            let cy = 54.0;
+            if let Some(ref dial) = assets.classic_hud.compass_dial {
+                draws.push(UiDrawCall::sprite(dial, cx - 24.0, cy - 24.0, 48.0, 48.0));
+            }
+            if let Some(ref rim) = assets.classic_hud.compass_rim {
+                draws.push(UiDrawCall::sprite(rim, cx - 24.0, cy - 24.0, 48.0, 48.0));
+            }
+            let (sy, cy_ang) = camera_yaw.sin_cos();
+            ui.push_line(draws, cx, cy, cx + cy_ang * 15.0, cy + sy * 15.0, 2.0, [0.98, 0.34, 0.24, 1.0]);
+            ui.push_line(draws, cx, cy, cx - cy_ang * 8.0, cy - sy * 8.0, 1.4, [0.88, 0.82, 0.68, 0.92]);
+
+            // 2. Classic bitmap-textured Time-of-Day & Threat Eye plaques beside the compass
+            ui.push_panel(draws, 386.0, 28.0, 82.0, 22.0, [0.04, 0.04, 0.06, 0.90], COL_BORDER);
+            Ui2dRenderer::push_text_shadow(draws, &assets.font_small, 393.0, 34.0, 1.0, COL_GOLD, &compass);
+
+            ui.push_panel(draws, 386.0, 52.0, 82.0, 22.0, [0.04, 0.04, 0.06, 0.90], eye_col);
+            draws.push(ui.rect(392.0, 59.0, 8.0, 8.0, eye_col));
+            Ui2dRenderer::push_text_shadow(draws, &assets.font_small, 404.0, 58.0, 1.0, eye_col, eye_txt);
+        }
+        UiTheme::Flat => {
+            // Clean minimal flat-bordered pills
+            ui.push_panel(draws, 418.0, 32.0, 106.0, 20.0, [0.04, 0.04, 0.06, 0.80], COL_BORDER);
+            Ui2dRenderer::push_text_shadow(draws, &assets.font_small, 424.0, 37.0, 1.0, COL_GOLD, &compass);
+
+            ui.push_panel(draws, 340.0, 32.0, 74.0, 20.0, [0.04, 0.04, 0.06, 0.80], eye_col);
+            draws.push(ui.rect(345.0, 38.0, 8.0, 8.0, eye_col));
+            Ui2dRenderer::push_text_shadow(draws, &assets.font_small, 356.0, 37.0, 1.0, eye_col, eye_flat);
+        }
+    }
 
     // 3. Active Traveling Spell Buff `.STI` Icons (`x = 10.., y = 32`)
     let active_list: [(&str, f32); 5] = [

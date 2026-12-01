@@ -1,10 +1,56 @@
 use bytemuck::{Pod, Zeroable};
+use std::cell::Cell;
 use wgpu::util::DeviceExt;
 use wiz8_formats::font::BitmapFont;
 use wiz8_formats::sti::RgbaFrame;
 
 pub const VIRTUAL_WIDTH: f32 = 640.0;
 pub const VIRTUAL_HEIGHT: f32 = 480.0;
+
+/// Selectable HUD & UI rendering theme (persisted in `saves/settings.cfg`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum UiTheme {
+    /// Resolution-independent GPU Vector SDF Gothic-Bronze panels, glossy gauges, vector compass & eye.
+    Vector,
+    /// Original Wizardry 8 bitmap HUD & UI chrome loaded from `Data/MAIN INTERFACE/*.STI` & `Data/DIALOGS/*.STI`.
+    Classic,
+    /// Clean lightweight flat-bordered HUD & panels.
+    Flat,
+}
+
+impl UiTheme {
+    pub const ALL: [UiTheme; 3] = [UiTheme::Vector, UiTheme::Classic, UiTheme::Flat];
+
+    pub fn label(self) -> &'static str {
+        match self {
+            UiTheme::Vector => "Vector (SDF)",
+            UiTheme::Classic => "Classic (Bitmaps)",
+            UiTheme::Flat => "Flat (Minimal)",
+        }
+    }
+
+    pub fn config_key(self) -> &'static str {
+        match self {
+            UiTheme::Vector => "vector",
+            UiTheme::Classic => "classic",
+            UiTheme::Flat => "flat",
+        }
+    }
+
+    pub fn from_config_key(s: &str) -> Self {
+        match s.trim().to_ascii_lowercase().as_str() {
+            "classic" | "bitmap" | "bitmaps" | "original" => UiTheme::Classic,
+            "flat" | "minimal" => UiTheme::Flat,
+            _ => UiTheme::Vector,
+        }
+    }
+
+    pub fn cycle(self, delta: isize) -> Self {
+        let idx = Self::ALL.iter().position(|&t| t == self).unwrap_or(0) as isize;
+        let next = (idx + delta).rem_euclid(Self::ALL.len() as isize) as usize;
+        Self::ALL[next]
+    }
+}
 
 #[repr(C)]
 #[derive(Copy, Clone, Debug, Pod, Zeroable)]
@@ -125,7 +171,10 @@ pub struct Ui2dRenderer {
     bind_group_layout: wgpu::BindGroupLayout,
     sampler: wgpu::Sampler,
     nearest_sampler: wgpu::Sampler,
+    repeat_sampler: wgpu::Sampler,
     white_sprite: GpuSprite,
+    theme: Cell<UiTheme>,
+    classic_panel_bg: Option<GpuSprite>,
 }
 
 impl Ui2dRenderer {
@@ -244,6 +293,15 @@ impl Ui2dRenderer {
             ..Default::default()
         });
 
+        let repeat_sampler = device.create_sampler(&wgpu::SamplerDescriptor {
+            label: Some("ui2d_repeat_sampler"),
+            mag_filter: wgpu::FilterMode::Linear,
+            min_filter: wgpu::FilterMode::Linear,
+            address_mode_u: wgpu::AddressMode::Repeat,
+            address_mode_v: wgpu::AddressMode::Repeat,
+            ..Default::default()
+        });
+
         let white_frame = RgbaFrame {
             width: 1,
             height: 1,
@@ -265,8 +323,36 @@ impl Ui2dRenderer {
             bind_group_layout,
             sampler,
             nearest_sampler,
+            repeat_sampler,
             white_sprite,
+            theme: Cell::new(UiTheme::Vector),
+            classic_panel_bg: None,
         }
+    }
+
+    pub fn set_theme(&self, theme: UiTheme) {
+        self.theme.set(theme);
+    }
+
+    pub fn theme(&self) -> UiTheme {
+        self.theme.get()
+    }
+
+    /// Uploads a tiling bitmap (e.g. `DIALOGS/DIALOGBACKGROUND_DARK.STI`) for `UiTheme::Classic` panels.
+    pub fn set_classic_panel_bg(
+        &mut self,
+        device: &wgpu::Device,
+        queue: &wgpu::Queue,
+        frame: &RgbaFrame,
+    ) {
+        self.classic_panel_bg = Some(Self::upload_frame_with_sampler(
+            device,
+            queue,
+            &self.bind_group_layout,
+            &self.repeat_sampler,
+            "ui2d_classic_panel_bg",
+            frame,
+        ));
     }
 
     pub fn white_sprite(&self) -> &GpuSprite {
@@ -328,7 +414,7 @@ impl Ui2dRenderer {
         });
     }
 
-    /// Push a resolution-independent GPU-Vector Gothic-Bronze framed panel with 3D metallic bevels & corner rivets.
+    /// Push a panel respecting the active `UiTheme` (`Vector` SDF bronze, `Classic` Wizardry 8 bitmap, or `Flat`).
     pub fn push_panel<'a>(
         &'a self,
         draws: &mut Vec<UiDrawCall<'a>>,
@@ -339,22 +425,80 @@ impl Ui2dRenderer {
         bg: [f32; 4],
         border: [f32; 4],
     ) {
-        let radius = if w.min(h) >= 40.0 { 4.0 } else { 2.5 };
-        draws.push(UiDrawCall {
-            sprite: &self.white_sprite,
-            x,
-            y,
-            w,
-            h,
-            uv: [0.0, 0.0, 1.0, 1.0],
-            color: bg,
-            extra_color: border,
-            vparams: [1.0, w, h, radius],
-            quad: None,
-        });
+        match self.theme.get() {
+            UiTheme::Vector => {
+                let radius = if w.min(h) >= 40.0 { 4.0 } else { 2.5 };
+                draws.push(UiDrawCall {
+                    sprite: &self.white_sprite,
+                    x,
+                    y,
+                    w,
+                    h,
+                    uv: [0.0, 0.0, 1.0, 1.0],
+                    color: bg,
+                    extra_color: border,
+                    vparams: [1.0, w, h, radius],
+                    quad: None,
+                });
+            }
+            UiTheme::Classic => {
+                // Authentic Wizardry 8 tiled `DIALOGBACKGROUND_DARK.STI` stone/slate texture + classic 3D raised bronze rim
+                if let Some(ref tex) = self.classic_panel_bg {
+                    let tw = (tex.width.max(1)) as f32;
+                    let th = (tex.height.max(1)) as f32;
+                    draws.push(UiDrawCall {
+                        sprite: tex,
+                        x,
+                        y,
+                        w,
+                        h,
+                        uv: [0.0, 0.0, w / tw, h / th],
+                        color: [0.88, 0.85, 0.80, bg[3].max(0.88)],
+                        extra_color: [0.0; 4],
+                        vparams: [0.0; 4],
+                        quad: None,
+                    });
+                    // Preserve highlight / tinted panel cues (selected buttons, green/red states)
+                    if bg[0] > 0.12 || bg[1] > 0.14 || bg[2] > 0.18 {
+                        draws.push(self.rect(x + 2.0, y + 2.0, (w - 4.0).max(0.0), (h - 4.0).max(0.0), [bg[0], bg[1], bg[2], 0.42]));
+                    }
+                } else {
+                    draws.push(self.rect(x, y, w, h, bg));
+                }
+                // Outer dark outline
+                let dark = [0.04, 0.03, 0.02, 0.96];
+                let hi = [
+                    (border[0] * 1.18).min(1.0),
+                    (border[1] * 1.15).min(1.0),
+                    (border[2] * 1.05).min(1.0),
+                    border[3],
+                ];
+                let sh = [border[0] * 0.48, border[1] * 0.45, border[2] * 0.42, border[3]];
+                // Top & left bright bronze bevel
+                draws.push(self.rect(x, y, w, 1.5, hi));
+                draws.push(self.rect(x, y, 1.5, h, hi));
+                // Bottom & right shaded bronze bevel
+                draws.push(self.rect(x, y + h - 1.5, w, 1.5, sh));
+                draws.push(self.rect(x + w - 1.5, y, 1.5, h, sh));
+                // Crisp recessed inner dark frame
+                if w > 6.0 && h > 6.0 {
+                    draws.push(self.rect(x + 1.5, y + 1.5, w - 3.0, 1.0, dark));
+                    draws.push(self.rect(x + 1.5, y + h - 2.5, w - 3.0, 1.0, dark));
+                    draws.push(self.rect(x + 1.5, y + 1.5, 1.0, h - 3.0, dark));
+                    draws.push(self.rect(x + w - 2.5, y + 1.5, 1.0, h - 3.0, dark));
+                }
+            }
+            UiTheme::Flat => {
+                draws.push(self.rect(x, y, w, h, bg));
+                draws.push(self.rect(x, y, w, 1.0, border));
+                draws.push(self.rect(x, y + h - 1.0, w, 1.0, border));
+                draws.push(self.rect(x, y, 1.0, h, border));
+                draws.push(self.rect(x + w - 1.0, y, 1.0, h, border));
+            }
+        }
     }
 
-    /// Push a resolution-independent glossy beveled Vector Gauge Bar (HP, SP, Stamina, Boss Health).
+    /// Push a gauge bar (glossy beveled SDF in `Vector` mode, crisp flat bar in `Flat`/`Classic` fallback).
     pub fn push_vector_gauge<'a>(
         &'a self,
         draws: &mut Vec<UiDrawCall<'a>>,
@@ -366,6 +510,12 @@ impl Ui2dRenderer {
         fill_color: [f32; 4],
         track_color: [f32; 4],
     ) {
+        let f = frac.clamp(0.0, 1.0);
+        if self.theme.get() == UiTheme::Flat {
+            draws.push(self.rect(x, y, w, h, track_color));
+            draws.push(self.rect(x, y, w * f, h, fill_color));
+            return;
+        }
         draws.push(UiDrawCall {
             sprite: &self.white_sprite,
             x,
@@ -375,7 +525,7 @@ impl Ui2dRenderer {
             uv: [0.0, 0.0, 1.0, 1.0],
             color: fill_color,
             extra_color: track_color,
-            vparams: [2.0, w, h, frac.clamp(0.0, 1.0)],
+            vparams: [2.0, w, h, f],
             quad: None,
         });
     }
