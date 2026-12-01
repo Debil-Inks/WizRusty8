@@ -15,7 +15,7 @@ use std::fs;
 use std::path::{Path, PathBuf};
 
 pub const SAVE_MAGIC: &[u8; 4] = b"W8RS";
-pub const SAVE_VERSION: u32 = 5;
+pub const SAVE_VERSION: u32 = 6;
 pub const NUM_SAVE_SLOTS: usize = 8;
 
 /// Lightweight summary of a save slot for the Multi-Slot Save/Load Manager (`F8`).
@@ -131,6 +131,11 @@ impl SaveSnapshot {
             put_str(&mut out, z);
         }
         put_f32(&mut out, self.sky_time_hours);
+        // W8RS v6: Persistent Hub Bank Stash
+        put_u32(&mut out, self.party.stash.len() as u32);
+        for it in &self.party.stash {
+            put_item(&mut out, it);
+        }
 
         out
     }
@@ -281,6 +286,14 @@ impl SaveSnapshot {
                 sky_time_hours = r.f32()?;
             }
         }
+        let mut stash = Vec::new();
+        if ver >= 6 && r.off + 4 <= r.data.len() {
+            let st_count = r.u32()? as usize;
+            stash.reserve(st_count);
+            for _ in 0..st_count {
+                stash.push(r.item(ver)?);
+            }
+        }
 
         Ok(Self {
             level_key,
@@ -292,6 +305,7 @@ impl SaveSnapshot {
                 members,
                 gold,
                 backpack,
+                stash,
             },
             defeated_actors,
             opened_chests,

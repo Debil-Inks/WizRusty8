@@ -1,6 +1,53 @@
 use rodio::{Decoder, OutputStream, OutputStreamHandle, Sink, Source};
 use std::io::Cursor;
+use std::time::{Duration, Instant};
 use wiz8_vfs::Wiz8Vfs;
+
+/// Authentic Wizardry 8 character voice bark triggers (`Data/Sound/PCS/<SET>/<SET>_NNN.MP3`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum VoiceCue {
+    CombatStart,
+    AttackCrit,
+    LowHp,
+    SecretFound,
+    TrapDisarmed,
+    LevelUp,
+    Victory,
+}
+
+impl VoiceCue {
+    pub const ALL: [Self; 7] = [
+        Self::CombatStart,
+        Self::AttackCrit,
+        Self::LowHp,
+        Self::SecretFound,
+        Self::TrapDisarmed,
+        Self::LevelUp,
+        Self::Victory,
+    ];
+
+    pub fn clip_number(self) -> u16 {
+        match self {
+            Self::CombatStart => 0,
+            Self::AttackCrit => 6,
+            Self::LowHp => 12,
+            Self::SecretFound => 18,
+            Self::TrapDisarmed => 24,
+            Self::LevelUp => 30,
+            Self::Victory => 36,
+        }
+    }
+}
+
+/// 6 distinct iconic Wizardry 8 PC voice personalities mapped to party slots 1..6.
+pub const PARTY_VOICE_SETS: [&str; 6] = [
+    "M_BURLY10",
+    "F_AGGR10",
+    "M_LAID10",
+    "F_CUN10",
+    "M_KIND10",
+    "F_INTELL10",
+];
 
 /// Audio engine wrapping `rodio` for Wizardry 8 MP3 music tracks and WAV sound effects.
 pub struct AudioEngine {
@@ -15,6 +62,7 @@ pub struct AudioEngine {
     ambient_volume: f32,
     current_track: Option<String>,
     current_ambient: Option<String>,
+    last_voice_bark: Option<Instant>,
 }
 
 impl AudioEngine {
@@ -34,6 +82,7 @@ impl AudioEngine {
                     ambient_volume: 0.45,
                     current_track: None,
                     current_ambient: None,
+                    last_voice_bark: None,
                 }
             }
             Err(e) => {
@@ -50,6 +99,7 @@ impl AudioEngine {
                     ambient_volume: 0.45,
                     current_track: None,
                     current_ambient: None,
+                    last_voice_bark: None,
                 }
             }
         }
@@ -215,6 +265,38 @@ impl AudioEngine {
 
     pub fn play_sfx(&self, vfs: &Wiz8Vfs, kind: SfxKind) {
         self.play_sfx_from_vfs(vfs, kind.vfs_path());
+    }
+
+    /// Plays an authentic Wizardry 8 PC voice bark MP3 from `Data/Sound/PCS/` with anti-spam cooldown.
+    pub fn play_voice_bark(&mut self, vfs: &Wiz8Vfs, hero_slot: usize, cue: VoiceCue) {
+        let vol = self.effective_sfx_vol();
+        if vol <= 0.001 {
+            return;
+        }
+        let now = Instant::now();
+        if let Some(prev) = self.last_voice_bark {
+            if now.duration_since(prev) < Duration::from_millis(2400) {
+                return;
+            }
+        }
+        let Some(handle) = &self.handle else {
+            return;
+        };
+        let set = PARTY_VOICE_SETS[hero_slot % PARTY_VOICE_SETS.len()];
+        let num = cue.clip_number();
+        let path = format!("Data/Sound/PCS/{set}/{set}_{num:03}.MP3");
+        let Ok(bytes) = vfs.read(&path) else {
+            return;
+        };
+        let Ok(decoder) = Decoder::new(Cursor::new(bytes)) else {
+            return;
+        };
+        if let Ok(sink) = Sink::try_new(handle) {
+            sink.set_volume(vol);
+            sink.append(decoder);
+            sink.detach();
+            self.last_voice_bark = Some(now);
+        }
     }
 
     /// Plays an authentic surface-matched footstep WAV from `SOUND.SLF` at subtle stride volume.
@@ -390,6 +472,13 @@ mod tests {
             return;
         }
         let vfs = Wiz8Vfs::open(gog).expect("open VFS");
+        for set in PARTY_VOICE_SETS {
+            for cue in VoiceCue::ALL {
+                let num = cue.clip_number();
+                let vp = format!("Data/Sound/PCS/{set}/{set}_{num:03}.MP3");
+                assert!(vfs.exists(&vp), "missing PC voice bark in VFS: {vp}");
+            }
+        }
         for v in 1..=4 {
             let wp = format!(
                 "Data/Sound/FOOTSTEPS/SHALLOWWATER/STEP_LARGECAVE_SHALLOWWATER_0{v}.WAV"

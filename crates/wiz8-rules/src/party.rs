@@ -548,6 +548,8 @@ pub struct Party {
     pub members: Vec<Character>,
     pub gold: u32,
     pub backpack: Vec<InventoryItem>,
+    /// Persistent Arnika / Trynton Hub Bank Stash (saved in `W8RS` v6).
+    pub stash: Vec<InventoryItem>,
 }
 
 impl Party {
@@ -568,6 +570,7 @@ impl Party {
                 Character::new("Lyra", Race::Faerie, Gender::Female, Profession::Mage, 0),
             ],
             gold: 250,
+            stash: Vec::new(),
             backpack: vec![
                 InventoryItem {
                     item_id: 335,
@@ -817,6 +820,28 @@ impl Party {
         self.backpack[bp_idx].identify();
         let name = self.backpack[bp_idx].name.clone();
         Ok(format!("Merchant appraised: {name} (-{fee}g)!"))
+    }
+
+    /// Moves a backpack item into the persistent Hub Bank Stash.
+    pub fn deposit_to_stash(&mut self, bp_idx: usize) -> Option<String> {
+        if bp_idx >= self.backpack.len() {
+            return None;
+        }
+        let item = self.backpack.remove(bp_idx);
+        let name = item.display_name();
+        self.stash.push(item);
+        Some(format!("Stored {name} in Hub Bank Stash."))
+    }
+
+    /// Withdraws an item from the persistent Hub Bank Stash into the backpack.
+    pub fn withdraw_from_stash(&mut self, stash_idx: usize) -> Option<String> {
+        if stash_idx >= self.stash.len() {
+            return None;
+        }
+        let item = self.stash.remove(stash_idx);
+        let name = item.display_name();
+        self.backpack.push(item);
+        Some(format!("Withdrew {name} to Party Backpack."))
     }
 }
 

@@ -13,8 +13,8 @@ use wiz8_render::ui2d::{Ui2dRenderer, UiDrawCall};
 use wiz8_rules::{
     can_mix_recipe, compute_ambush_chance_pct, find_rpc_for_nsf, AlchemyRecipe, AttributeKind,
     CampDuration, CombatOutcome, CombatState, EquipmentSlot, Faction, FactionLedger, FormationZone,
-    LockpickOutcome, LockpickState, Party, PlannedAction, QuestJournal, QuestStatus, SaveSlotMeta,
-    SkillKind, Standing, ZoneSafety,
+    GadgetBlueprint, LockpickOutcome, LockpickState, Party, PlannedAction, QuestJournal,
+    QuestStatus, SaveSlotMeta, SkillKind, Standing, WeaponCoat, ZoneSafety,
 };
 
 /// Active `.NSF` NPC dialogue state.
@@ -118,6 +118,43 @@ pub fn wrap_text(text: &str, max_chars: usize) -> Vec<String> {
         lines.push(String::new());
     }
     lines
+}
+
+/// Animated rising combat/feedback popup (Milestone 22: `-24`, `CRIT!`, `LEVEL UP!`, etc.).
+#[derive(Debug, Clone)]
+pub struct FloatingPopup {
+    pub text: String,
+    pub x: f32,
+    pub y: f32,
+    pub color: [f32; 4],
+    pub life: f32,
+    pub max_life: f32,
+}
+
+/// Renders floating rising text popups and subtle screen-edge hit/elemental flashes over the 3D view.
+pub fn push_floating_popups_and_flash<'a>(
+    draws: &mut Vec<UiDrawCall<'a>>,
+    ui: &'a Ui2dRenderer,
+    assets: &'a RpgUiAssets,
+    popups: &[FloatingPopup],
+    screen_flash: Option<([f32; 3], f32)>,
+) {
+    if let Some((rgb, alpha)) = screen_flash {
+        if alpha > 0.01 {
+            let a = alpha.clamp(0.0, 0.30);
+            // Crisp screen-edge border vignette so center 3D view stays clear
+            draws.push(ui.rect(0.0, 0.0, 532.0, 14.0, [rgb[0], rgb[1], rgb[2], a]));
+            draws.push(ui.rect(0.0, 466.0, 532.0, 14.0, [rgb[0], rgb[1], rgb[2], a]));
+            draws.push(ui.rect(0.0, 14.0, 12.0, 452.0, [rgb[0], rgb[1], rgb[2], a]));
+            draws.push(ui.rect(520.0, 14.0, 12.0, 452.0, [rgb[0], rgb[1], rgb[2], a]));
+        }
+    }
+    for p in popups {
+        let frac = (p.life / p.max_life.max(0.01)).clamp(0.0, 1.0);
+        let rise = (1.0 - frac) * 34.0;
+        let col = [p.color[0], p.color[1], p.color[2], frac];
+        Ui2dRenderer::push_text_shadow(draws, &assets.font_large, p.x, p.y - rise, 1.0, col, &p.text);
+    }
 }
 
 /// Renders the bottom-center proximity prompt & toast notification banner over the 3D view.
@@ -1041,36 +1078,202 @@ pub fn build_campaign_victory_modal<'a>(
     );
 }
 
-/// Renders the **Alchemy Mixing Bench & Class Specialty Kit** modal (`X` key).
+/// Renders the **Alchemy, Gadgeteer Engineering & Hub Bank Stash** Workshop modal (`X` key).
+/// `workshop_tab`: `0 = Alchemy`, `1 = Engineering & Weapon Coating`, `2 = Hub Bank Stash`.
 pub fn build_alchemy_modal<'a>(
     draws: &mut Vec<UiDrawCall<'a>>,
     ui: &'a Ui2dRenderer,
     assets: &'a RpgUiAssets,
     party: &Party,
-    selected_recipe: usize,
+    selected_row: usize,
+    workshop_tab: usize,
+    selected_hero: usize,
 ) {
     ui.push_panel(draws, 16.0, 36.0, 512.0, 428.0, COL_PANEL_DARK, COL_GOLD);
-    Ui2dRenderer::push_text_shadow(
-        draws,
-        &assets.font_large,
-        28.0,
-        45.0,
-        1.0,
-        COL_GOLD,
-        "ALCHEMY MIXING BENCH & SPECIALTY GEAR",
+    let hdr = format!(
+        "WORKSHOP & HUB STASH  (Gold: {}g)   [Tab Switch Tab | 1-6 Hero | X/Esc Close]",
+        party.gold
     );
-    Ui2dRenderer::push_text_shadow(
-        draws,
-        &assets.font_small,
-        28.0,
-        66.0,
-        1.0,
-        COL_CYAN,
-        "Up/Dn Select | Enter or Click Recipe to MIX | [F] in Combat uses Songs/Gadgets/Bombs/Scrolls",
-    );
+    Ui2dRenderer::push_text_shadow(draws, &assets.font_small, 26.0, 44.0, 1.0, COL_GOLD, &hdr);
 
-    // Top panel: 6 Alchemy Recipes (`y = 84..274`)
+    // 3 clickable Tab Pills (`y = 60..80`)
+    let tabs = ["[1] Alchemy Mixing", "[2] Engineering & Coat", "[3] Hub Bank Stash"];
+    for (ti, lbl) in tabs.iter().enumerate() {
+        let tx = 24.0 + (ti as f32) * 166.0;
+        let active = ti == workshop_tab;
+        ui.push_panel(
+            draws,
+            tx,
+            60.0,
+            160.0,
+            20.0,
+            if active { COL_HIGHLIGHT } else { COL_PANEL_BG },
+            if active { COL_GOLD } else { COL_BORDER },
+        );
+        Ui2dRenderer::push_text_shadow(
+            draws,
+            &assets.font_small,
+            tx + 8.0,
+            65.0,
+            1.0,
+            if active { COL_GOLD } else { COL_CREAM },
+            lbl,
+        );
+    }
+
+    if workshop_tab == 1 {
+        // Tab 1: Gadgeteer Engineering Blueprints (rows 0..5) + Alchemical Weapon Coating (rows 5..8)
+        ui.push_panel(draws, 24.0, 84.0, 496.0, 180.0, COL_PANEL_BG, COL_BORDER);
+        Ui2dRenderer::push_text_shadow(
+            draws,
+            &assets.font_small,
+            32.0,
+            90.0,
+            1.0,
+            COL_CYAN,
+            "GADGETEER ENGINEERING BLUEPRINTS (Enter or Click to Assemble):",
+        );
+        for (i, &bp) in GadgetBlueprint::ALL.iter().enumerate() {
+            let y = 108.0 + (i as f32) * 30.0;
+            let sel = i == selected_row;
+            if sel {
+                draws.push(ui.rect(28.0, y - 2.0, 488.0, 27.0, COL_HIGHLIGHT));
+            }
+            let can = party.gold >= bp.cost_gold();
+            let line1 = format!(
+                "{} {:<22} {:>4}g  -  {}",
+                if sel { ">" } else { " " },
+                bp.name(),
+                bp.cost_gold(),
+                bp.summary().chars().take(30).collect::<String>()
+            );
+            Ui2dRenderer::push_text_shadow(
+                draws,
+                &assets.font_small,
+                32.0,
+                y + 4.0,
+                1.0,
+                if !can { COL_MUTED } else if sel { COL_GOLD } else { COL_CREAM },
+                &line1,
+            );
+        }
+
+        // Bottom panel: Alchemical Weapon Coating for selected hero (`1-6`)
+        ui.push_panel(draws, 24.0, 270.0, 496.0, 184.0, COL_PANEL_BG, COL_BORDER);
+        let h_desc = party
+            .members
+            .get(selected_hero)
+            .map(|h| {
+                let w = h
+                    .equipment
+                    .weapon
+                    .as_ref()
+                    .map(|w| w.name.as_str())
+                    .unwrap_or("None");
+                format!("WEAPON COATING FOR {} (Equipped: {w}):", h.name)
+            })
+            .unwrap_or_else(|| "WEAPON COATING:".to_string());
+        Ui2dRenderer::push_text_shadow(draws, &assets.font_small, 32.0, 278.0, 1.0, COL_GOLD, &h_desc);
+        for (i, &coat) in WeaponCoat::ALL.iter().enumerate() {
+            let row_idx = GadgetBlueprint::ALL.len() + i;
+            let y = 302.0 + (i as f32) * 38.0;
+            let sel = row_idx == selected_row;
+            if sel {
+                draws.push(ui.rect(28.0, y - 2.0, 488.0, 32.0, COL_HIGHLIGHT));
+            }
+            let can = party.gold >= coat.cost_gold();
+            let line = format!(
+                "{} {:<16}  {}   [Enter / Click to Coat Weapon]",
+                if sel { ">" } else { " " },
+                coat.name(),
+                coat.bonus_desc()
+            );
+            Ui2dRenderer::push_text_shadow(
+                draws,
+                &assets.font_small,
+                32.0,
+                y + 6.0,
+                1.0,
+                if !can { COL_MUTED } else if sel { COL_GREEN } else { COL_CREAM },
+                &line,
+            );
+        }
+        Ui2dRenderer::push_text_shadow(
+            draws,
+            &assets.font_small,
+            32.0,
+            432.0,
+            1.0,
+            COL_MUTED,
+            "Press 1-6 to switch target hero before applying a permanent weapon coating!",
+        );
+        return;
+    }
+
+    if workshop_tab == 2 {
+        // Tab 2: Persistent Arnika / Trynton Hub Bank Stash (`W8RS` v6)
+        ui.push_panel(draws, 24.0, 84.0, 496.0, 184.0, COL_PANEL_BG, COL_BORDER);
+        let shdr = format!(
+            "PERSISTENT HUB BANK STASH ({} stored) — Enter / Click to WITHDRAW:",
+            party.stash.len()
+        );
+        Ui2dRenderer::push_text_shadow(draws, &assets.font_small, 32.0, 90.0, 1.0, COL_GOLD, &shdr);
+        if party.stash.is_empty() {
+            Ui2dRenderer::push_text_shadow(
+                draws,
+                &assets.font_small,
+                36.0,
+                122.0,
+                1.0,
+                COL_MUTED,
+                "(Stash is empty — press [D] to deposit top backpack item for safekeeping!)",
+            );
+        } else {
+            for (i, it) in party.stash.iter().take(7).enumerate() {
+                let y = 110.0 + (i as f32) * 21.0;
+                let sel = i == selected_row;
+                if sel {
+                    draws.push(ui.rect(28.0, y - 2.0, 488.0, 18.0, COL_HIGHLIGHT));
+                }
+                let line = format!(
+                    "{} {:<26}  {}  [WITHDRAW]",
+                    if sel { ">" } else { " " },
+                    it.display_name().chars().take(25).collect::<String>(),
+                    it.display_stat_summary()
+                );
+                Ui2dRenderer::push_text_shadow(
+                    draws,
+                    &assets.font_small,
+                    34.0,
+                    y,
+                    1.0,
+                    if sel { COL_GREEN } else { COL_CREAM },
+                    &line,
+                );
+            }
+        }
+
+        ui.push_panel(draws, 24.0, 274.0, 496.0, 180.0, COL_PANEL_BG, COL_BORDER);
+        let bhdr = format!(
+            "PARTY BACKPACK ({} items) — Press [D] or Click row to DEPOSIT into Stash:",
+            party.backpack.len()
+        );
+        Ui2dRenderer::push_text_shadow(draws, &assets.font_small, 32.0, 282.0, 1.0, COL_CYAN, &bhdr);
+        for (i, it) in party.backpack.iter().take(7).enumerate() {
+            let y = 302.0 + (i as f32) * 21.0;
+            let line = format!(
+                "  {:<26}  {}  [DEPOSIT]",
+                it.display_name().chars().take(25).collect::<String>(),
+                it.display_stat_summary()
+            );
+            Ui2dRenderer::push_text_shadow(draws, &assets.font_small, 34.0, y, 1.0, COL_CREAM, &line);
+        }
+        return;
+    }
+
+    // Tab 0: Alchemy Mixing Bench (6 Recipes + Pack Reagents)
     ui.push_panel(draws, 24.0, 82.0, 496.0, 198.0, COL_PANEL_BG, COL_BORDER);
+    let selected_recipe = selected_row;
     for (i, &recipe) in AlchemyRecipe::ALL.iter().enumerate() {
         let y = 88.0 + (i as f32) * 31.0;
         let sel = i == selected_recipe;

@@ -8,7 +8,8 @@ use gameplay_ui::{
     build_alchemy_modal, build_camp_modal, build_campaign_victory_modal, build_combat_modal,
     build_dialogue_modal, build_formation_modal, build_inventory_modal, build_lockpick_modal,
     build_quest_journal_modal, build_save_manager_modal, build_skills_levelup_modal,
-    hit_test_camp_modal, push_world_prompts, DialogueSession,
+    hit_test_camp_modal, push_floating_popups_and_flash, push_world_prompts, DialogueSession,
+    FloatingPopup,
 };
 use glam::Vec3;
 use map_shop_ui::{
@@ -34,7 +35,7 @@ use winit::event::{ElementState, MouseButton, MouseScrollDelta, WindowEvent};
 use winit::event_loop::{ActiveEventLoop, EventLoop};
 use winit::keyboard::{KeyCode, PhysicalKey};
 use winit::window::{Window, WindowId};
-use wiz8_audio::{ambient_for_level, music_for_level, AudioEngine, SfxKind};
+use wiz8_audio::{ambient_for_level, music_for_level, AudioEngine, SfxKind, VoiceCue};
 use wiz8_formats::fact_db::FactDb;
 use wiz8_formats::font::BitmapFont;
 use wiz8_formats::items_db::ItemsDb;
@@ -52,11 +53,12 @@ use wiz8_render::collision::{EYE_HEIGHT, GRAVITY, JUMP_VELOCITY, MAX_STEP_UP, PL
 use wiz8_render::ui2d::{GpuSprite, Ui2dRenderer, UiDrawCall, VIRTUAL_HEIGHT, VIRTUAL_WIDTH};
 use wiz8_render::world3d::{FlyCamera, GpuLevelScene, InteractableKind, World3dRenderer};
 use wiz8_rules::{
-    cast_utility_spell, execute_camp_rest, find_boss_by_label, find_nsf_quest_reward,
-    find_rpc_for_nsf, mix_alchemy_recipe, ActiveBuffs, AlchemyRecipe, AttributeKind, CampDuration,
-    CombatEnemy, CombatOutcome, CombatSpell, CombatState, EnemyAbility, EnemyRange, Faction,
-    FactionLedger, FormationZone, InventoryItem, LockpickOutcome, LockpickState, Party,
-    PlannedAction, QuestJournal, SaveSlotMeta, SaveSnapshot, SkillKind, UtilitySpell, ZoneSafety,
+    assemble_gadget, cast_utility_spell, coat_equipped_weapon, execute_camp_rest,
+    find_boss_by_label, find_nsf_quest_reward, find_rpc_for_nsf, mix_alchemy_recipe, ActiveBuffs,
+    AlchemyRecipe, AttributeKind, CampDuration, CombatEnemy, CombatOutcome, CombatSpell,
+    CombatState, EnemyAbility, EnemyRange, Faction, FactionLedger, FormationZone, GadgetBlueprint,
+    InventoryItem, LockpickOutcome, LockpickState, Party, PlannedAction, QuestJournal,
+    SaveSlotMeta, SaveSnapshot, SkillKind, UtilitySpell, WeaponCoat, ZoneSafety,
 };
 use wiz8_vfs::Wiz8Vfs;
 
@@ -160,6 +162,9 @@ struct Wiz8App {
     save_slots: Vec<SaveSlotMeta>,
     selected_save_slot: usize,
     selected_alchemy_idx: usize,
+    workshop_tab: usize,
+    floating_popups: Vec<FloatingPopup>,
+    screen_flash: Option<([f32; 3], f32)>,
     lockpick: Option<(usize, LockpickState)>,
     skills_row: usize,
     combat: Option<CombatState>,
@@ -239,6 +244,9 @@ impl Wiz8App {
             save_slots: SaveSnapshot::list_slots(),
             selected_save_slot: 0,
             selected_alchemy_idx: 0,
+            workshop_tab: 0,
+            floating_popups: Vec::new(),
+            screen_flash: None,
             lockpick: None,
             skills_row: 0,
             combat: None,
@@ -276,6 +284,24 @@ impl Wiz8App {
 
     fn show_toast(&mut self, msg: impl Into<String>) {
         self.toast = Some((msg.into(), Instant::now() + Duration::from_secs(4)));
+    }
+
+    fn spawn_popup(&mut self, text: impl Into<String>, x: f32, y: f32, color: [f32; 4]) {
+        if self.floating_popups.len() >= 10 {
+            self.floating_popups.remove(0);
+        }
+        self.floating_popups.push(FloatingPopup {
+            text: text.into(),
+            x,
+            y,
+            color,
+            life: 1.5,
+            max_life: 1.5,
+        });
+    }
+
+    fn trigger_flash(&mut self, rgb: [f32; 3], intensity: f32) {
+        self.screen_flash = Some((rgb, intensity.clamp(0.0, 0.30)));
     }
 
     fn active_toast(&self) -> Option<&str> {
@@ -1414,6 +1440,9 @@ impl Wiz8App {
         self.combat = Some(CombatState::start(&self.party, enemies, loot_pool, seed));
         self.ui_state.overlay = WorldOverlay::Combat;
         self.audio.play_sfx(&self.vfs, SfxKind::SwordSwing);
+        let bark_slot = (self.rng_counter as usize) % self.party.members.len().max(1);
+        self.audio.play_voice_bark(&self.vfs, bark_slot, VoiceCue::CombatStart);
+        self.spawn_popup("BATTLE!", 224.0, 170.0, rpg_ui::COL_GOLD);
     }
 
     fn execute_combat_round(&mut self) {
@@ -1422,15 +1451,24 @@ impl Wiz8App {
             self.finish_combat_overlay();
             return;
         }
+        let party_hp_before: i32 = self.party.members.iter().map(|m| m.hp).sum();
+        let mut popup_events: Vec<(String, f32, f32, [f32; 4])> = Vec::new();
+        let mut flash_event: Option<([f32; 3], f32)> = None;
+        let mut voice_event: Option<(usize, VoiceCue)> = None;
+
         if let Some(c) = &mut self.combat {
             let prev_hp: Vec<i32> = c.enemies.iter().map(|e| e.hp).collect();
             let fx = c.execute_round(&mut self.party);
+            let mut total_enemy_dmg = 0i32;
             // Drive live multi-clip .MLS 3D monster animations (Die / Hit + Crimson Flash / Attack)!
             if let Some(scene) = self.gpu.as_mut().and_then(|g| g.scene.as_mut()) {
                 for (i, e) in c.enemies.iter().enumerate() {
+                    let before = prev_hp.get(i).copied().unwrap_or(e.hp);
+                    if e.hp < before {
+                        total_enemy_dmg += before - e.hp;
+                    }
                     if let Some(ai) = e.scene_actor_idx {
                         if let Some(mon) = scene.monsters.get_mut(ai) {
-                            let before = prev_hp.get(i).copied().unwrap_or(e.hp);
                             if e.hp == 0 && before > 0 {
                                 mon.trigger_die();
                             } else if e.hp < before {
@@ -1440,6 +1478,23 @@ impl Wiz8App {
                             }
                         }
                     }
+                }
+            }
+            if total_enemy_dmg > 0 {
+                let is_big = total_enemy_dmg >= 22;
+                let lbl = if is_big {
+                    format!("CRIT -{total_enemy_dmg}!")
+                } else {
+                    format!("-{total_enemy_dmg}")
+                };
+                popup_events.push((
+                    lbl,
+                    236.0,
+                    188.0,
+                    if is_big { rpg_ui::COL_GOLD } else { rpg_ui::COL_CREAM },
+                ));
+                if is_big {
+                    voice_event = Some((self.ui_state.selected_slot, VoiceCue::AttackCrit));
                 }
             }
             // Launch glowing 3D spell projectile orb(s) in the live 3D arena (3-orb fan burst for AoE spells!)
@@ -1461,6 +1516,7 @@ impl Wiz8App {
                     if fx.spell_is_aoe {
                         scene.spawn_spell_projectile(start, end + right * 420.0, vfx_col);
                         scene.spawn_spell_projectile(start, end - right * 420.0, vfx_col);
+                        flash_event = Some((vfx_col, 0.20));
                     }
                 }
             }
@@ -1478,13 +1534,43 @@ impl Wiz8App {
                     scene.spawn_spell_projectile(start, target_end, e_col);
                 }
             }
+            let party_hp_after: i32 = self.party.members.iter().map(|m| m.hp).sum();
+            if party_hp_after < party_hp_before {
+                let taken = party_hp_before - party_hp_after;
+                flash_event = Some(([0.92, 0.14, 0.12], 0.24));
+                popup_events.push((format!("PARTY -{taken}"), 210.0, 224.0, rpg_ui::COL_RED));
+                if let Some((low_i, _)) = self
+                    .party
+                    .members
+                    .iter()
+                    .enumerate()
+                    .find(|(_, m)| m.hp > 0 && m.hp * 100 / m.max_hp.max(1) <= 35)
+                {
+                    voice_event = Some((low_i, VoiceCue::LowHp));
+                }
+            }
+            if matches!(c.outcome, CombatOutcome::Victory { .. }) {
+                popup_events.push(("VICTORY!".to_string(), 220.0, 152.0, rpg_ui::COL_GREEN));
+                voice_event = Some((0, VoiceCue::Victory));
+            }
             if fx.leveled_up {
+                popup_events.push(("LEVEL UP!".to_string(), 218.0, 130.0, rpg_ui::COL_GOLD));
+                voice_event = Some((self.ui_state.selected_slot, VoiceCue::LevelUp));
                 self.audio.play_sfx(&self.vfs, SfxKind::LevelUp);
             } else if fx.magic_sfx {
                 self.audio.play_sfx(&self.vfs, SfxKind::MagicCast);
             } else if fx.weapon_sfx {
                 self.audio.play_sfx(&self.vfs, SfxKind::WeaponHit);
             }
+        }
+        for (txt, x, y, col) in popup_events {
+            self.spawn_popup(txt, x, y, col);
+        }
+        if let Some((rgb, a)) = flash_event {
+            self.trigger_flash(rgb, a);
+        }
+        if let Some((slot, cue)) = voice_event {
+            self.audio.play_voice_bark(&self.vfs, slot, cue);
         }
     }
 
@@ -1511,7 +1597,11 @@ impl Wiz8App {
                     }
                     if let Some((bf_id, bf_name)) = combat.boss_fact {
                         self.journal.set_fact(bf_id, bf_name);
+                        let zf = Faction::for_level(&level_key);
+                        self.factions.adjust(zf, 15);
+                        self.spawn_popup("BOSS VANQUISHED!", 176.0, 150.0, rpg_ui::COL_GOLD);
                         self.audio.play_sfx(&self.vfs, SfxKind::LevelUp);
+                        self.audio.play_voice_bark(&self.vfs, 0, VoiceCue::Victory);
                     }
                     let all_bosses_slain = [9101u32, 9102, 9103, 9104, 9105]
                         .iter()
@@ -1832,6 +1922,8 @@ impl Wiz8App {
                     .unwrap_or_default();
                 if let Some(first_name) = found.first() {
                     self.audio.play_sfx(&self.vfs, SfxKind::JournalEntry);
+                    self.audio.play_voice_bark(&self.vfs, 2, VoiceCue::SecretFound);
+                    self.spawn_popup("SECRET FOUND!", 196.0, 175.0, rpg_ui::COL_GOLD);
                     self.show_toast(format!(
                         "Secret discovered: {first_name}! Approach and press [F] to loot!"
                     ));
@@ -1970,7 +2062,7 @@ impl Wiz8App {
                     456.0,
                     1.0,
                     rpg_ui::COL_GOLD,
-                    "WizRusty8 M21 | 34-Level Collision Verified, Dominus World Map & Save v5",
+                    "WizRusty8 v1.0 | Complete Clean-Room Wizardry 8 Engine (34 Levels, Live 3D & Full RPG)",
                 );
                 if self.settings_open_on_main_menu {
                     build_settings_modal(
@@ -2006,6 +2098,16 @@ impl Wiz8App {
             }
             AppScreen::World3d => {
                 self.active_buffs.tick(dt);
+                for p in &mut self.floating_popups {
+                    p.life -= dt;
+                }
+                self.floating_popups.retain(|p| p.life > 0.0);
+                if let Some((_, alpha)) = &mut self.screen_flash {
+                    *alpha -= dt * 0.85;
+                    if *alpha <= 0.0 {
+                        self.screen_flash = None;
+                    }
+                }
                 let mut level_name = String::from("World");
                 let mut is_underwater = false;
                 let mut is_wading = false;
@@ -2185,6 +2287,8 @@ impl Wiz8App {
                             &gpu.rpg_ui,
                             &self.party,
                             self.selected_alchemy_idx,
+                            self.workshop_tab,
+                            self.ui_state.selected_slot,
                         );
                     }
                     WorldOverlay::Camp => {
@@ -2303,6 +2407,13 @@ impl Wiz8App {
                     }
                     _ => {}
                 }
+                push_floating_popups_and_flash(
+                    &mut overlay_draws,
+                    &gpu.ui,
+                    &gpu.rpg_ui,
+                    &self.floating_popups,
+                    self.screen_flash,
+                );
                 push_world_prompts(
                     &mut overlay_draws,
                     &gpu.ui,
@@ -3304,20 +3415,29 @@ impl ApplicationHandler for Wiz8App {
                                         }
                                     }
 
-                                    // 3d. Active Alchemy Mixing Bench (`X`)
+                                    // 3d. Active Workshop Modal (`X`): Tab 0=Alchemy, Tab 1=Engineering & Coating, Tab 2=Hub Stash
                                     if self.ui_state.overlay == WorldOverlay::Alchemy {
-                                        let total = AlchemyRecipe::ALL.len();
+                                        let total = match self.workshop_tab {
+                                            0 => AlchemyRecipe::ALL.len(),
+                                            1 => GadgetBlueprint::ALL.len() + WeaponCoat::ALL.len(),
+                                            _ => self.party.stash.len().max(1),
+                                        };
                                         if let Some(slot) = slot_from_digit_key(code) {
-                                            if fresh && slot < total {
-                                                self.selected_alchemy_idx = slot;
-                                                match mix_alchemy_recipe(&mut self.party, AlchemyRecipe::ALL[slot]) {
-                                                    Ok(msg) => {
-                                                        self.audio.play_sfx(&self.vfs, SfxKind::AlchemyBrew);
-                                                        self.show_toast(msg);
-                                                    }
-                                                    Err(err) => {
-                                                        self.audio.play_sfx(&self.vfs, SfxKind::ErrorBeep);
-                                                        self.show_toast(err);
+                                            if fresh {
+                                                if self.workshop_tab == 1 && slot < self.party.members.len() {
+                                                    self.ui_state.selected_slot = slot;
+                                                    self.audio.play_sfx(&self.vfs, SfxKind::UiClick);
+                                                } else if self.workshop_tab == 0 && slot < AlchemyRecipe::ALL.len() {
+                                                    self.selected_alchemy_idx = slot;
+                                                    match mix_alchemy_recipe(&mut self.party, AlchemyRecipe::ALL[slot]) {
+                                                        Ok(msg) => {
+                                                            self.audio.play_sfx(&self.vfs, SfxKind::AlchemyBrew);
+                                                            self.show_toast(msg);
+                                                        }
+                                                        Err(err) => {
+                                                            self.audio.play_sfx(&self.vfs, SfxKind::ErrorBeep);
+                                                            self.show_toast(err);
+                                                        }
                                                     }
                                                 }
                                             }
@@ -3327,6 +3447,11 @@ impl ApplicationHandler for Wiz8App {
                                             KeyCode::Escape | KeyCode::KeyX if fresh => {
                                                 self.ui_state.overlay = WorldOverlay::None;
                                             }
+                                            KeyCode::Tab if fresh => {
+                                                self.workshop_tab = (self.workshop_tab + 1) % 3;
+                                                self.selected_alchemy_idx = 0;
+                                                self.audio.play_sfx(&self.vfs, SfxKind::UiClick);
+                                            }
                                             KeyCode::ArrowDown => {
                                                 self.selected_alchemy_idx =
                                                     (self.selected_alchemy_idx + 1) % total;
@@ -3335,19 +3460,60 @@ impl ApplicationHandler for Wiz8App {
                                                 self.selected_alchemy_idx =
                                                     (self.selected_alchemy_idx + total - 1) % total;
                                             }
-                                            KeyCode::Enter | KeyCode::Space if fresh => {
-                                                let r = AlchemyRecipe::ALL[self.selected_alchemy_idx % total];
-                                                match mix_alchemy_recipe(&mut self.party, r) {
-                                                    Ok(msg) => {
-                                                        self.audio.play_sfx(&self.vfs, SfxKind::AlchemyBrew);
-                                                        self.show_toast(msg);
-                                                    }
-                                                    Err(err) => {
-                                                        self.audio.play_sfx(&self.vfs, SfxKind::ErrorBeep);
-                                                        self.show_toast(err);
-                                                    }
+                                            KeyCode::KeyD if fresh && self.workshop_tab == 2 => {
+                                                if let Some(msg) = self.party.deposit_to_stash(0) {
+                                                    self.audio.play_sfx(&self.vfs, SfxKind::UiClick);
+                                                    self.show_toast(msg);
+                                                } else {
+                                                    self.audio.play_sfx(&self.vfs, SfxKind::ErrorBeep);
+                                                    self.show_toast("Backpack is empty!");
                                                 }
                                             }
+                                            KeyCode::Enter | KeyCode::Space if fresh => match self.workshop_tab {
+                                                0 => {
+                                                    let r = AlchemyRecipe::ALL[self.selected_alchemy_idx % AlchemyRecipe::ALL.len()];
+                                                    match mix_alchemy_recipe(&mut self.party, r) {
+                                                        Ok(msg) => {
+                                                            self.audio.play_sfx(&self.vfs, SfxKind::AlchemyBrew);
+                                                            self.show_toast(msg);
+                                                        }
+                                                        Err(err) => {
+                                                            self.audio.play_sfx(&self.vfs, SfxKind::ErrorBeep);
+                                                            self.show_toast(err);
+                                                        }
+                                                    }
+                                                }
+                                                1 => {
+                                                    let n_bp = GadgetBlueprint::ALL.len();
+                                                    let res = if self.selected_alchemy_idx < n_bp {
+                                                        assemble_gadget(&mut self.party, GadgetBlueprint::ALL[self.selected_alchemy_idx])
+                                                    } else {
+                                                        let ci = (self.selected_alchemy_idx - n_bp) % WeaponCoat::ALL.len();
+                                                        coat_equipped_weapon(&mut self.party, self.ui_state.selected_slot, WeaponCoat::ALL[ci])
+                                                    };
+                                                    match res {
+                                                        Ok(msg) => {
+                                                            self.audio.play_sfx(&self.vfs, SfxKind::AlchemyBrew);
+                                                            self.show_toast(msg);
+                                                        }
+                                                        Err(err) => {
+                                                            self.audio.play_sfx(&self.vfs, SfxKind::ErrorBeep);
+                                                            self.show_toast(err);
+                                                        }
+                                                    }
+                                                }
+                                                _ => {
+                                                    if let Some(msg) = self.party.withdraw_from_stash(self.selected_alchemy_idx) {
+                                                        if !self.party.stash.is_empty() {
+                                                            self.selected_alchemy_idx = self.selected_alchemy_idx.min(self.party.stash.len() - 1);
+                                                        } else {
+                                                            self.selected_alchemy_idx = 0;
+                                                        }
+                                                        self.audio.play_sfx(&self.vfs, SfxKind::UiClick);
+                                                        self.show_toast(msg);
+                                                    }
+                                                }
+                                            },
                                             _ => {}
                                         }
                                         return;
@@ -4295,7 +4461,17 @@ impl ApplicationHandler for Wiz8App {
                                         }
                                     }
                                     WorldOverlay::Alchemy => {
-                                        if (28.0..=516.0).contains(&vx)
+                                        // Clickable 3 Workshop Tab Pills (`y = 60..80`)
+                                        if (60.0..=80.0).contains(&vy) && (24.0..=516.0).contains(&vx) {
+                                            let ti = ((vx - 24.0) / 166.0) as usize;
+                                            if ti < 3 {
+                                                self.workshop_tab = ti;
+                                                self.selected_alchemy_idx = 0;
+                                                self.audio.play_sfx(&self.vfs, SfxKind::UiClick);
+                                            }
+                                            handled_ui = true;
+                                        } else if self.workshop_tab == 0
+                                            && (28.0..=516.0).contains(&vx)
                                             && (86.0..=274.0).contains(&vy)
                                         {
                                             let row = ((vy - 86.0) / 31.0) as usize;
@@ -4313,6 +4489,56 @@ impl ApplicationHandler for Wiz8App {
                                                 }
                                             }
                                             handled_ui = true;
+                                        } else if self.workshop_tab == 1 && (28.0..=516.0).contains(&vx) {
+                                            if (106.0..=258.0).contains(&vy) {
+                                                let row = ((vy - 106.0) / 30.0) as usize;
+                                                if row < GadgetBlueprint::ALL.len() {
+                                                    self.selected_alchemy_idx = row;
+                                                    match assemble_gadget(&mut self.party, GadgetBlueprint::ALL[row]) {
+                                                        Ok(msg) => {
+                                                            self.audio.play_sfx(&self.vfs, SfxKind::AlchemyBrew);
+                                                            self.show_toast(msg);
+                                                        }
+                                                        Err(err) => {
+                                                            self.audio.play_sfx(&self.vfs, SfxKind::ErrorBeep);
+                                                            self.show_toast(err);
+                                                        }
+                                                    }
+                                                }
+                                                handled_ui = true;
+                                            } else if (300.0..=418.0).contains(&vy) {
+                                                let ci = ((vy - 300.0) / 38.0) as usize;
+                                                if ci < WeaponCoat::ALL.len() {
+                                                    self.selected_alchemy_idx = GadgetBlueprint::ALL.len() + ci;
+                                                    match coat_equipped_weapon(&mut self.party, self.ui_state.selected_slot, WeaponCoat::ALL[ci]) {
+                                                        Ok(msg) => {
+                                                            self.audio.play_sfx(&self.vfs, SfxKind::AlchemyBrew);
+                                                            self.show_toast(msg);
+                                                        }
+                                                        Err(err) => {
+                                                            self.audio.play_sfx(&self.vfs, SfxKind::ErrorBeep);
+                                                            self.show_toast(err);
+                                                        }
+                                                    }
+                                                }
+                                                handled_ui = true;
+                                            }
+                                        } else if self.workshop_tab == 2 && (28.0..=516.0).contains(&vx) {
+                                            if (108.0..=256.0).contains(&vy) {
+                                                let row = ((vy - 108.0) / 21.0) as usize;
+                                                if let Some(msg) = self.party.withdraw_from_stash(row) {
+                                                    self.audio.play_sfx(&self.vfs, SfxKind::UiClick);
+                                                    self.show_toast(msg);
+                                                }
+                                                handled_ui = true;
+                                            } else if (300.0..=448.0).contains(&vy) {
+                                                let row = ((vy - 300.0) / 21.0) as usize;
+                                                if let Some(msg) = self.party.deposit_to_stash(row) {
+                                                    self.audio.play_sfx(&self.vfs, SfxKind::UiClick);
+                                                    self.show_toast(msg);
+                                                }
+                                                handled_ui = true;
+                                            }
                                         }
                                     }
                                     WorldOverlay::SaveManager => {
