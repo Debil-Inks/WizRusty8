@@ -674,8 +674,18 @@ pub fn build_world_overlay_draws<'a>(
                 [0.04, 0.04, 0.06, 0.84],
                 if sel { COL_GOLD } else { [0.42, 0.36, 0.24, 0.85] },
             );
+            // Recessed bronze portrait bezel
+            ui.push_panel(
+                &mut draws,
+                x + 3.0,
+                y + 3.0,
+                38.0,
+                46.0,
+                [0.02, 0.02, 0.03, 0.95],
+                if sel { COL_GOLD } else { COL_BORDER },
+            );
             if let Some(port) = assets.portrait_for(hero) {
-                draws.push(UiDrawCall::sprite(port, x + 4.0, y + 4.0, 36.0, 44.0));
+                draws.push(UiDrawCall::sprite(port, x + 5.0, y + 5.0, 34.0, 42.0));
             }
             if let Some((eff, _)) = hero.status {
                 let scol = eff.color();
@@ -732,19 +742,51 @@ pub fn build_world_overlay_draws<'a>(
                 },
                 &hp_txt,
             );
-            // HP & SP mini bars
+            // Resolution-independent glossy Vector HP, Stamina & SP gauges!
             let hp_frac = (hero.hp as f32 / hero.max_hp.max(1) as f32).clamp(0.0, 1.0);
-            draws.push(ui.rect(x + 4.0, y + 54.0, 96.0, 5.0, [0.18, 0.05, 0.05, 0.9]));
-            draws.push(ui.rect(x + 4.0, y + 54.0, 96.0 * hp_frac, 5.0, [0.22, 0.78, 0.32, 0.95]));
+            let hp_col = if hp_frac < 0.30 {
+                [0.92, 0.24, 0.22, 0.98]
+            } else if hp_frac < 0.60 {
+                [0.94, 0.72, 0.22, 0.98]
+            } else {
+                [0.24, 0.82, 0.36, 0.98]
+            };
+            ui.push_vector_gauge(
+                &mut draws,
+                x + 4.0,
+                y + 52.0,
+                96.0,
+                6.0,
+                hp_frac,
+                hp_col,
+                [0.14, 0.05, 0.05, 0.92],
+            );
+            let stam_frac = (hero.stamina as f32 / hero.max_stamina.max(1) as f32).clamp(0.0, 1.0);
+            ui.push_vector_gauge(
+                &mut draws,
+                x + 4.0,
+                y + 59.0,
+                96.0,
+                4.5,
+                stam_frac,
+                [0.92, 0.76, 0.28, 0.96],
+                [0.14, 0.11, 0.04, 0.92],
+            );
             let sp_frac = if hero.max_sp > 0 {
                 (hero.sp as f32 / hero.max_sp as f32).clamp(0.0, 1.0)
             } else {
                 0.0
             };
-            draws.push(ui.rect(x + 4.0, y + 62.0, 96.0, 4.0, [0.06, 0.08, 0.20, 0.9]));
-            if sp_frac > 0.0 {
-                draws.push(ui.rect(x + 4.0, y + 62.0, 96.0 * sp_frac, 4.0, [0.28, 0.62, 0.96, 0.95]));
-            }
+            ui.push_vector_gauge(
+                &mut draws,
+                x + 4.0,
+                y + 64.5,
+                96.0,
+                4.5,
+                sp_frac,
+                [0.26, 0.64, 0.98, 0.98],
+                [0.05, 0.08, 0.18, 0.92],
+            );
         }
     }
 
@@ -962,24 +1004,25 @@ pub fn push_classic_hud_widgets<'a>(
     time_label: &str,
     buffs: &ActiveBuffs,
 ) {
-    // 1. Compass Rose + Time-of-Day pill (`x = 408..524, y = 32..52`)
+    // 1. Classic Wizardry 8 Vector Bronze Compass Rose + Time-of-Day pill (`x = 408..524, y = 32..56`)
     let deg = camera_yaw.to_degrees().rem_euclid(360.0);
     // FlyCamera forward_xz = (cos(yaw), sin(yaw)) where -Z is North (yaw = -90 deg = 270 deg)
     let dirs = ["E", "SE", "S", "SW", "W", "NW", "N", "NE"];
     let dir_idx = (((deg + 22.5) / 45.0).floor() as usize) % 8;
     let compass = format!("[{}] {}", dirs[dir_idx], time_label);
-    ui.push_panel(draws, 412.0, 32.0, 112.0, 20.0, [0.04, 0.04, 0.06, 0.80], COL_BORDER);
-    Ui2dRenderer::push_text_shadow(draws, &assets.font_small, 419.0, 37.0, 1.0, COL_GOLD, &compass);
+    ui.push_panel(draws, 412.0, 32.0, 112.0, 24.0, [0.04, 0.04, 0.06, 0.86], COL_BORDER);
+    ui.push_vector_compass(draws, 425.0, 44.0, 10.5, camera_yaw, COL_GOLD);
+    Ui2dRenderer::push_text_shadow(draws, &assets.font_small, 439.0, 39.0, 1.0, COL_GOLD, &compass);
 
-    // 2. Classic Wizardry 8 Enemy Proximity Eye (`x = 342..406, y = 32..52`)
+    // 2. Classic Wizardry 8 Vector Glowing Enemy Proximity Eye (`x = 336..408, y = 32..56`)
     let (eye_col, eye_txt) = match nearest_enemy_dist {
-        Some(d) if d < 1700.0 => (COL_RED, "EYE:RED"),
-        Some(d) if d < 4200.0 => ([0.98, 0.82, 0.24, 1.0], "EYE:YEL"),
-        _ => (COL_GREEN, "EYE:GRN"),
+        Some(d) if d < 1700.0 => (COL_RED, "DANGER"),
+        Some(d) if d < 4200.0 => ([0.98, 0.82, 0.24, 1.0], "ALERT"),
+        _ => (COL_GREEN, "CLEAR"),
     };
-    ui.push_panel(draws, 336.0, 32.0, 72.0, 20.0, [0.04, 0.04, 0.06, 0.82], eye_col);
-    draws.push(ui.rect(341.0, 38.0, 8.0, 8.0, eye_col));
-    Ui2dRenderer::push_text_shadow(draws, &assets.font_small, 352.0, 37.0, 1.0, eye_col, eye_txt);
+    ui.push_panel(draws, 332.0, 32.0, 76.0, 24.0, [0.04, 0.04, 0.06, 0.86], eye_col);
+    ui.push_vector_eye(draws, 345.0, 44.0, 9.5, eye_col, COL_BORDER);
+    Ui2dRenderer::push_text_shadow(draws, &assets.font_small, 358.0, 39.0, 1.0, eye_col, eye_txt);
 
     // 3. Active Traveling Spell Buff `.STI` Icons (`x = 10.., y = 32`)
     let active_list: [(&str, f32); 5] = [

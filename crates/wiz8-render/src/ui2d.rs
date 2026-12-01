@@ -12,6 +12,8 @@ struct UiVertex {
     pos: [f32; 2],
     uv: [f32; 2],
     color: [f32; 4],
+    extra_color: [f32; 4],
+    vparams: [f32; 4],
 }
 
 pub struct GpuSprite {
@@ -70,6 +72,10 @@ pub struct UiDrawCall<'a> {
     pub h: f32,
     pub uv: [f32; 4], // [u0, v0, u1, v1]
     pub color: [f32; 4],
+    /// Secondary color for GPU vector primitives (border/bevel, gauge track, or medallion rim).
+    pub extra_color: [f32; 4],
+    /// `[mode, w, h, arg]` where `mode = 0` sprite/rect, `1` vector bronze panel, `2` vector gauge, `3` vector medallion/eye.
+    pub vparams: [f32; 4],
     /// Optional explicit 4 corner points in 640x480 virtual coordinates (`[tl, tr, br, bl]`).
     /// When `Some`, overrides `(x, y, w, h)` to support arbitrary rotated quads / crisp 2D lines.
     pub quad: Option<[[f32; 2]; 4]>,
@@ -85,6 +91,8 @@ impl<'a> UiDrawCall<'a> {
             h,
             uv: [0.0, 0.0, 1.0, 1.0],
             color: [1.0, 1.0, 1.0, 1.0],
+            extra_color: [0.0; 4],
+            vparams: [0.0; 4],
             quad: None,
         }
     }
@@ -105,6 +113,8 @@ impl<'a> UiDrawCall<'a> {
             h,
             uv: [0.0, 0.0, 1.0, 1.0],
             color,
+            extra_color: [0.0; 4],
+            vparams: [0.0; 4],
             quad: None,
         }
     }
@@ -180,6 +190,16 @@ impl Ui2dRenderer {
                         wgpu::VertexAttribute {
                             offset: 16,
                             shader_location: 2,
+                            format: wgpu::VertexFormat::Float32x4,
+                        },
+                        wgpu::VertexAttribute {
+                            offset: 32,
+                            shader_location: 3,
+                            format: wgpu::VertexFormat::Float32x4,
+                        },
+                        wgpu::VertexAttribute {
+                            offset: 48,
+                            shader_location: 4,
                             format: wgpu::VertexFormat::Float32x4,
                         },
                     ],
@@ -263,6 +283,8 @@ impl Ui2dRenderer {
             h,
             uv: [0.0, 0.0, 1.0, 1.0],
             color,
+            extra_color: [0.0; 4],
+            vparams: [0.0; 4],
             quad: None,
         }
     }
@@ -295,6 +317,8 @@ impl Ui2dRenderer {
             h: 0.0,
             uv: [0.0, 0.0, 1.0, 1.0],
             color,
+            extra_color: [0.0; 4],
+            vparams: [0.0; 4],
             quad: Some([
                 [x0 + nx, y0 + ny],
                 [x1 + nx, y1 + ny],
@@ -304,7 +328,7 @@ impl Ui2dRenderer {
         });
     }
 
-    /// Push a bordered translucent panel (fill + 1px border on all 4 sides).
+    /// Push a resolution-independent GPU-Vector Gothic-Bronze framed panel with 3D metallic bevels & corner rivets.
     pub fn push_panel<'a>(
         &'a self,
         draws: &mut Vec<UiDrawCall<'a>>,
@@ -315,11 +339,125 @@ impl Ui2dRenderer {
         bg: [f32; 4],
         border: [f32; 4],
     ) {
-        draws.push(self.rect(x, y, w, h, bg));
-        draws.push(self.rect(x, y, w, 1.0, border));
-        draws.push(self.rect(x, y + h - 1.0, w, 1.0, border));
-        draws.push(self.rect(x, y, 1.0, h, border));
-        draws.push(self.rect(x + w - 1.0, y, 1.0, h, border));
+        let radius = if w.min(h) >= 40.0 { 4.0 } else { 2.5 };
+        draws.push(UiDrawCall {
+            sprite: &self.white_sprite,
+            x,
+            y,
+            w,
+            h,
+            uv: [0.0, 0.0, 1.0, 1.0],
+            color: bg,
+            extra_color: border,
+            vparams: [1.0, w, h, radius],
+            quad: None,
+        });
+    }
+
+    /// Push a resolution-independent glossy beveled Vector Gauge Bar (HP, SP, Stamina, Boss Health).
+    pub fn push_vector_gauge<'a>(
+        &'a self,
+        draws: &mut Vec<UiDrawCall<'a>>,
+        x: f32,
+        y: f32,
+        w: f32,
+        h: f32,
+        frac: f32,
+        fill_color: [f32; 4],
+        track_color: [f32; 4],
+    ) {
+        draws.push(UiDrawCall {
+            sprite: &self.white_sprite,
+            x,
+            y,
+            w,
+            h,
+            uv: [0.0, 0.0, 1.0, 1.0],
+            color: fill_color,
+            extra_color: track_color,
+            vparams: [2.0, w, h, frac.clamp(0.0, 1.0)],
+            quad: None,
+        });
+    }
+
+    /// Push a circular bronze-rimmed glowing Wizardry 8 Threat Eye medallion (resolution-independent SDF).
+    pub fn push_vector_eye<'a>(
+        &'a self,
+        draws: &mut Vec<UiDrawCall<'a>>,
+        cx: f32,
+        cy: f32,
+        radius: f32,
+        iris_color: [f32; 4],
+        rim_color: [f32; 4],
+    ) {
+        let d = radius * 2.0;
+        draws.push(UiDrawCall {
+            sprite: &self.white_sprite,
+            x: cx - radius,
+            y: cy - radius,
+            w: d,
+            h: d,
+            uv: [0.0, 0.0, 1.0, 1.0],
+            color: iris_color,
+            extra_color: rim_color,
+            vparams: [3.0, d, d, 1.0],
+            quad: None,
+        });
+    }
+
+    /// Push a circular bronze-rimmed Vector Compass Rose with cardinal ticks & live rotating needle.
+    pub fn push_vector_compass<'a>(
+        &'a self,
+        draws: &mut Vec<UiDrawCall<'a>>,
+        cx: f32,
+        cy: f32,
+        radius: f32,
+        camera_yaw: f32,
+        rim_color: [f32; 4],
+    ) {
+        let d = radius * 2.0;
+        draws.push(UiDrawCall {
+            sprite: &self.white_sprite,
+            x: cx - radius,
+            y: cy - radius,
+            w: d,
+            h: d,
+            uv: [0.0, 0.0, 1.0, 1.0],
+            color: [0.05, 0.06, 0.09, 0.94],
+            extra_color: rim_color,
+            vparams: [3.0, d, d, 0.0],
+            quad: None,
+        });
+        // Cardinal N/E/S/W ticks around dial
+        let inner = radius * 0.56;
+        let outer = radius * 0.78;
+        for (i, ang) in [0.0f32, std::f32::consts::FRAC_PI_2, std::f32::consts::PI, 3.0 * std::f32::consts::FRAC_PI_2].iter().enumerate() {
+            let (s, c) = ang.sin_cos();
+            let col = if i == 3 { [0.98, 0.84, 0.42, 0.95] } else { [0.64, 0.54, 0.34, 0.85] };
+            self.push_line(draws, cx + c * inner, cy + s * inner, cx + c * outer, cy + s * outer, 1.2, col);
+        }
+        // Rotating compass needle pointing toward camera heading (yaw = -90 deg is North / up)
+        let (sy, cy_ang) = camera_yaw.sin_cos();
+        let tip_len = radius * 0.68;
+        let tail_len = radius * 0.36;
+        self.push_line(
+            draws,
+            cx,
+            cy,
+            cx + cy_ang * tip_len,
+            cy + sy * tip_len,
+            1.8,
+            [0.98, 0.34, 0.24, 1.0],
+        );
+        self.push_line(
+            draws,
+            cx,
+            cy,
+            cx - cy_ang * tail_len,
+            cy - sy * tail_len,
+            1.4,
+            [0.86, 0.82, 0.72, 0.90],
+        );
     }
 
     /// Push bitmap text draw calls using a `GpuBitmapFont` atlas.
@@ -349,6 +487,8 @@ impl Ui2dRenderer {
                             h: g.height * scale,
                             uv: [g.u0, g.v0, g.u1, g.v1],
                             color,
+                            extra_color: [0.0; 4],
+                            vparams: [0.0; 4],
                             quad: None,
                         });
                     }
@@ -676,13 +816,15 @@ impl Ui2dRenderer {
             };
             let [u0, v0, u1, v1] = d.uv;
             let c = d.color;
+            let ec = d.extra_color;
+            let vp = d.vparams;
             vertices.extend_from_slice(&[
-                UiVertex { pos: p0, uv: [u0, v0], color: c },
-                UiVertex { pos: p1, uv: [u1, v0], color: c },
-                UiVertex { pos: p2, uv: [u1, v1], color: c },
-                UiVertex { pos: p0, uv: [u0, v0], color: c },
-                UiVertex { pos: p2, uv: [u1, v1], color: c },
-                UiVertex { pos: p3, uv: [u0, v1], color: c },
+                UiVertex { pos: p0, uv: [u0, v0], color: c, extra_color: ec, vparams: vp },
+                UiVertex { pos: p1, uv: [u1, v0], color: c, extra_color: ec, vparams: vp },
+                UiVertex { pos: p2, uv: [u1, v1], color: c, extra_color: ec, vparams: vp },
+                UiVertex { pos: p0, uv: [u0, v0], color: c, extra_color: ec, vparams: vp },
+                UiVertex { pos: p2, uv: [u1, v1], color: c, extra_color: ec, vparams: vp },
+                UiVertex { pos: p3, uv: [u0, v1], color: c, extra_color: ec, vparams: vp },
             ]);
         }
 
