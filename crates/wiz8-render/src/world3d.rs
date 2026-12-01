@@ -183,15 +183,27 @@ impl Frustum {
 /// Texture entry supporting both static `.TGA` textures (1 frame) and animated `.IFL` sequences.
 struct TextureSlot {
     frames: Vec<wgpu::BindGroup>,
+    /// Index sequence into `frames` (supports 3ds Max `.IFL` hold counts without duplicating GPU textures).
+    frame_order: Vec<usize>,
+    fps: f32,
 }
 
 impl TextureSlot {
+    fn static_bg(bg: wgpu::BindGroup) -> Self {
+        Self {
+            frames: vec![bg],
+            frame_order: vec![0],
+            fps: 1.0,
+        }
+    }
+
     fn current_frame(&self, anim_time: f32) -> &wgpu::BindGroup {
-        if self.frames.len() <= 1 {
+        if self.frame_order.len() <= 1 || self.frames.len() <= 1 {
             &self.frames[0]
         } else {
-            let idx = ((anim_time * 10.0) as usize) % self.frames.len();
-            &self.frames[idx]
+            let seq_idx = ((anim_time * self.fps) as usize) % self.frame_order.len();
+            let frame_idx = self.frame_order[seq_idx].min(self.frames.len() - 1);
+            &self.frames[frame_idx]
         }
     }
 }
@@ -1290,16 +1302,14 @@ impl World3dRenderer {
         // Index 0 is always a neutral white fallback texture.
         let mut textures = Vec::new();
         let fallback_rgba = [210u8, 206, 198, 255];
-        textures.push(TextureSlot {
-            frames: vec![self.upload_rgba_texture(
-                device,
-                queue,
-                "fallback_white",
-                1,
-                1,
-                &fallback_rgba,
-            )],
-        });
+        textures.push(TextureSlot::static_bg(self.upload_rgba_texture(
+            device,
+            queue,
+            "fallback_white",
+            1,
+            1,
+            &fallback_rgba,
+        )));
 
         let mut tex_cache: HashMap<String, usize> = HashMap::new();
         let mut mat_to_tex: Vec<usize> = Vec::with_capacity(level.materials.len());
@@ -1318,13 +1328,24 @@ impl World3dRenderer {
                 mat_to_tex.push(idx);
                 continue;
             }
-            let slot_idx = if vfs_key.ends_with(".IFL") {
+            let slot_idx = if vfs_key.to_ascii_uppercase().ends_with(".IFL") {
                 let mut frames = Vec::new();
+                let mut frame_order = Vec::new();
+                let mut local_frame_map: HashMap<String, usize> = HashMap::new();
+                let ifl_dir = vfs_key.rsplit_once('/').map(|(d, _)| d).unwrap_or(level_dir);
                 if let Ok(bytes) = vfs.read(&vfs_key) {
                     for frame_name in parse_ifl(&bytes) {
-                        if let Some(fkey) = vfs.resolve_level_texture(level_dir, &frame_name) {
-                            if let Some(bg) = self.load_tga_bind_group(device, queue, vfs, &fkey) {
+                        let resolved = vfs
+                            .resolve_level_texture(ifl_dir, &frame_name)
+                            .or_else(|| vfs.resolve_level_texture(level_dir, &frame_name));
+                        if let Some(fkey) = resolved {
+                            if let Some(&existing) = local_frame_map.get(&fkey) {
+                                frame_order.push(existing);
+                            } else if let Some(bg) = self.load_tga_bind_group(device, queue, vfs, &fkey) {
+                                let fidx = frames.len();
                                 frames.push(bg);
+                                local_frame_map.insert(fkey, fidx);
+                                frame_order.push(fidx);
                             }
                         }
                     }
@@ -1335,15 +1356,31 @@ impl World3dRenderer {
                     if frames.len() > 1 {
                         animated_tex_count += 1;
                     }
+                    let u = vfs_key.to_ascii_uppercase();
+                    let fps = if u.contains("FIRE")
+                        || u.contains("FLAME")
+                        || u.contains("TORCH")
+                        || u.contains("LAVA")
+                        || u.contains("ENERGY")
+                        || u.contains("SPARK")
+                    {
+                        12.0
+                    } else {
+                        8.0
+                    };
                     let idx = textures.len();
-                    textures.push(TextureSlot { frames });
+                    textures.push(TextureSlot {
+                        frames,
+                        frame_order,
+                        fps,
+                    });
                     idx
                 }
             } else {
                 match self.load_tga_bind_group(device, queue, vfs, &vfs_key) {
                     Some(bg) => {
                         let idx = textures.len();
-                        textures.push(TextureSlot { frames: vec![bg] });
+                        textures.push(TextureSlot::static_bg(bg));
                         idx
                     }
                     None => 0,
@@ -1656,7 +1693,7 @@ impl World3dRenderer {
                     let slot = match self.load_tga_bind_group(device, queue, vfs, &vfs_key) {
                         Some(bg) => {
                             let idx = textures.len();
-                            textures.push(TextureSlot { frames: vec![bg] });
+                            textures.push(TextureSlot::static_bg(bg));
                             idx
                         }
                         None => 0,
@@ -1953,12 +1990,54 @@ impl World3dRenderer {
             0
         };
 
-        // Pack up to 16 nearest .PVL dynamic point lights (with organic torch flicker)
+        // Pack up to 16 dynamic point lights with strict priority:
+        //   Slot 0:       Party Lantern / active `Light` utility spell (ALWAYS reserved — never evicted!)
+        //   Slots 1..=4:  Flying 3D spell orbs (Fireball, Frost, Lightning, Acid, Enemy casters)
+        //   Remaining:    Nearest .PVL level torches, lanterns & glowing runes (dual-frequency flicker)
         let mut light_pos_range = [[0.0f32; 4]; MAX_DYNAMIC_LIGHTS];
         let mut light_color = [[0.0f32; 4]; MAX_DYNAMIC_LIGHTS];
         let mut active_lights = 0usize;
 
-        if !scene.lights.is_empty() {
+        // 1. Always-present Party Lantern / `Light` utility spell
+        {
+            let p = camera.position;
+            let flicker = 0.94 + 0.04 * (anim_time * 4.3).sin() + 0.02 * (anim_time * 9.7).cos();
+            let (range, mult, spec_boost) = if scene.party_light_spell {
+                (17_500.0, 2.55, 1.45)
+            } else {
+                (6_200.0, 0.95, 0.65)
+            };
+            light_pos_range[active_lights] = [p.x, p.y + 120.0, p.z, range];
+            light_color[active_lights] = [
+                0.44 * mult * flicker,
+                0.37 * mult * flicker,
+                0.26 * mult * flicker,
+                spec_boost,
+            ];
+            active_lights += 1;
+        }
+
+        // 2. Live flying 3D spell orbs illuminating corridors, monsters & water as they travel!
+        for proj in scene.projectiles.iter().take(4) {
+            if active_lights >= MAX_DYNAMIC_LIGHTS {
+                break;
+            }
+            let pos = proj.start.lerp(proj.end, proj.progress);
+            let burst = if proj.progress > 0.80 { 1.55 } else { 1.0 };
+            let pulse = 0.90 + 0.10 * (anim_time * 18.0 + proj.progress * 6.0).sin();
+            light_pos_range[active_lights] = [pos.x, pos.y + 40.0, pos.z, 7_500.0 * burst];
+            light_color[active_lights] = [
+                proj.color[0] * 1.45 * burst * pulse,
+                proj.color[1] * 1.45 * burst * pulse,
+                proj.color[2] * 1.45 * burst * pulse,
+                1.65,
+            ];
+            active_lights += 1;
+        }
+
+        // 3. Nearest .PVL static/flickering torches, lanterns & glowing runes in remaining slots
+        let remaining_slots = MAX_DYNAMIC_LIGHTS.saturating_sub(active_lights);
+        if !scene.lights.is_empty() && remaining_slots > 0 {
             let cam_p = camera.position;
             let mut ranked: Vec<(f32, usize)> = scene
                 .lights
@@ -1971,9 +2050,12 @@ impl World3dRenderer {
                 })
                 .collect();
             ranked.sort_by(|a, b| a.0.total_cmp(&b.0));
-            for (_, li) in ranked.into_iter().take(MAX_DYNAMIC_LIGHTS) {
+            for (_, li) in ranked.into_iter().take(remaining_slots) {
                 let l = &scene.lights[li];
-                let flicker = 0.90 + 0.10 * (anim_time * 5.2 + li as f32 * 1.7).sin();
+                let phase = li as f32 * 1.73;
+                let flicker = 0.88
+                    + 0.08 * (anim_time * 5.2 + phase).sin()
+                    + 0.04 * (anim_time * 11.3 + phase * 2.1).cos();
                 light_pos_range[active_lights] =
                     [l.position[0], l.position[1], l.position[2], l.range.clamp(1500.0, 28_000.0)];
                 light_color[active_lights] = [
@@ -1984,24 +2066,6 @@ impl World3dRenderer {
                 ];
                 active_lights += 1;
             }
-        }
-        // Always include a subtle warm party lantern light in the last slot (boosted by Light spell!)
-        if active_lights < MAX_DYNAMIC_LIGHTS {
-            let p = camera.position;
-            let flicker = 0.94 + 0.06 * (anim_time * 4.1).sin();
-            let (range, mult) = if scene.party_light_spell {
-                (14_500.0, 2.2)
-            } else {
-                (6500.0, 1.0)
-            };
-            light_pos_range[active_lights] = [p.x, p.y + 120.0, p.z, range];
-            light_color[active_lights] = [
-                0.42 * mult * flicker,
-                0.36 * mult * flicker,
-                0.26 * mult * flicker,
-                1.0,
-            ];
-            active_lights += 1;
         }
 
         let underwater = scene.is_underwater(camera.position);
@@ -2014,7 +2078,7 @@ impl World3dRenderer {
 
         let uniform = CameraUniform {
             view_proj: camera.view_proj(aspect).to_cols_array_2d(),
-            camera_pos: [camera.position.x, camera.position.y, camera.position.z, 1.0],
+            camera_pos: [camera.position.x, camera.position.y, camera.position.z, anim_time],
             sun_dir: [atmo.sun_dir[0], atmo.sun_dir[1], atmo.sun_dir[2], 0.0],
             fog_color: [atmo.clear_color[0], atmo.clear_color[1], atmo.clear_color[2], 1.0],
             fog_params: [atmo.fog_start, atmo.fog_end, fog_on, active_lights as f32],
