@@ -1854,21 +1854,26 @@ impl Wiz8App {
                 self.camera.velocity_y -= GRAVITY * dt;
                 resolved.y += self.camera.velocity_y * dt;
 
+                const MAX_STEP_DOWN: f32 = 280.0; // ~0.56 m downhill slope / stair stickiness
                 if let Some(floor_y) =
                     scene
                         .collider
                         .ground_height_at(resolved.x, resolved.z, feet.y + MAX_STEP_UP)
                 {
-                    if resolved.y <= floor_y {
-                        // Smooth stair-stepping interpolation when stepping up/down small ledges
+                    let stick_downhill = self.prev_grounded
+                        && prev_vy <= 0.0
+                        && resolved.y > floor_y
+                        && (feet.y - floor_y) <= MAX_STEP_DOWN;
+                    if resolved.y <= floor_y || stick_downhill {
+                        // Smooth stair & slope interpolation when stepping up or walking downhill
                         let step_delta = floor_y - feet.y;
                         if self.prev_grounded && step_delta.abs() > 2.0 && step_delta.abs() <= MAX_STEP_UP {
-                            let blend = (dt * 18.0).min(1.0);
+                            let blend = (dt * 20.0).min(1.0);
                             resolved.y = feet.y + step_delta * blend;
                         } else {
                             resolved.y = floor_y;
                         }
-                        if !self.prev_grounded && prev_vy < -1400.0 {
+                        if !self.prev_grounded && prev_vy < -1800.0 {
                             self.audio.play_sfx(&self.vfs, SfxKind::FallImpact);
                         }
                         self.camera.velocity_y = 0.0;
